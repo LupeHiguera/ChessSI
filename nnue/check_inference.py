@@ -18,13 +18,27 @@ from train import QA, QB, SCALE, features
 def load(path):
     with open(path, "rb") as f:
         magic = f.read(4)
-        assert magic in (b"CSNN", b"CSNM")
+        assert magic in (b"CSNN", b"CSNM", b"CSNK", b"CSNO")
         (h,) = struct.unpack("<i", f.read(4))
-        ft_w = np.frombuffer(f.read(768 * h * 2), dtype="<i2").reshape(768, h).astype(np.int64)
+        pairwise = (magic == b"CSNO")
+        if magic == b"CSNK":
+            (kb,) = struct.unpack("<i", f.read(4))
+            ob = 1
+            bmap = list(f.read(32))
+        elif magic == b"CSNO":
+            kb, ob = struct.unpack("<ii", f.read(8))
+            bmap = list(f.read(32))
+        else:
+            kb, ob, bmap = 1, 1, None
+        ft_w = np.frombuffer(f.read(kb * 768 * h * 2), dtype="<i2").reshape(kb * 768, h).astype(np.int64)
         ft_b = np.frombuffer(f.read(h * 2), dtype="<i2").astype(np.int64)
-        out_w = np.frombuffer(f.read(2 * h * 2), dtype="<i2").astype(np.int64)
-        (out_b,) = struct.unpack("<i", f.read(4))
-    return ft_w, ft_b, out_w, out_b, magic == b"CSNM"
+        if pairwise:
+            out_w = np.frombuffer(f.read(ob * h * 2), dtype="<i2").reshape(ob, h).astype(np.int64)
+            out_b = np.frombuffer(f.read(ob * 4), dtype="<i4").astype(np.int64)
+        else:
+            out_w = np.frombuffer(f.read(2 * h * 2), dtype="<i2").astype(np.int64)
+            (out_b,) = struct.unpack("<i", f.read(4))
+    return ft_w, ft_b, out_w, out_b, magic in (b"CSNM", b"CSNK", b"CSNO"), bmap, pairwise, ob
 
 
 def tdiv(a, b):
@@ -34,12 +48,20 @@ def tdiv(a, b):
 
 
 def reference(net, fen):
-    ft_w, ft_b, out_w, out_b, mirror = net
+    ft_w, ft_b, out_w, out_b, mirror, bmap, pairwise, ob_n = net
     parts = fen.split()
-    w, b = features(parts[0], mirror)
+    w, b = features(parts[0], mirror, bmap)
     us, them = (w, b) if parts[1] == "w" else (b, w)
-    acc = np.concatenate([ft_b + ft_w[us].sum(0), ft_b + ft_w[them].sum(0)])
-    x = np.clip(acc, 0, QA)
+    a0 = np.clip(ft_b + ft_w[us].sum(0), 0, QA)
+    a1 = np.clip(ft_b + ft_w[them].sum(0), 0, QA)
+    if pairwise:
+        half = len(ft_b) // 2
+        ob = min(max((len(w) - 2) // 4, 0), ob_n - 1) if ob_n > 1 else 0
+        pw = np.concatenate([a0[:half] * a0[half:], a1[:half] * a1[half:]])
+        total = int((pw * out_w[ob]).sum())
+        total = tdiv(total, QA) + int(out_b[ob])
+        return tdiv(total * SCALE, QA * QB)
+    x = np.concatenate([a0, a1])
     total = int((x * x * out_w).sum())
     total = tdiv(total, QA) + out_b
     return tdiv(total * SCALE, QA * QB)

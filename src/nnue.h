@@ -14,8 +14,11 @@ class Position;
 // from Black's. Position keeps one per ply and updates it as pieces move.
 //
 // A mirrored network (magic "CSNM" where a plain one has "CSNN") also flips a perspective's view left to
-// right while that side's own king stands on files e-h, so each side sees its king on files a-d only. A king
-// move across the d/e line changes its own side's whole view, so that half is rebuilt instead of updated.
+// right while that side's own king stands on files e-h, so each side sees its king on files a-d only.
+// A king-bucketed mirrored network (magic "CSNK") further selects one of K feature-transformer tables by
+// that side's mirrored king square (a 32-entry bucket map in the file header). A king move that crosses
+// the d/e line or changes king bucket rebuilds that side's half from a per-(perspective, flip, bucket)
+// Finny refresh cache instead of updating incrementally.
 namespace NNUE {
 
 // Loads a network file; returns false and keeps the current evaluation if it is invalid.

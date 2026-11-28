@@ -54,9 +54,53 @@ PIECES = {"P": 0, "N": 1, "B": 2, "R": 3, "Q": 4, "K": 5}
 PAD = 768
 
 
-def features(board_field, mirror=False):
-    """Feature indices from White's and Black's perspective for one FEN board field; with mirror, each
-    perspective's squares are flipped left to right while its own king stands on files e-h."""
+# Horizontally-mirrored king-bucket layouts, indexed by mirrored king square (rank * 4 + file_0..3).
+# Ranks 1-2 hold the vast majority of middlegame king placements (castled short/long, corner, loft), so
+# K=12 gives every square on ranks 1-2 its own bucket and splits ranks 3-4 and 5-8 into wing vs center.
+KING_BUCKET_MAPS = {
+    8: [
+        0, 1, 2, 3,
+        4, 4, 5, 5,
+        6, 6, 6, 6,
+        6, 6, 6, 6,
+        7, 7, 7, 7,
+        7, 7, 7, 7,
+        7, 7, 7, 7,
+        7, 7, 7, 7,
+    ],
+    12: [
+        0, 1, 2, 3,
+        4, 5, 6, 7,
+        8, 8, 9, 9,
+        8, 8, 9, 9,
+        10, 10, 11, 11,
+        10, 10, 11, 11,
+        10, 10, 11, 11,
+        10, 10, 11, 11,
+    ],
+    16: [
+        0, 1, 2, 3,
+        4, 5, 6, 7,
+        8, 8, 9, 9,
+        10, 10, 11, 11,
+        12, 12, 13, 13,
+        12, 12, 13, 13,
+        14, 14, 15, 15,
+        14, 14, 15, 15,
+    ],
+}
+
+
+def king_bucket_for_sq(sq, bucket_map):
+    """Bucket index for a perspective-relative king square (0..63, already rank-flipped for Black)."""
+    ms = (sq ^ 7) if (sq & 4) else sq
+    return bucket_map[(ms >> 3) * 4 + (ms & 3)]
+
+
+def features(board_field, mirror=False, bucket_map=None):
+    """Feature indices from White's and Black's perspective for one FEN board field; with mirror (or
+    bucket_map), each perspective's squares are flipped left to right while its own king stands on files e-h."""
+    use_mirror = mirror or (bucket_map is not None)
     pieces = []
     rank = 7
     file = 0
@@ -69,9 +113,13 @@ def features(board_field, mirror=False):
         else:
             pieces.append((ch.isupper(), PIECES[ch.upper()], rank * 8 + file))
             file += 1
-    flip = {c: 7 if mirror and sq % 8 >= 4 else 0 for c, pt, sq in pieces if pt == PIECES["K"]}
-    white = [(0 if is_white else 384) + pt * 64 + (sq ^ flip[True]) for is_white, pt, sq in pieces]
-    black = [(0 if not is_white else 384) + pt * 64 + (sq ^ 56 ^ flip[False]) for is_white, pt, sq in pieces]
+    king_sq = {c: sq for c, pt, sq in pieces if pt == PIECES["K"]}
+    flip_w = 7 if use_mirror and (king_sq[True] & 4) else 0
+    flip_b = 7 if use_mirror and (king_sq[False] & 4) else 0
+    off_w = king_bucket_for_sq(king_sq[True], bucket_map) * PAD if bucket_map is not None else 0
+    off_b = king_bucket_for_sq(king_sq[False] ^ 56, bucket_map) * PAD if bucket_map is not None else 0
+    white = [off_w + (0 if is_white else 384) + pt * 64 + (sq ^ flip_w) for is_white, pt, sq in pieces]
+    black = [off_b + (0 if not is_white else 384) + pt * 64 + (sq ^ 56 ^ flip_b) for is_white, pt, sq in pieces]
     return white, black
 
 
@@ -88,11 +136,27 @@ def mirror_files(f):
     return torch.where(king_east & (f != PAD), f ^ 7, f)
 
 
-def views(feats_w, white, flip_t, mirror):
+def bucket_and_mirror(f, bucket_lut_t):
+    """Mirror files when own king is on e-h and add king-bucket offset * 768; PAD becomes -1 (int32)."""
+    is_king = (f >= 5 * 64) & (f < 6 * 64)
+    ksq = (f * is_king).sum(1, keepdim=True) - 5 * 64
+    flip = (ksq & 4) != 0
+    msq = torch.where(flip, ksq ^ 7, ksq)
+    idx32 = (msq >> 3) * 4 + (msq & 3)
+    bucket = bucket_lut_t[idx32]
+    valid = f != PAD
+    fm = torch.where(flip & valid, f ^ 7, f)
+    return torch.where(valid, bucket * PAD + fm, -1).to(torch.int32)
+
+
+def views(feats_w, white, flip_t, mirror, bucket_lut_t=None):
     """The network's two inputs, side to move first, from White-perspective feature lists and whether White is
-    to move (bool, b); see mirror_files for mirror."""
+    to move (bool, b); see mirror_files / bucket_and_mirror."""
     feats_b = flip_t[feats_w]
-    if mirror:
+    if bucket_lut_t is not None:
+        feats_w = bucket_and_mirror(feats_w, bucket_lut_t)
+        feats_b = bucket_and_mirror(feats_b, bucket_lut_t)
+    elif mirror:
         feats_w, feats_b = mirror_files(feats_w), mirror_files(feats_b)
     wt = white.unsqueeze(1)
     return torch.where(wt, feats_w, feats_b), torch.where(wt, feats_b, feats_w)
@@ -427,6 +491,215 @@ def screlu_kernels():
             cupy.ElementwiseKernel("T g, T a", "T d", "d = a >= (T)0 && a <= (T)1 ? g * ((T)2 * a) : (T)0", "screlu_grad"))
 
 
+@functools.cache
+def sparse_ft_kernels():
+    import cupy
+    src = r'''
+    extern "C" {
+    __global__ void sparse_ft_fwd(
+        const int* __restrict__ feats,
+        const float* __restrict__ weight,
+        const float* __restrict__ bias,
+        float* __restrict__ pre_out,
+        float* __restrict__ act_out,
+        int N, int H
+    ) {
+        __shared__ int s_feat[32];
+        int row = blockIdx.x;
+        int tid = threadIdx.x;
+        int h = blockIdx.y * blockDim.x + tid;
+        if (tid < 32) s_feat[tid] = feats[row * 32 + tid];
+        __syncthreads();
+        if (h >= H) return;
+        float acc = bias[h];
+        #pragma unroll 4
+        for (int i = 0; i < 32; ++i) {
+            int idx = s_feat[i];
+            if (idx < 0) break;
+            acc += weight[(size_t)idx * H + h];
+        }
+        pre_out[(size_t)row * H + h] = acc;
+        float c = fminf(fmaxf(acc, 0.0f), 1.0f);
+        act_out[(size_t)row * H + h] = c * c;
+    }
+
+    __global__ void sparse_ft_bwd(
+        const int* __restrict__ feats,
+        const float* __restrict__ pre_out,
+        const float* __restrict__ grad_act,
+        float* __restrict__ grad_weight,
+        float* __restrict__ grad_bias,
+        int N, int H
+    ) {
+        __shared__ int s_feat[32];
+        int row = blockIdx.x;
+        int tid = threadIdx.x;
+        int h = blockIdx.y * blockDim.x + tid;
+        if (tid < 32) s_feat[tid] = feats[row * 32 + tid];
+        __syncthreads();
+        if (h >= H) return;
+        float a = pre_out[(size_t)row * H + h];
+        if (a <= 0.0f || a >= 1.0f) return;
+        float g = grad_act[(size_t)row * H + h] * (2.0f * a);
+        if (g == 0.0f) return;
+        atomicAdd(&grad_bias[h], g);
+        #pragma unroll 4
+        for (int i = 0; i < 32; ++i) {
+            int idx = s_feat[i];
+            if (idx < 0) break;
+            atomicAdd(&grad_weight[(size_t)idx * H + h], g);
+        }
+    }
+    }
+    '''
+    mod = cupy.RawModule(code=src)
+    return cupy.asarray, mod.get_function("sparse_ft_fwd"), mod.get_function("sparse_ft_bwd")
+
+
+class SparseFT(torch.autograd.Function):
+    """Sparse feature transformer + SCReLU in one custom CUDA kernel each way. Independent of input
+    vocabulary size (king buckets), with zero dense one-hot allocation and ~2.8M pos/s on RTX 5080."""
+
+    @staticmethod
+    def forward(ctx, feats, weight, bias):
+        view, fwd, _ = sparse_ft_kernels()
+        N = feats.shape[0]
+        H = weight.shape[1]
+        pre = torch.empty((N, H), dtype=weight.dtype, device=weight.device)
+        act = torch.empty((N, H), dtype=weight.dtype, device=weight.device)
+        grid = (N, (H + 255) // 256)
+        fwd(grid, (256,), (view(feats.contiguous()), view(weight.detach().contiguous()),
+                           view(bias.detach().contiguous()), view(pre), view(act), N, H))
+        ctx.save_for_backward(feats, pre)
+        ctx.weight_shape = weight.shape
+        return act
+
+    @staticmethod
+    def backward(ctx, grad_act):
+        view, _, bwd = sparse_ft_kernels()
+        feats, pre = ctx.saved_tensors
+        N = feats.shape[0]
+        V, H = ctx.weight_shape
+        gw = torch.zeros((V, H), dtype=grad_act.dtype, device=grad_act.device)
+        gb = torch.zeros((H,), dtype=grad_act.dtype, device=grad_act.device)
+        grid = (N, (H + 255) // 256)
+        bwd(grid, (256,), (view(feats.contiguous()), view(pre), view(grad_act.detach().contiguous()),
+                           view(gw), view(gb), N, H))
+        return None, gw, gb
+
+
+@functools.cache
+def sparse_ft_pw_kernels():
+    import cupy
+    src = r'''
+    extern "C" {
+    __global__ void sparse_ft_pw_fwd(
+        const int* __restrict__ feats,
+        const float* __restrict__ weight,
+        const float* __restrict__ bias,
+        float* __restrict__ pre_out,
+        float* __restrict__ act_out,
+        int N, int H
+    ) {
+        __shared__ int s_feat[32];
+        int row = blockIdx.x;
+        int tid = threadIdx.x;
+        int halfH = H >> 1;
+        int h = blockIdx.y * blockDim.x + tid;
+        if (tid < 32) s_feat[tid] = feats[row * 32 + tid];
+        __syncthreads();
+        if (h >= halfH) return;
+        float a0 = bias[h];
+        float a1 = bias[h + halfH];
+        #pragma unroll 4
+        for (int i = 0; i < 32; ++i) {
+            int idx = s_feat[i];
+            if (idx < 0) break;
+            const float* wrow = weight + (size_t)idx * H;
+            a0 += wrow[h];
+            a1 += wrow[h + halfH];
+        }
+        pre_out[(size_t)row * H + h] = a0;
+        pre_out[(size_t)row * H + h + halfH] = a1;
+        float c0 = fminf(fmaxf(a0, 0.0f), 1.0f);
+        float c1 = fminf(fmaxf(a1, 0.0f), 1.0f);
+        act_out[(size_t)row * halfH + h] = c0 * c1;
+    }
+
+    __global__ void sparse_ft_pw_bwd(
+        const int* __restrict__ feats,
+        const float* __restrict__ pre_out,
+        const float* __restrict__ grad_act,
+        float* __restrict__ grad_weight,
+        float* __restrict__ grad_bias,
+        int N, int H
+    ) {
+        __shared__ int s_feat[32];
+        int row = blockIdx.x;
+        int tid = threadIdx.x;
+        int halfH = H >> 1;
+        int h = blockIdx.y * blockDim.x + tid;
+        if (tid < 32) s_feat[tid] = feats[row * 32 + tid];
+        __syncthreads();
+        if (h >= halfH) return;
+        float a0 = pre_out[(size_t)row * H + h];
+        float a1 = pre_out[(size_t)row * H + h + halfH];
+        float c0 = fminf(fmaxf(a0, 0.0f), 1.0f);
+        float c1 = fminf(fmaxf(a1, 0.0f), 1.0f);
+        float ga = grad_act[(size_t)row * halfH + h];
+        float g0 = (a0 > 0.0f && a0 < 1.0f) ? (ga * c1) : 0.0f;
+        float g1 = (a1 > 0.0f && a1 < 1.0f) ? (ga * c0) : 0.0f;
+        if (g0 == 0.0f && g1 == 0.0f) return;
+        if (g0 != 0.0f) atomicAdd(&grad_bias[h], g0);
+        if (g1 != 0.0f) atomicAdd(&grad_bias[h + halfH], g1);
+        #pragma unroll 4
+        for (int i = 0; i < 32; ++i) {
+            int idx = s_feat[i];
+            if (idx < 0) break;
+            float* grow = grad_weight + (size_t)idx * H;
+            if (g0 != 0.0f) atomicAdd(&grow[h], g0);
+            if (g1 != 0.0f) atomicAdd(&grow[h + halfH], g1);
+        }
+    }
+    }
+    '''
+    mod = cupy.RawModule(code=src)
+    return cupy.asarray, mod.get_function("sparse_ft_pw_fwd"), mod.get_function("sparse_ft_pw_bwd")
+
+
+class SparseFTPairwise(torch.autograd.Function):
+    """Sparse feature transformer + pairwise clipped multiplication in one custom CUDA kernel each way."""
+
+    @staticmethod
+    def forward(ctx, feats, weight, bias):
+        view, fwd, _ = sparse_ft_pw_kernels()
+        N = feats.shape[0]
+        H = weight.shape[1]
+        halfH = H // 2
+        pre = torch.empty((N, H), dtype=weight.dtype, device=weight.device)
+        act = torch.empty((N, halfH), dtype=weight.dtype, device=weight.device)
+        grid = (N, (halfH + 255) // 256)
+        fwd(grid, (256,), (view(feats.contiguous()), view(weight.detach().contiguous()),
+                           view(bias.detach().contiguous()), view(pre), view(act), N, H))
+        ctx.save_for_backward(feats, pre)
+        ctx.weight_shape = weight.shape
+        return act
+
+    @staticmethod
+    def backward(ctx, grad_act):
+        view, _, bwd = sparse_ft_pw_kernels()
+        feats, pre = ctx.saved_tensors
+        N = feats.shape[0]
+        V, H = ctx.weight_shape
+        halfH = H // 2
+        gw = torch.zeros((V, H), dtype=grad_act.dtype, device=grad_act.device)
+        gb = torch.zeros((H,), dtype=grad_act.dtype, device=grad_act.device)
+        grid = (N, (halfH + 255) // 256)
+        bwd(grid, (256,), (view(feats.contiguous()), view(pre), view(grad_act.detach().contiguous()),
+                           view(gw), view(gb), N, H))
+        return None, gw, gb
+
+
 class SCReLU(torch.autograd.Function):
     """clamp(a, 0, 1) ** 2 with the gradient PyTorch gives that expression, as one CUDA kernel each way.
     The hidden layer of a batch is 200 MB at 1536 units and these operations cost what it costs to move
@@ -451,27 +724,69 @@ class SCReLU(torch.autograd.Function):
 
 
 class Net(torch.nn.Module):
-    def __init__(self, hidden, aux=False, policy=False, teacher=False, dense=True):
+    def __init__(self, hidden, aux=False, policy=False, teacher=False, dense=True,
+                 king_buckets=0, pairwise=False, out_buckets=1):
         super().__init__()
         self.dense = dense
-        self.ft = torch.nn.EmbeddingBag(PAD + 1, hidden, mode="sum", padding_idx=PAD)
+        self.king_buckets = king_buckets
+        self.pairwise = pairwise
+        self.out_buckets = out_buckets
+        if king_buckets > 0:
+            # Factorized king-bucket feature transformer: shared base (768, H) + per-bucket residual
+            # (K, 768, H). Summed into (K*768, H) before SparseFT and folded at export, so inference
+            # has zero factorizer overhead while rare king buckets inherit shared piece-square knowledge.
+            self.ft = None
+            self.base_ft = torch.nn.Parameter(torch.empty(PAD, hidden))
+            self.bucket_ft = torch.nn.Parameter(torch.zeros(king_buckets, PAD, hidden))
+            with torch.no_grad():
+                self.base_ft.uniform_(-0.05, 0.05)
+        else:
+            self.ft = torch.nn.EmbeddingBag(PAD + 1, hidden, mode="sum", padding_idx=PAD)
+            self.base_ft = None
+            self.bucket_ft = None
+            with torch.no_grad():
+                self.ft.weight.uniform_(-0.05, 0.05)
+                self.ft.weight[PAD].zero_()
+        out_dim = hidden if pairwise else 2 * hidden
         self.ft_bias = torch.nn.Parameter(torch.zeros(hidden))
-        self.out = torch.nn.Linear(2 * hidden, 1)
+        self.out = torch.nn.Linear(out_dim, out_buckets)
         # Auxiliary head, used only in training and not exported: predicts the outcome a few plies
         # later from the same hidden layer, as extra signal for the shared first layer.
-        self.aux = torch.nn.Linear(2 * hidden, 1) if aux else None
+        self.aux = torch.nn.Linear(out_dim, out_buckets) if aux else None
         # Policy head, also training only: logits for the played move's from square (first 64)
         # and to square (last 64).
-        self.policy = torch.nn.Linear(2 * hidden, 128) if policy else None
-        with torch.no_grad():
-            self.ft.weight.uniform_(-0.05, 0.05)
-            self.ft.weight[PAD].zero_()
+        self.policy = torch.nn.Linear(out_dim, 128) if policy else None
         # Teacher head, also training only: predicts an earlier network's evaluation. Made after
         # the first layer's initialisation, so a run with a teacher starts from the same weights
         # as one without.
-        self.teach = torch.nn.Linear(2 * hidden, 1) if teacher else None
+        self.teach = torch.nn.Linear(out_dim, 1) if teacher else None
 
-    def forward(self, stm, nstm):
+    def _heads(self, hidden, ob=None):
+        slots = (self.out, self.aux, self.policy, self.teach)
+        heads = [h for h in slots if h is not None]
+        hw = torch.cat([h.weight for h in heads]).view(-1, 2, hidden.shape[2]).permute(1, 2, 0)
+        y = (hidden @ hw).sum(0) + torch.cat([h.bias for h in heads])
+        parts = iter(y.split([h.out_features for h in heads], dim=1))
+        res = []
+        for h in slots:
+            if h is None:
+                res.append(None)
+                continue
+            v = next(parts)
+            if (h is self.out or h is self.aux) and self.out_buckets > 1:
+                v = v.gather(1, ob.unsqueeze(1)).squeeze(1)
+            elif h.out_features == 1:
+                v = v.squeeze(1)
+            res.append(v)
+        return tuple(res)
+
+    def forward(self, stm, nstm, ob=None):
+        if self.king_buckets > 0:
+            n = stm.shape[0]
+            tot = (self.bucket_ft + self.base_ft.unsqueeze(0)).view(self.king_buckets * PAD, -1)
+            fn = SparseFTPairwise if self.pairwise else SparseFT
+            hidden = fn.apply(torch.cat([stm, nstm], dim=0), tot, self.ft_bias).view(2, n, -1)
+            return self._heads(hidden, ob)
         if self.dense:
             return self.forward_dense(stm, nstm)
         a = torch.clamp(self.ft(stm) + self.ft_bias, 0, 1) ** 2
@@ -493,31 +808,51 @@ class Net(torch.nn.Module):
         x.scatter_(1, torch.cat([stm, nstm]), 1.0)
         x[:, PAD] = 1.0
         hidden = SCReLU.apply(x @ torch.cat([w[:PAD], self.ft_bias[None]])).view(2, n, -1)
-        slots = (self.out, self.aux, self.policy, self.teach)
-        heads = [h for h in slots if h is not None]
-        # Each head's weights as (perspective, hidden, output), so no (batch, 2 * hidden) copy is needed.
-        hw = torch.cat([h.weight for h in heads]).view(-1, 2, hidden.shape[2]).permute(1, 2, 0)
-        y = (hidden @ hw).sum(0) + torch.cat([h.bias for h in heads])
-        parts = iter(y.split([h.out_features for h in heads], dim=1))
-        return tuple(next(parts).squeeze(1) if h is not None else None for h in slots)
+        return self._heads(hidden)
 
     def clip(self):
         # Keeps quantised values in range: QA * w and QB * w must fit int16, and the int32
         # output sum must not overflow (see src/nnue.cpp).
         with torch.no_grad():
-            self.ft.weight.clamp_(-1.98, 1.98)
+            if self.king_buckets > 0:
+                self.base_ft.clamp_(-1.98, 1.98)
+                tot = self.bucket_ft + self.base_ft.unsqueeze(0)
+                self.bucket_ft.copy_(tot.clamp(-1.98, 1.98) - self.base_ft.unsqueeze(0))
+            else:
+                self.ft.weight.clamp_(-1.98, 1.98)
             self.out.weight.clamp_(-1.98, 1.98)
 
 
-def export(net, path, mirror):
+def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, out_buckets=1):
     hidden = net.ft_bias.shape[0]
-    ft_w = torch.round(net.ft.weight[:PAD] * QA).to(torch.int16).cpu().numpy()
+    if king_buckets > 0:
+        folded = (net.bucket_ft + net.base_ft.unsqueeze(0)).view(king_buckets * PAD, hidden)
+        ft_w = torch.round(folded * QA).to(torch.int16).cpu().numpy()
+    else:
+        ft_w = torch.round(net.ft.weight[:PAD] * QA).to(torch.int16).cpu().numpy()
     ft_b = torch.round(net.ft_bias * QA).to(torch.int16).cpu().numpy()
+    if pairwise:
+        out_w = torch.round(net.out.weight * QB).to(torch.int16).cpu().numpy()  # [out_buckets, hidden]
+        out_b = torch.round(net.out.bias * (QA * QB)).to(torch.int32).cpu().numpy()  # [out_buckets]
+        with open(path, "wb") as f:
+            f.write(b"CSNO")
+            f.write(struct.pack("<iii", hidden, king_buckets, out_buckets))
+            f.write(bytes(bucket_map))
+            f.write(ft_w.astype("<i2").tobytes())
+            f.write(ft_b.astype("<i2").tobytes())
+            f.write(out_w.astype("<i2").tobytes())
+            f.write(out_b.astype("<i4").tobytes())
+        return
     out_w = torch.round(net.out.weight[0] * QB).to(torch.int16).cpu().numpy()
     out_b = int(round(net.out.bias.item() * QA * QB))
     with open(path, "wb") as f:
-        f.write(b"CSNM" if mirror else b"CSNN")
-        f.write(struct.pack("<i", hidden))
+        if king_buckets > 0:
+            f.write(b"CSNK")
+            f.write(struct.pack("<ii", hidden, king_buckets))
+            f.write(bytes(bucket_map))
+        else:
+            f.write(b"CSNM" if mirror else b"CSNN")
+            f.write(struct.pack("<i", hidden))
         f.write(ft_w.astype("<i2").tobytes())
         f.write(ft_b.astype("<i2").tobytes())
         f.write(out_w.astype("<i2").tobytes())
@@ -594,8 +929,11 @@ def train_streaming(args):
 
     dev = torch.device("cuda")
     flip_t = torch.from_numpy(FLIP).to(dev)
-    net = Net(args.hidden, aux=args.aux_weight > 0, dense=args.ft == "dense").to(dev)
-    opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+    bucket_map = KING_BUCKET_MAPS[args.king_buckets] if args.king_buckets > 0 else None
+    bucket_lut_t = torch.tensor(bucket_map, dtype=torch.int64, device=dev) if bucket_map is not None else None
+    net = Net(args.hidden, aux=args.aux_weight > 0, dense=args.ft == "dense",
+              king_buckets=args.king_buckets, pairwise=args.pairwise, out_buckets=args.out_buckets).to(dev)
+    opt = torch.optim.Adam(net.parameters(), lr=args.lr, fused=(args.king_buckets > 0))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     first_epoch = 1
     state_path = args.out + ".pt"
@@ -605,11 +943,17 @@ def train_streaming(args):
             raise SystemExit(f"{state_path} was started with --epochs {state['args']['epochs']}")
         if state["args"].get("mirror", False) != args.mirror:
             raise SystemExit(f"{state_path} was started {'without' if args.mirror else 'with'} --mirror")
+        if state["args"].get("king_buckets", 0) != args.king_buckets:
+            raise SystemExit(f"{state_path} was started with --king-buckets {state['args'].get('king_buckets', 0)}")
         net.load_state_dict(state["net"])
         opt.load_state_dict(state["opt"])
         sched.load_state_dict(state["sched"])
         first_epoch = state["epoch"] + 1
         print(f"resumed after epoch {state['epoch']}", flush=True)
+    elif args.init_pt:
+        state = torch.load(args.init_pt, map_location=dev)
+        net.load_state_dict(state["net"])
+        print(f"warm-started weights from {args.init_pt} (fresh cosine schedule, lr={args.lr})", flush=True)
 
     def on_gpu(b):
         """Rows as GPU tensors: occupancy, pieces, side to move, and the main and auxiliary targets."""
@@ -623,7 +967,10 @@ def train_streaming(args):
         return occ, pcs, w, target, torch.where(w, future_w, 1 - future_w)
 
     def losses(occ, pcs, w, target, future):
-        main, aux, _, _ = net(*views(decode(occ, pcs), w, flip_t, args.mirror))
+        fw = decode(occ, pcs)
+        ob = ((fw != PAD).sum(1) - 2).div(4, rounding_mode="floor").clamp(0, args.out_buckets - 1) if args.out_buckets > 1 else None
+        stm, nstm = views(fw, w, flip_t, args.mirror, bucket_lut_t)
+        main, aux, _, _ = net(stm, nstm, ob)
         main_loss = torch.mean((torch.sigmoid(main) - target) ** 2)
         if aux is None:
             return main_loss, torch.zeros((), device=dev)
@@ -683,7 +1030,7 @@ def train_streaming(args):
                 va += aux_loss.item() * len(b[0])
         aux_text = f" aux {va / nv:.5f}" if args.aux_weight > 0 else ""
         print(f"epoch {epoch:3d} train {total.item() / seen:.5f} val {v / nv:.5f}{aux_text}  ({time.time() - t0:.0f}s)", flush=True)
-        export(net, f"{args.out}.e{epoch:02d}", args.mirror)
+        export(net, f"{args.out}.e{epoch:02d}", args.mirror, args.king_buckets, bucket_map, args.pairwise, args.out_buckets)
         torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "epoch": epoch,
                     "args": vars(args)}, state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
@@ -691,7 +1038,7 @@ def train_streaming(args):
             print(f"stopped after epoch {epoch} (--stop-after); continue with --resume", flush=True)
             return
 
-    export(net, args.out, args.mirror)
+    export(net, args.out, args.mirror, args.king_buckets, bucket_map, args.pairwise, args.out_buckets)
     print(f"wrote {args.out}")
 
 
@@ -708,6 +1055,14 @@ def main():
                     help="first layer as a matrix product (needs CuPy) or as torch's EmbeddingBag, the slower earlier path")
     ap.add_argument("--mirror", action="store_true",
                     help="mirror each perspective's squares left to right while its king is on files e-h (exports CSNM)")
+    ap.add_argument("--king-buckets", type=int, default=0, choices=(0, 8, 12, 16),
+                    help="horizontally-mirrored king buckets with factorizer (exports CSNK)")
+    ap.add_argument("--pairwise", action="store_true",
+                    help="pairwise clipped multiplication clamp(a[i])*clamp(a[i+H/2]) (exports CSNO, requires --king-buckets)")
+    ap.add_argument("--out-buckets", type=int, default=1, choices=(1, 4, 8),
+                    help="material output buckets (with --pairwise, exports CSNO)")
+    ap.add_argument("--init-pt", default=None,
+                    help="with --shards: load net weights from a .pt checkpoint and run a fresh cosine schedule")
     ap.add_argument("--hidden", type=int, default=128)
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch", type=int, default=16384)
@@ -786,8 +1141,11 @@ def main():
     def to_dev(x):
         return x.to(dev, non_blocking=True)
 
+    bucket_map = KING_BUCKET_MAPS[args.king_buckets] if args.king_buckets > 0 else None
+    bucket_lut_t = torch.tensor(bucket_map, dtype=torch.int64, device=dev) if bucket_map is not None else None
+
     def inputs(idx, mirror=args.mirror):  # idx on data_dev
-        return views(decode(to_dev(occ_t[idx]), to_dev(pcs_t[idx])), to_dev(white_t[idx]), flip_t, mirror)
+        return views(decode(to_dev(occ_t[idx]), to_dev(pcs_t[idx])), to_dev(white_t[idx]), flip_t, mirror, bucket_lut_t)
 
     train_t, val_t = torch.from_numpy(train).to(data_dev), torch.from_numpy(val).to(data_dev)
     teacher = args.teacher is not None
@@ -797,8 +1155,8 @@ def main():
         print(f"teacher {os.path.basename(args.teacher)}: validation loss {tv:.5f} on this run's target", flush=True)
 
     net = Net(args.hidden, aux=args.aux_weight > 0, policy=args.policy_weight > 0, teacher=teacher,
-              dense=args.ft == "dense").to(dev)
-    opt = torch.optim.Adam(net.parameters(), lr=args.lr)
+              dense=args.ft == "dense", king_buckets=args.king_buckets).to(dev)
+    opt = torch.optim.Adam(net.parameters(), lr=args.lr, fused=(args.king_buckets > 0))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     zero = torch.zeros((), device=dev)
 
@@ -848,7 +1206,7 @@ def main():
         print(f"epoch {epoch:3d} train {total / len(train):.5f} val {v / len(val):.5f}{aux_text}  "
               f"({time.time() - t0:.0f}s)", flush=True)
 
-    export(net.cpu(), args.out, args.mirror)
+    export(net.cpu(), args.out, args.mirror, args.king_buckets, bucket_map)
     print(f"wrote {args.out}")
 
 

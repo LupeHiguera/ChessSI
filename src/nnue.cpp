@@ -38,17 +38,23 @@ static const unsigned char* const EmbeddedNetEnd = chesssi_net_end;
 namespace {
 
 constexpr int Inputs = 768;
+constexpr int MaxKingBuckets = 32;
+constexpr int MaxOutBuckets = 16;
 constexpr int Scale = 400;
 constexpr int QA = 255, QB = 64;
 
 // File layout written by nnue/train.py, all little-endian.
 struct Network {
     int hidden = 0;
-    bool mirrored = false;          // magic "CSNM"; "CSNN" otherwise
-    std::vector<int16_t> ftWeights; // [Inputs][hidden]
-    std::vector<int16_t> ftBias;    // [hidden]
-    std::vector<int16_t> outWeights; // [2 * hidden]: side to move first, then the opponent
-    int32_t outBias = 0;
+    bool mirrored = false;            // magic "CSNM", "CSNK", or "CSNO"
+    bool pairwise = false;            // magic "CSNO": pairwise clamp(a[i]) * clamp(a[i + H/2])
+    int numBuckets = 1;               // 1 for CSNN/CSNM, 1..MaxKingBuckets for CSNK/CSNO
+    int outBuckets = 1;               // 1 for CSNN/CSNM/CSNK, 1..MaxOutBuckets for CSNO
+    uint8_t bucketMap[32] = {};       // mirrored king square (rank * 4 + file_0..3) -> bucket
+    std::vector<int16_t> ftWeights;   // [numBuckets * Inputs][hidden]
+    std::vector<int16_t> ftBias;      // [hidden]
+    std::vector<int16_t> outWeights;  // [outBuckets * (pairwise ? hidden : 2 * hidden)]
+    std::vector<int32_t> outBias;     // [outBuckets]
 };
 
 Network net;
@@ -56,15 +62,25 @@ int loadedGeneration = 0;
 
 // What `persp` sees on square s is s ^ orientation: ranks flipped for Black, and with a mirrored network
 // files flipped while that side's king stands on files e-h.
-int orientation(const Position& pos, Color persp, bool mirrored) {
+inline int orientation(const Position& pos, Color persp, bool mirrored) {
     int o = persp == WHITE ? 0 : 56;
     return mirrored && file_of(pos.king_square(persp)) >= 4 ? o ^ 7 : o;
 }
 
-// Feature index from `persp`'s point of view: own pieces first.
-int feature(Color persp, Piece p, Square s, int orient) {
+inline int king_bucket_sq(Color persp, Square ksq) {
+    Square rk = persp == WHITE ? ksq : ksq ^ 56;
+    Square ms = (rk & 4) ? (rk ^ 7) : rk;
+    return net.bucketMap[(ms >> 3) * 4 + (ms & 3)];
+}
+
+inline int king_bucket(const Position& pos, Color persp, bool mirrored) {
+    return mirrored && net.numBuckets > 1 ? king_bucket_sq(persp, pos.king_square(persp)) : 0;
+}
+
+// Feature index from `persp`'s point of view: own pieces first, offset by king bucket.
+inline int feature(Color persp, Piece p, Square s, int orient, int bucket = 0) {
     int side = color_of(p) == persp ? 0 : 384;
-    return side + type_of(p) * 64 + (s ^ orient);
+    return bucket * Inputs + side + type_of(p) * 64 + (s ^ orient);
 }
 
 // Reads `count` values from a byte buffer, advancing `pos`; false if the buffer is too short.
@@ -84,16 +100,37 @@ bool parse(const char* data, size_t size) {
     Network n;
     if (!read(data, size, pos, magic, 4))
         return false;
-    n.mirrored = std::memcmp(magic, "CSNM", 4) == 0;
-    if ((!n.mirrored && std::memcmp(magic, "CSNN", 4) != 0) || !read(data, size, pos, &n.hidden, 1) || n.hidden <= 0
+    bool isPlain = std::memcmp(magic, "CSNN", 4) == 0;
+    bool isMirrored = std::memcmp(magic, "CSNM", 4) == 0;
+    bool isKing = std::memcmp(magic, "CSNK", 4) == 0;
+    bool isPairOut = std::memcmp(magic, "CSNO", 4) == 0;
+    if ((!isPlain && !isMirrored && !isKing && !isPairOut) || !read(data, size, pos, &n.hidden, 1) || n.hidden <= 0
         || n.hidden > 4096 || n.hidden % 32 != 0)
         return false;
-    n.ftWeights.resize(size_t(Inputs) * n.hidden);
+    if (isPairOut && n.hidden % 64 != 0)
+        return false;
+    n.mirrored = isMirrored || isKing || isPairOut;
+    n.pairwise = isPairOut;
+    if (isKing || isPairOut) {
+        if (!read(data, size, pos, &n.numBuckets, 1) || n.numBuckets <= 0 || n.numBuckets > MaxKingBuckets)
+            return false;
+        if (isPairOut && (!read(data, size, pos, &n.outBuckets, 1) || n.outBuckets <= 0 || n.outBuckets > MaxOutBuckets))
+            return false;
+        if (!read(data, size, pos, n.bucketMap, 32))
+            return false;
+        for (uint8_t b : n.bucketMap)
+            if (b >= n.numBuckets)
+                return false;
+    }
+    n.ftWeights.resize(size_t(n.numBuckets) * Inputs * n.hidden);
     n.ftBias.resize(n.hidden);
-    n.outWeights.resize(2 * size_t(n.hidden));
+    size_t outStride = n.pairwise ? size_t(n.hidden) : 2 * size_t(n.hidden);
+    n.outWeights.resize(size_t(n.outBuckets) * outStride);
+    n.outBias.resize(size_t(n.outBuckets));
     if (!read(data, size, pos, n.ftWeights.data(), n.ftWeights.size())
         || !read(data, size, pos, n.ftBias.data(), n.ftBias.size())
-        || !read(data, size, pos, n.outWeights.data(), n.outWeights.size()) || !read(data, size, pos, &n.outBias, 1))
+        || !read(data, size, pos, n.outWeights.data(), n.outWeights.size())
+        || !read(data, size, pos, n.outBias.data(), n.outBias.size()))
         return false;
     // evaluate() needs QA * w to fit int16.
     for (int16_t w : n.outWeights)
@@ -147,47 +184,51 @@ namespace {
 // One perspective's half of an accumulator from scratch: the bias plus the row of every piece. The trainer
 // clips weights to +-1.98, so 32 pieces plus the bias stay within int16.
 void refresh_half(const Position& pos, Color persp, int16_t* half) {
-    const int h = net.hidden, o = orientation(pos, persp, net.mirrored);
+    const int h = net.hidden;
+    const int o = orientation(pos, persp, net.mirrored);
+    const int kb = king_bucket(pos, persp, net.mirrored);
     std::copy(net.ftBias.begin(), net.ftBias.end(), half);
     for (Bitboard b = pos.pieces(); b;) {
         Square s = pop_lsb(b);
-        const int16_t* row = &net.ftWeights[size_t(feature(persp, pos.piece_on(s), s, o)) * h];
+        const int16_t* row = &net.ftWeights[size_t(feature(persp, pos.piece_on(s), s, o, kb)) * h];
         for (int i = 0; i < h; ++i)
             half[i] += row[i];
     }
 }
 
-// A mirrored network's refresh cache, per thread: for each perspective and each of its two orientations, the
-// half last built for it and the pieces it was built from. A rebuild starts from that entry and adds or removes
-// only the pieces that differ, usually a few where a full refresh adds all of them. Integer sums come out the
-// same in any order, so the result equals refresh_half's.
+// Finny refresh cache, per thread: for each perspective, mirror flip and king bucket, the half last built
+// for it and the pieces it was built from. A rebuild diffs against that entry, usually a few pieces instead
+// of all 32. Integer sums come out the same in any order, so the result equals refresh_half's.
 struct CacheEntry {
     std::vector<int16_t> half;
     Bitboard pieces[12] = {}; // by Piece
 };
 thread_local struct {
     int generation = 0;
-    CacheEntry entries[2][2]; // [perspective][files flipped]
+    CacheEntry entries[2][2][MaxKingBuckets]; // [perspective][files flipped][king bucket]
 } cache;
 
 void rebuild_half(const Position& pos, Color persp, int16_t* half) {
     if (cache.generation != loadedGeneration) {
-        for (auto& side : cache.entries)
-            for (CacheEntry& e : side)
-                e = {net.ftBias, {}};
+        for (int s = 0; s < 2; ++s)
+            for (int f = 0; f < 2; ++f)
+                for (int b = 0; b < net.numBuckets; ++b)
+                    cache.entries[s][f][b] = {net.ftBias, {}};
         cache.generation = loadedGeneration;
     }
-    const int h = net.hidden, o = orientation(pos, persp, true);
-    CacheEntry& e = cache.entries[persp][o & 7 ? 1 : 0];
+    const int h = net.hidden;
+    const int o = orientation(pos, persp, true);
+    const int kb = king_bucket(pos, persp, true);
+    CacheEntry& e = cache.entries[persp][o & 7 ? 1 : 0][kb];
     for (Piece p = 0; p < 12; ++p) {
         const Bitboard now = pos.pieces(color_of(p), type_of(p));
         for (Bitboard b = e.pieces[p] & ~now; b;) {
-            const int16_t* row = &net.ftWeights[size_t(feature(persp, p, pop_lsb(b), o)) * h];
+            const int16_t* row = &net.ftWeights[size_t(feature(persp, p, pop_lsb(b), o, kb)) * h];
             for (int i = 0; i < h; ++i)
                 e.half[i] -= row[i];
         }
         for (Bitboard b = now & ~e.pieces[p]; b;) {
-            const int16_t* row = &net.ftWeights[size_t(feature(persp, p, pop_lsb(b), o)) * h];
+            const int16_t* row = &net.ftWeights[size_t(feature(persp, p, pop_lsb(b), o, kb)) * h];
             for (int i = 0; i < h; ++i)
                 e.half[i] += row[i];
         }
@@ -196,14 +237,15 @@ void rebuild_half(const Position& pos, Color persp, int16_t* half) {
     std::copy(e.half.begin(), e.half.end(), half);
 }
 
-// Whether the move d that led to pos changed how `persp` sees the board, with a mirrored network: when that
-// side's king left a square on the other side of the d/e line from where it stands now.
+// Whether the move d that led to pos changed how `persp` sees the board: when that side's king crossed
+// the d/e line or entered a different king bucket.
 bool reoriented(const NNUE::Delta& d, const Position& pos, Color persp) {
     const Piece king = make_piece(persp, KING);
     const Square now = pos.king_square(persp);
     for (int k = 0; k < d.subs; ++k)
-        if (d.subPiece[k] == king && ((d.subSq[k] ^ now) & 4))
-            return true;
+        if (d.subPiece[k] == king)
+            return ((d.subSq[k] ^ now) & 4) != 0
+                || (net.numBuckets > 1 && king_bucket_sq(persp, d.subSq[k]) != king_bucket_sq(persp, now));
     return false;
 }
 
@@ -231,12 +273,13 @@ void apply_both(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, const P
             continue;
         }
         const int o = orientation(pos, c, Mirrored);
+        const int kb = king_bucket(pos, c, Mirrored);
         const int16_t* add[2];
         const int16_t* sub[2];
         for (int k = 0; k < A; ++k)
-            add[k] = &net.ftWeights[size_t(feature(c, d.addPiece[k], d.addSq[k], o)) * h];
+            add[k] = &net.ftWeights[size_t(feature(c, d.addPiece[k], d.addSq[k], o, kb)) * h];
         for (int k = 0; k < S; ++k)
-            sub[k] = &net.ftWeights[size_t(feature(c, d.subPiece[k], d.subSq[k], o)) * h];
+            sub[k] = &net.ftWeights[size_t(feature(c, d.subPiece[k], d.subSq[k], o, kb)) * h];
         apply_rows<A, S>(prev + persp * h, acc + persp * h, add, sub, h);
     }
 }
@@ -315,6 +358,67 @@ int NNUE::evaluate(const Position& pos) {
     // leaves QA * QB, the scale of the output bias. x * w fits int16 (255 * 128 at most, checked on
     // load), so x * (x * w) can be summed in int32 over chunks of 32 and then widened: the int16
     // products vectorize to twice the lanes of the plain x * x * w form, with the same result.
+    if (net.pairwise) {
+        const int halfH = h / 2;
+        const int pc = popcount(pos.pieces());
+        const int ob = net.outBuckets > 1 ? std::clamp((pc - 2) / 4, 0, net.outBuckets - 1) : 0;
+        const int16_t* owBase = &net.outWeights[size_t(ob) * h];
+        int64_t sum = 0;
+#if defined(__AVX2__)
+        const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(QA);
+        auto pw_term = [&](const int16_t* x0, const int16_t* x1, const int16_t* w, int i, __m256i acc) {
+            __m256i v0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x0 + i)), lo), hi);
+            __m256i v1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x1 + i)), lo), hi);
+            __m256i vw = _mm256_mullo_epi16(v0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i)));
+#if defined(__AVXVNNI__)
+            return _mm256_dpwssd_avx_epi32(acc, vw, v1);
+#else
+            return _mm256_add_epi32(acc, _mm256_madd_epi16(vw, v1));
+#endif
+        };
+        for (int half = 0; half < 2; ++half) {
+            const int16_t* x0 = halves[half];
+            const int16_t* x1 = x0 + halfH;
+            const int16_t* w = owBase + size_t(half) * halfH;
+            for (int b = 0; b < halfH; b += 128) {
+                __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
+                int i = b;
+                const int end = std::min(halfH, b + 128);
+                for (; i + 64 <= end; i += 64) {
+                    a0 = pw_term(x0, x1, w, i, a0);
+                    a1 = pw_term(x0, x1, w, i + 16, a1);
+                    a2 = pw_term(x0, x1, w, i + 32, a2);
+                    a3 = pw_term(x0, x1, w, i + 48, a3);
+                }
+                for (; i < end; i += 16)
+                    a0 = pw_term(x0, x1, w, i, a0);
+                __m256i lanes = _mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3));
+                __m128i s = _mm_add_epi32(_mm256_castsi256_si128(lanes), _mm256_extracti128_si256(lanes, 1));
+                s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+                s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+                sum += _mm_cvtsi128_si32(s);
+            }
+        }
+#else
+        for (int half = 0; half < 2; ++half) {
+            const int16_t* x0 = halves[half];
+            const int16_t* x1 = x0 + halfH;
+            const int16_t* w = owBase + size_t(half) * halfH;
+            for (int c = 0; c < halfH; c += 32) {
+                int32_t chunk = 0;
+                for (int i = c; i < c + 32; ++i) {
+                    int16_t v0 = std::clamp<int16_t>(x0[i], 0, QA);
+                    int16_t v1 = std::clamp<int16_t>(x1[i], 0, QA);
+                    chunk += int32_t(int16_t(v0 * w[i])) * v1;
+                }
+                sum += chunk;
+            }
+        }
+#endif
+        sum = sum / QA + net.outBias[ob];
+        return int(sum * Scale / (QA * QB));
+    }
+
     int64_t sum = 0;
 #if defined(__AVX2__)
     // The same integer sum, vectorized by hand: v * w with vpmullw, then (v * w) * v added in pairs
@@ -368,6 +472,6 @@ int NNUE::evaluate(const Position& pos) {
         }
     }
 #endif
-    sum = sum / QA + net.outBias;
+    sum = sum / QA + net.outBias[0];
     return int(sum * Scale / (QA * QB));
 }
