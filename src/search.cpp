@@ -617,6 +617,8 @@ struct Searcher {
                     extension = !pvNode && singularScore < singularBeta - DextMargin && doubleExt[ply] < 10 ? 2 : 1;
                 else if (singularBeta >= beta)
                     return singularBeta;
+                else if (ttScore >= beta)
+                    extension = -1;
             }
 
             Piece moved = pos.piece_on(from_sq(m));
