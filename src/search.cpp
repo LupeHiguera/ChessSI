@@ -78,7 +78,7 @@ PARAM(HistMul, 300, 100, 600)
 PARAM(HistOff, 250, 0, 600)
 PARAM(HistMax, 1600, 600, 4000)
 PARAM(LmrBase, 82, 20, 160) // hundredths
-PARAM(LmrDiv, 172, 100, 320) // hundredths
+PARAM(LmrDiv, 225, 100, 320) // hundredths
 PARAM(LmrMoves, 4, 1, 10)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
@@ -643,6 +643,13 @@ struct Searcher {
                     r = Reductions.r[std::min(depth, 63)][std::min(legalMoves, 63)];
                     if (pvNode)
                         --r;
+                    if (!improving)
+                        ++r;
+                    int qh = history[us][from_sq(m)][to_sq(m)];
+                    for (int back : {1, 2})
+                        if (const int16_t* c = cont_entry(ply, back, m))
+                            qh += *c;
+                    r -= qh / 8192;
                     r = std::clamp(r, 0, depth - 2);
                 }
                 score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
