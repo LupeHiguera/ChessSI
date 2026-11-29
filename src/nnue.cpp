@@ -46,15 +46,25 @@ constexpr int QA = 255, QB = 64;
 // File layout written by nnue/train.py, all little-endian.
 struct Network {
     int hidden = 0;
-    bool mirrored = false;            // magic "CSNM", "CSNK", or "CSNO"
-    bool pairwise = false;            // magic "CSNO": pairwise clamp(a[i]) * clamp(a[i + H/2])
-    int numBuckets = 1;               // 1 for CSNN/CSNM, 1..MaxKingBuckets for CSNK/CSNO
-    int outBuckets = 1;               // 1 for CSNN/CSNM/CSNK, 1..MaxOutBuckets for CSNO
+    bool mirrored = false;            // magic "CSNM", "CSNK", "CSNO", or "CSNL"
+    bool pairwise = false;            // magic "CSNO" or "CSNL": pairwise clamp(a[i]) * clamp(a[i + H/2])
+    bool mlp = false;                 // magic "CSNL": pairwise uint8 -> L1(16, int8) -> L2(32) -> L3(1) + skip
+    int numBuckets = 1;               // 1 for CSNN/CSNM, 1..MaxKingBuckets for CSNK/CSNO/CSNL
+    int outBuckets = 1;               // 1 for CSNN/CSNM/CSNK, 1..MaxOutBuckets for CSNO/CSNL
+    int l1Size = 0;                   // 16 for CSNL (15 nonlinear + 1 direct skip)
+    int l2Size = 0;                   // 32 for CSNL
     uint8_t bucketMap[32] = {};       // mirrored king square (rank * 4 + file_0..3) -> bucket
     std::vector<int16_t> ftWeights;   // [numBuckets * Inputs][hidden]
     std::vector<int16_t> ftBias;      // [hidden]
-    std::vector<int16_t> outWeights;  // [outBuckets * (pairwise ? hidden : 2 * hidden)]
-    std::vector<int32_t> outBias;     // [outBuckets]
+    std::vector<int16_t> outWeights;  // [outBuckets * (pairwise ? hidden : 2 * hidden)] (non-MLP)
+    std::vector<int32_t> outBias;     // [outBuckets] (non-MLP)
+    // CSNL MLP head weights (aligned & transposed [OB][H/4][16][4] for vpdpbusd + NNZ skip)
+    std::vector<int8_t> l1Weights;    // [outBuckets * hidden * 16]
+    std::vector<float> l1Bias;        // [outBuckets * 16]
+    std::vector<float> l2Weights;     // [outBuckets * 32 * 15]
+    std::vector<float> l2Bias;        // [outBuckets * 32]
+    std::vector<float> l3Weights;     // [outBuckets * 32]
+    std::vector<float> l3Bias;        // [outBuckets]
 };
 
 Network net;
@@ -104,18 +114,25 @@ bool parse(const char* data, size_t size) {
     bool isMirrored = std::memcmp(magic, "CSNM", 4) == 0;
     bool isKing = std::memcmp(magic, "CSNK", 4) == 0;
     bool isPairOut = std::memcmp(magic, "CSNO", 4) == 0;
-    if ((!isPlain && !isMirrored && !isKing && !isPairOut) || !read(data, size, pos, &n.hidden, 1) || n.hidden <= 0
+    bool isMlp = std::memcmp(magic, "CSNL", 4) == 0;
+    if ((!isPlain && !isMirrored && !isKing && !isPairOut && !isMlp) || !read(data, size, pos, &n.hidden, 1) || n.hidden <= 0
         || n.hidden > 4096 || n.hidden % 32 != 0)
         return false;
-    if (isPairOut && n.hidden % 64 != 0)
+    if ((isPairOut || isMlp) && n.hidden % 64 != 0)
         return false;
-    n.mirrored = isMirrored || isKing || isPairOut;
-    n.pairwise = isPairOut;
-    if (isKing || isPairOut) {
+    n.mirrored = isMirrored || isKing || isPairOut || isMlp;
+    n.pairwise = isPairOut || isMlp;
+    n.mlp = isMlp;
+    if (isKing || isPairOut || isMlp) {
         if (!read(data, size, pos, &n.numBuckets, 1) || n.numBuckets <= 0 || n.numBuckets > MaxKingBuckets)
             return false;
-        if (isPairOut && (!read(data, size, pos, &n.outBuckets, 1) || n.outBuckets <= 0 || n.outBuckets > MaxOutBuckets))
+        if ((isPairOut || isMlp) && (!read(data, size, pos, &n.outBuckets, 1) || n.outBuckets <= 0 || n.outBuckets > MaxOutBuckets))
             return false;
+        if (isMlp) {
+            if (!read(data, size, pos, &n.l1Size, 1) || !read(data, size, pos, &n.l2Size, 1)
+                || n.l1Size != 16 || n.l2Size != 32)
+                return false;
+        }
         if (!read(data, size, pos, n.bucketMap, 32))
             return false;
         for (uint8_t b : n.bucketMap)
@@ -124,18 +141,34 @@ bool parse(const char* data, size_t size) {
     }
     n.ftWeights.resize(size_t(n.numBuckets) * Inputs * n.hidden);
     n.ftBias.resize(n.hidden);
-    size_t outStride = n.pairwise ? size_t(n.hidden) : 2 * size_t(n.hidden);
-    n.outWeights.resize(size_t(n.outBuckets) * outStride);
-    n.outBias.resize(size_t(n.outBuckets));
     if (!read(data, size, pos, n.ftWeights.data(), n.ftWeights.size())
-        || !read(data, size, pos, n.ftBias.data(), n.ftBias.size())
-        || !read(data, size, pos, n.outWeights.data(), n.outWeights.size())
-        || !read(data, size, pos, n.outBias.data(), n.outBias.size()))
+        || !read(data, size, pos, n.ftBias.data(), n.ftBias.size()))
         return false;
-    // evaluate() needs QA * w to fit int16.
-    for (int16_t w : n.outWeights)
-        if (w < -128 || w > 128)
+    if (isMlp) {
+        n.l1Weights.resize(size_t(n.outBuckets) * size_t(n.hidden) * 16);
+        n.l1Bias.resize(size_t(n.outBuckets) * 16);
+        n.l2Weights.resize(size_t(n.outBuckets) * 32 * 15);
+        n.l2Bias.resize(size_t(n.outBuckets) * 32);
+        n.l3Weights.resize(size_t(n.outBuckets) * 32);
+        n.l3Bias.resize(size_t(n.outBuckets));
+        if (!read(data, size, pos, n.l1Weights.data(), n.l1Weights.size())
+            || !read(data, size, pos, n.l1Bias.data(), n.l1Bias.size())
+            || !read(data, size, pos, n.l2Weights.data(), n.l2Weights.size())
+            || !read(data, size, pos, n.l2Bias.data(), n.l2Bias.size())
+            || !read(data, size, pos, n.l3Weights.data(), n.l3Weights.size())
+            || !read(data, size, pos, n.l3Bias.data(), n.l3Bias.size()))
             return false;
+    } else {
+        size_t outStride = n.pairwise ? size_t(n.hidden) : 2 * size_t(n.hidden);
+        n.outWeights.resize(size_t(n.outBuckets) * outStride);
+        n.outBias.resize(size_t(n.outBuckets));
+        if (!read(data, size, pos, n.outWeights.data(), n.outWeights.size())
+            || !read(data, size, pos, n.outBias.data(), n.outBias.size()))
+            return false;
+        for (int16_t w : n.outWeights)
+            if (w < -128 || w > 128)
+                return false;
+    }
     net = std::move(n);
     ++loadedGeneration;
     return true;
@@ -358,6 +391,102 @@ int NNUE::evaluate(const Position& pos) {
     // leaves QA * QB, the scale of the output bias. x * w fits int16 (255 * 128 at most, checked on
     // load), so x * (x * w) can be summed in int32 over chunks of 32 and then widened: the int16
     // products vectorize to twice the lanes of the plain x * x * w form, with the same result.
+    if (net.mlp) {
+        const int halfH = h / 2;
+        const int pc = popcount(pos.pieces());
+        const int ob = net.outBuckets > 1 ? std::clamp((pc - 2) / 4, 0, net.outBuckets - 1) : 0;
+        alignas(32) uint8_t x[4096];
+#if defined(__AVX2__)
+        const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(QA);
+        for (int half = 0; half < 2; ++half) {
+            const int16_t* a0 = halves[half];
+            const int16_t* a1 = a0 + halfH;
+            uint8_t* dst = x + size_t(half) * halfH;
+            for (int i = 0; i < halfH; i += 32) {
+                __m256i v00 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i)), lo), hi);
+                __m256i v10 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + i)), lo), hi);
+                __m256i v01 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i + 16)), lo), hi);
+                __m256i v11 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + i + 16)), lo), hi);
+                __m256i p0 = _mm256_srli_epi16(_mm256_mullo_epi16(v00, v10), 9);
+                __m256i p1 = _mm256_srli_epi16(_mm256_mullo_epi16(v01, v11), 9);
+                __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+            }
+        }
+        __m256i acc0 = _mm256_setzero_si256();
+        __m256i acc1 = _mm256_setzero_si256();
+        const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(h) * 16];
+        const uint32_t* x4 = reinterpret_cast<const uint32_t*>(x);
+        const int nChunks = h / 4;
+#if !defined(__AVXVNNI__)
+        const __m256i ones = _mm256_set1_epi16(1);
+#endif
+        for (int c = 0; c < nChunks; ++c) {
+            uint32_t v = x4[c];
+            if (!v)
+                continue;
+            __m256i xv = _mm256_set1_epi32(int(v));
+            const __m256i* wp = reinterpret_cast<const __m256i*>(wBase + size_t(c) * 64);
+#if defined(__AVXVNNI__)
+            acc0 = _mm256_dpbusd_avx_epi32(acc0, xv, _mm256_loadu_si256(wp + 0));
+            acc1 = _mm256_dpbusd_avx_epi32(acc1, xv, _mm256_loadu_si256(wp + 1));
+#else
+            __m256i p0 = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp + 0));
+            __m256i p1 = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp + 1));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones));
+#endif
+        }
+        alignas(32) int32_t l1i[16];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 0), acc0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 8), acc1);
+#else
+        for (int half = 0; half < 2; ++half) {
+            const int16_t* a0 = halves[half];
+            const int16_t* a1 = a0 + halfH;
+            uint8_t* dst = x + size_t(half) * halfH;
+            for (int i = 0; i < halfH; ++i) {
+                int v0 = std::clamp<int>(a0[i], 0, QA);
+                int v1 = std::clamp<int>(a1[i], 0, QA);
+                dst[i] = uint8_t((v0 * v1) >> 9);
+            }
+        }
+        int32_t l1i[16] = {};
+        const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(h) * 16];
+        for (int c = 0; c < h / 4; ++c) {
+            const uint8_t* xc = x + c * 4;
+            if ((xc[0] | xc[1] | xc[2] | xc[3]) == 0)
+                continue;
+            const int8_t* wc = wBase + size_t(c) * 64;
+            for (int o = 0; o < 16; ++o)
+                l1i[o] += int(xc[0]) * wc[o * 4 + 0] + int(xc[1]) * wc[o * 4 + 1]
+                        + int(xc[2]) * wc[o * 4 + 2] + int(xc[3]) * wc[o * 4 + 3];
+        }
+#endif
+        constexpr float L1Scale = 1.0f / (127.0f * 64.0f);
+        const float* b1 = &net.l1Bias[size_t(ob) * 16];
+        float h1[15];
+        for (int o = 0; o < 15; ++o) {
+            float v = std::clamp(float(l1i[o]) * L1Scale + b1[o], 0.0f, 1.0f);
+            h1[o] = v * v;
+        }
+        float skip = float(l1i[15]) * L1Scale + b1[15];
+
+        const float* w2 = &net.l2Weights[size_t(ob) * 32 * 15];
+        const float* b2 = &net.l2Bias[size_t(ob) * 32];
+        const float* w3 = &net.l3Weights[size_t(ob) * 32];
+        float out = skip + net.l3Bias[ob];
+        for (int j = 0; j < 32; ++j) {
+            float s = b2[j];
+            const float* w2j = w2 + j * 15;
+            for (int o = 0; o < 15; ++o)
+                s += w2j[o] * h1[o];
+            float v = std::clamp(s, 0.0f, 1.0f);
+            out += w3[j] * (v * v);
+        }
+        return int(out * float(Scale));
+    }
+
     if (net.pairwise) {
         const int halfH = h / 2;
         const int pc = popcount(pos.pieces());
