@@ -61,7 +61,7 @@ struct Network {
     // CSNL MLP head weights (aligned & transposed [OB][H/4][16][4] for vpdpbusd + NNZ skip)
     std::vector<int8_t> l1Weights;    // [outBuckets * hidden * 16]
     std::vector<float> l1Bias;        // [outBuckets * 16]
-    std::vector<float> l2Weights;     // [outBuckets * 32 * 15]
+    std::vector<float> l2Weights;     // [outBuckets * 15 * 32] (transposed at load for AVX2 FMA)
     std::vector<float> l2Bias;        // [outBuckets * 32]
     std::vector<float> l3Weights;     // [outBuckets * 32]
     std::vector<float> l3Bias;        // [outBuckets]
@@ -151,13 +151,19 @@ bool parse(const char* data, size_t size) {
         n.l2Bias.resize(size_t(n.outBuckets) * 32);
         n.l3Weights.resize(size_t(n.outBuckets) * 32);
         n.l3Bias.resize(size_t(n.outBuckets));
+        std::vector<float> l2Raw(size_t(n.outBuckets) * 32 * 15);
         if (!read(data, size, pos, n.l1Weights.data(), n.l1Weights.size())
             || !read(data, size, pos, n.l1Bias.data(), n.l1Bias.size())
-            || !read(data, size, pos, n.l2Weights.data(), n.l2Weights.size())
+            || !read(data, size, pos, l2Raw.data(), l2Raw.size())
             || !read(data, size, pos, n.l2Bias.data(), n.l2Bias.size())
             || !read(data, size, pos, n.l3Weights.data(), n.l3Weights.size())
             || !read(data, size, pos, n.l3Bias.data(), n.l3Bias.size()))
             return false;
+        // Transpose l2Weights [OB][32][15] -> [OB][15][32] so L2 runs in 4 YMM FMA registers.
+        for (int ob = 0; ob < n.outBuckets; ++ob)
+            for (int j = 0; j < 32; ++j)
+                for (int o = 0; o < 15; ++o)
+                    n.l2Weights[size_t(ob) * 15 * 32 + size_t(o) * 32 + j] = l2Raw[size_t(ob) * 32 * 15 + size_t(j) * 15 + o];
     } else {
         size_t outStride = n.pairwise ? size_t(n.hidden) : 2 * size_t(n.hidden);
         n.outWeights.resize(size_t(n.outBuckets) * outStride);
@@ -397,7 +403,26 @@ int NNUE::evaluate(const Position& pos) {
         const int ob = net.outBuckets > 1 ? std::clamp((pc - 2) / 4, 0, net.outBuckets - 1) : 0;
         alignas(32) uint8_t x[4096];
 #if defined(__AVX2__)
+        // Stockfish-style branchless NNZ index table: maps 8-bit non-zero mask to packed uint16 offsets.
+        static const struct NnzTable {
+            alignas(16) uint16_t idx[256][8];
+            uint8_t cnt[256];
+            NnzTable() {
+                for (int m = 0; m < 256; ++m) {
+                    int k = 0;
+                    for (int b = 0; b < 8; ++b)
+                        if (m & (1 << b))
+                            idx[m][k++] = uint16_t(b);
+                    for (int j = k; j < 8; ++j)
+                        idx[m][j] = 0;
+                    cnt[m] = uint8_t(k);
+                }
+            }
+        } nnzTab;
+        alignas(32) uint16_t nnzIdx[1024 + 8];
+        int nnzCount = 0;
         const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(QA);
+        int chunkBase = 0;
         for (int half = 0; half < 2; ++half) {
             const int16_t* a0 = halves[half];
             const int16_t* a1 = a0 + halfH;
@@ -410,36 +435,104 @@ int NNUE::evaluate(const Position& pos) {
                 __m256i p0 = _mm256_srli_epi16(_mm256_mullo_epi16(v00, v10), 9);
                 __m256i p1 = _mm256_srli_epi16(_mm256_mullo_epi16(v01, v11), 9);
                 __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+                int zmask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(packed, lo)));
+                int nz = (~zmask) & 0xFF;
+                __m128i offs = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(nnzTab.idx[nz])),
+                                             _mm_set1_epi16(int16_t(chunkBase)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(nnzIdx + nnzCount), offs);
+                nnzCount += nnzTab.cnt[nz];
+                chunkBase += 8;
             }
         }
-        __m256i acc0 = _mm256_setzero_si256();
-        __m256i acc1 = _mm256_setzero_si256();
+        // 2x unrolled independent accumulator pairs eliminate vpdpbusd 5-cycle latency stall!
+        __m256i acc0a = _mm256_setzero_si256(), acc1a = _mm256_setzero_si256();
+        __m256i acc0b = _mm256_setzero_si256(), acc1b = _mm256_setzero_si256();
         const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(h) * 16];
-        const uint32_t* x4 = reinterpret_cast<const uint32_t*>(x);
-        const int nChunks = h / 4;
+        const int32_t* x4 = reinterpret_cast<const int32_t*>(x);
 #if !defined(__AVXVNNI__)
         const __m256i ones = _mm256_set1_epi16(1);
 #endif
-        for (int c = 0; c < nChunks; ++c) {
-            uint32_t v = x4[c];
-            if (!v)
-                continue;
-            __m256i xv = _mm256_set1_epi32(int(v));
-            const __m256i* wp = reinterpret_cast<const __m256i*>(wBase + size_t(c) * 64);
+        int k = 0;
+        for (; k + 1 < nnzCount; k += 2) {
+            int c0 = nnzIdx[k], c1 = nnzIdx[k + 1];
+            __m256i xv0 = _mm256_set1_epi32(x4[c0]);
+            __m256i xv1 = _mm256_set1_epi32(x4[c1]);
+            const __m256i* wp0 = reinterpret_cast<const __m256i*>(wBase + size_t(c0) * 64);
+            const __m256i* wp1 = reinterpret_cast<const __m256i*>(wBase + size_t(c1) * 64);
 #if defined(__AVXVNNI__)
-            acc0 = _mm256_dpbusd_avx_epi32(acc0, xv, _mm256_loadu_si256(wp + 0));
-            acc1 = _mm256_dpbusd_avx_epi32(acc1, xv, _mm256_loadu_si256(wp + 1));
+            acc0a = _mm256_dpbusd_avx_epi32(acc0a, xv0, _mm256_loadu_si256(wp0 + 0));
+            acc1a = _mm256_dpbusd_avx_epi32(acc1a, xv0, _mm256_loadu_si256(wp0 + 1));
+            acc0b = _mm256_dpbusd_avx_epi32(acc0b, xv1, _mm256_loadu_si256(wp1 + 0));
+            acc1b = _mm256_dpbusd_avx_epi32(acc1b, xv1, _mm256_loadu_si256(wp1 + 1));
 #else
-            __m256i p0 = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp + 0));
-            __m256i p1 = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp + 1));
-            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones));
-            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones));
+            acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 0)), ones));
+            acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 1)), ones));
+            acc0b = _mm256_add_epi32(acc0b, _mm256_madd_epi16(_mm256_maddubs_epi16(xv1, _mm256_loadu_si256(wp1 + 0)), ones));
+            acc1b = _mm256_add_epi32(acc1b, _mm256_madd_epi16(_mm256_maddubs_epi16(xv1, _mm256_loadu_si256(wp1 + 1)), ones));
 #endif
         }
+        if (k < nnzCount) {
+            int c0 = nnzIdx[k];
+            __m256i xv0 = _mm256_set1_epi32(x4[c0]);
+            const __m256i* wp0 = reinterpret_cast<const __m256i*>(wBase + size_t(c0) * 64);
+#if defined(__AVXVNNI__)
+            acc0a = _mm256_dpbusd_avx_epi32(acc0a, xv0, _mm256_loadu_si256(wp0 + 0));
+            acc1a = _mm256_dpbusd_avx_epi32(acc1a, xv0, _mm256_loadu_si256(wp0 + 1));
+#else
+            acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 0)), ones));
+            acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 1)), ones));
+#endif
+        }
+        acc0a = _mm256_add_epi32(acc0a, acc0b);
+        acc1a = _mm256_add_epi32(acc1a, acc1b);
         alignas(32) int32_t l1i[16];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 0), acc0);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 8), acc1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 0), acc0a);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 8), acc1a);
+
+        constexpr float L1Scale = 1.0f / (127.0f * 64.0f);
+        const float* b1 = &net.l1Bias[size_t(ob) * 16];
+        float h1[15];
+        for (int o = 0; o < 15; ++o) {
+            float v = std::clamp(float(l1i[o]) * L1Scale + b1[o], 0.0f, 1.0f);
+            h1[o] = v * v;
+        }
+        float skip = float(l1i[15]) * L1Scale + b1[15];
+
+        // 4-YMM AVX2 FMA for L2 (15 -> 32) + L3 (32 -> 1)
+        const float* w2 = &net.l2Weights[size_t(ob) * 15 * 32];
+        const float* b2 = &net.l2Bias[size_t(ob) * 32];
+        const float* w3 = &net.l3Weights[size_t(ob) * 32];
+        __m256 s0 = _mm256_loadu_ps(b2 + 0);
+        __m256 s1 = _mm256_loadu_ps(b2 + 8);
+        __m256 s2 = _mm256_loadu_ps(b2 + 16);
+        __m256 s3 = _mm256_loadu_ps(b2 + 24);
+        for (int o = 0; o < 15; ++o) {
+            if (h1[o] == 0.0f)
+                continue;
+            __m256 hv = _mm256_set1_ps(h1[o]);
+            const float* w2o = w2 + size_t(o) * 32;
+            s0 = _mm256_fmadd_ps(hv, _mm256_loadu_ps(w2o + 0), s0);
+            s1 = _mm256_fmadd_ps(hv, _mm256_loadu_ps(w2o + 8), s1);
+            s2 = _mm256_fmadd_ps(hv, _mm256_loadu_ps(w2o + 16), s2);
+            s3 = _mm256_fmadd_ps(hv, _mm256_loadu_ps(w2o + 24), s3);
+        }
+        const __m256 f0 = _mm256_setzero_ps(), f1 = _mm256_set1_ps(1.0f);
+        auto screlu_ps = [&](__m256 v) {
+            v = _mm256_min_ps(_mm256_max_ps(v, f0), f1);
+            return _mm256_mul_ps(v, v);
+        };
+        __m256 accf = _mm256_mul_ps(screlu_ps(s0), _mm256_loadu_ps(w3 + 0));
+        accf = _mm256_fmadd_ps(screlu_ps(s1), _mm256_loadu_ps(w3 + 8), accf);
+        accf = _mm256_fmadd_ps(screlu_ps(s2), _mm256_loadu_ps(w3 + 16), accf);
+        accf = _mm256_fmadd_ps(screlu_ps(s3), _mm256_loadu_ps(w3 + 24), accf);
+        __m128 hi4 = _mm256_extractf128_ps(accf, 1);
+        __m128 lo4 = _mm256_castps256_ps128(accf);
+        __m128 sum4 = _mm_add_ps(lo4, hi4);
+        sum4 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+        sum4 = _mm_add_ss(sum4, _mm_shuffle_ps(sum4, sum4, 1));
+        float out = skip + net.l3Bias[ob] + _mm_cvtss_f32(sum4);
+        return int(out * float(Scale));
 #else
         for (int half = 0; half < 2; ++half) {
             const int16_t* a0 = halves[half];
@@ -462,7 +555,6 @@ int NNUE::evaluate(const Position& pos) {
                 l1i[o] += int(xc[0]) * wc[o * 4 + 0] + int(xc[1]) * wc[o * 4 + 1]
                         + int(xc[2]) * wc[o * 4 + 2] + int(xc[3]) * wc[o * 4 + 3];
         }
-#endif
         constexpr float L1Scale = 1.0f / (127.0f * 64.0f);
         const float* b1 = &net.l1Bias[size_t(ob) * 16];
         float h1[15];
@@ -471,20 +563,19 @@ int NNUE::evaluate(const Position& pos) {
             h1[o] = v * v;
         }
         float skip = float(l1i[15]) * L1Scale + b1[15];
-
-        const float* w2 = &net.l2Weights[size_t(ob) * 32 * 15];
+        const float* w2 = &net.l2Weights[size_t(ob) * 15 * 32];
         const float* b2 = &net.l2Bias[size_t(ob) * 32];
         const float* w3 = &net.l3Weights[size_t(ob) * 32];
         float out = skip + net.l3Bias[ob];
         for (int j = 0; j < 32; ++j) {
             float s = b2[j];
-            const float* w2j = w2 + j * 15;
             for (int o = 0; o < 15; ++o)
-                s += w2j[o] * h1[o];
+                s += w2[size_t(o) * 32 + j] * h1[o];
             float v = std::clamp(s, 0.0f, 1.0f);
             out += w3[j] * (v * v);
         }
         return int(out * float(Scale));
+#endif
     }
 
     if (net.pairwise) {
