@@ -20,7 +20,7 @@ endif
 
 # The network compiled in as the default evaluation (OpenBench passes EVALFILE too). Empty: PeSTO.
 # nets/README.md records where each network came from.
-EVALFILE ?= /home/lupe/gemini-work/nets/net31k12p-ob8-h1536-cur.nnue
+EVALFILE ?= /home/lupe/gemini-work/nets/net31k12p-ob8-h1024-cur.nnue
 ifneq ($(EVALFILE),)
     NETFLAGS := -DEVALFILE='"$(abspath $(EVALFILE))"'
 endif
