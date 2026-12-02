@@ -74,6 +74,13 @@ struct TTEntry {
     signed char depth;
     u8 bound, gen, pad;
 };
+struct alignas(64) TTBucket {
+    TTEntry entries[4];
+};
+static_assert(sizeof(TTEntry) == 16 && sizeof(TTBucket) == 64, "TT layout must match src/tt.h");
+static_assert(TT_BITS >= 2 && TT_BITS < 31, "TT_BITS counts entry slots, four per bucket");
+constexpr int TT_BUCKETS = 1 << (TT_BITS - 2);
+
 struct Sample { // one datagen line before formatting: the position, and White-relative score and eval
     u8 board[64];
     u8 stm, castling, ep, pad;
@@ -131,9 +138,10 @@ struct Params {
 // the main thread's correction histories (int in the engine; their values stay within +-CORR_LIMIT). Each
 // game has one; in a match each side has its own, as two engines would.
 struct Tables {
-    TTEntry tt[1 << TT_BITS];
+    TTBucket tt[TT_BUCKETS];
     short corr[2][CORR_SIZE];
     short npcorr[2][2][CORR_SIZE]; // [side to move][keyed colour][hash]
+    short piececorr[2][2][CORR_SIZE]; // [side to move][minor, major][hash]
     // Continuation history (the engine's mainContHist, an int table whose gravity keeps it within +-16384):
     // [earlier piece * 64 + its target][piece * 64 + target], kept for the game and halved at each search
     short conthist[12 * 64][12 * 64];
@@ -141,7 +149,7 @@ struct Tables {
     // cleared when halving leaves the block all zero. Every non-zero entry's block is marked, so the
     // halving before each search can skip the rest: halving zero is a no-op, so the values are the same.
     unsigned chMask[CH_WORDS];
-    unsigned gen, pad[3]; // TT.new_search() at each search; entries keep its low 8 bits, as the engine's uint8_t
+    u8 gen; // zero-initialized by the host; Search::clear keeps the generation
 };
 
 struct Game {
@@ -184,7 +192,7 @@ struct Game {
 };
 struct Net {
     const short *ftw, *ftb, *outw;
-    int outb;
+    const int *outb;
 };
 
 
@@ -338,6 +346,23 @@ __device__ bool legal(const Game* g, u16 m, bool inCheck) {
           || (rook_att(s, occ) & enemy & (g->byType[ROOK] | g->byType[QUEEN])));
 }
 
+// Before a quiet move, test direct and discovered checks as in the CPU search.
+__device__ bool quiet_gives_check(const Game* g, u16 m) {
+    int us = g->stm, k = king_sq(g, us ^ 1), from = m & 63, to = (m >> 6) & 63;
+    u64 occ = (occupied(g) ^ bit(from)) | bit(to);
+    if ((m & (3 << 14)) == M_CASTLING) {
+        int rookFrom = to > from ? from + 3 : from - 4;
+        int rookTo = to > from ? from + 1 : from - 1;
+        occ = (occ ^ bit(rookFrom)) | bit(rookTo);
+        return rook_att(rookTo, occ) & bit(k);
+    }
+    int pt = type_of(g->board[from]);
+    u64 direct = pt == PAWN ? pawn_att(to, us) : pt == KING ? 0 : attacks_bb(pt, to, occ);
+    u64 sliders = (bishop_att(k, occ) & (pcs(g, us, BISHOP) | pcs(g, us, QUEEN)))
+                | (rook_att(k, occ) & (pcs(g, us, ROOK) | pcs(g, us, QUEEN)));
+    return (direct & bit(k)) || (sliders & ~bit(from));
+}
+
 // Just after do_move(m): is the side to move in check? Only the piece on `to` can give it directly, and only a
 // line through `from` can open; castling and en passant (rook, captured pawn) take in_check.
 __device__ bool gives_check(const Game* g, u16 m) {
@@ -362,11 +387,37 @@ __device__ bool gives_check(const Game* g, u16 m) {
 
 // ---- NNUE (one warp per game; this lane's units) ----
 __device__ __forceinline__ short* acc_slot(short* acc, int slot) { return acc + (size_t)slot * 2 * H; }
-// White's view, or Black's (colors swapped, ranks flipped), with files flipped when flip is 7 (see flip_of).
-__device__ __forceinline__ int feat(int persp, int p, int s, int flip) {
-    return persp == 0 ? p * 64 + (s ^ flip) : ((color_of(p) ^ 1) * 6 + type_of(p)) * 64 + (s ^ 56 ^ flip);
+#ifndef KING_BUCKETS
+#define KING_BUCKETS 1
+#endif
+#ifndef OUT_BUCKETS
+#define OUT_BUCKETS 1
+#endif
+#if KING_BUCKETS > 1
+__constant__ u8 BUCKET_MAP[32];
+__device__ __forceinline__ int kb_sq(int persp, int ksq) {
+    int rk = persp == 0 ? ksq : (ksq ^ 56);
+    int ms = (rk & 4) ? (rk ^ 7) : rk;
+    return (int)BUCKET_MAP[(ms >> 3) * 4 + (ms & 3)];
 }
-// A mirrored network (-DMIRROR, "CSNM" files) flips a perspective's view left to right while that side's king
+__device__ __forceinline__ int kb_of(const Game* g, int persp) { return kb_sq(persp, king_sq(g, persp)); }
+#else
+__device__ __forceinline__ int kb_sq(int, int) { return 0; }
+__device__ __forceinline__ int kb_of(const Game*, int) { return 0; }
+#endif
+#ifdef MLP_HEAD
+__constant__ float MLP_L1B[OUT_BUCKETS * 16];
+__constant__ float MLP_L2W[OUT_BUCKETS * 15 * 32];
+__constant__ float MLP_L2B[OUT_BUCKETS * 32];
+__constant__ float MLP_L3W[OUT_BUCKETS * 32];
+__constant__ float MLP_L3B[OUT_BUCKETS];
+#endif
+
+// White's view, or Black's (colors swapped, ranks flipped), with files flipped when flip is 7 and king bucket offset.
+__device__ __forceinline__ int feat(int persp, int p, int s, int flip, int kb = 0) {
+    return kb * 768 + (persp == 0 ? p * 64 + (s ^ flip) : ((color_of(p) ^ 1) * 6 + type_of(p)) * 64 + (s ^ 56 ^ flip));
+}
+// A mirrored network (-DMIRROR, "CSNM"/"CSNK"/"CSNO") flips a perspective's view left to right while that side's king
 // stands on files e-h, as NNUE::orientation in src/nnue.cpp.
 #ifdef MIRROR
 __device__ __forceinline__ int flip_of(const Game* g, int persp) { return king_sq(g, persp) & 4 ? 7 : 0; }
@@ -391,12 +442,12 @@ __device__ __forceinline__ uint4 sub8(uint4 a, uint4 b) {
 }
 
 __device__ void refresh_half(const Game* g, const Net& net, short* a, int persp) {
-    int base = LANE_BASE, flip = flip_of(g, persp);
+    int base = LANE_BASE, flip = flip_of(g, persp), kb = kb_of(g, persp);
     for (int c = 0; c < UNITS; c += 8) {
         uint4 v = load8(net.ftb + UOFF(c));
         for (u64 b = occupied(g); b; b &= b - 1) {
             int s = lsb(b);
-            v = add8(v, load8(net.ftw + (size_t)feat(persp, g->board[s], s, flip) * H + UOFF(c)));
+            v = add8(v, load8(net.ftw + (size_t)feat(persp, g->board[s], s, flip, kb) * H + UOFF(c)));
         }
         store8(a + persp * H + UOFF(c), v);
     }
@@ -411,12 +462,11 @@ __device__ void refresh(const Game* g, const Net& net, short* a) {
 struct Delta {
     int n;
     int piece[4], sq[4];
-    int flipW, flipB;
+    int flipW, flipB, kbW, kbB;
 };
-// net.ftw holds 768 rows of feature weights and then the same rows negated (feature_rows in datagen.py): a removed
-// feature (slots 0 and 2) adds its negated row, one 16x2 add per word where a subtraction takes three on sm_120.
+// net.ftw holds KING_BUCKETS * 768 rows of feature weights and then the same rows negated.
 #ifndef NO_NEG_ROWS
-#define OFF_ROW(k) ((k) % 2 ? 0 : 768)
+#define OFF_ROW(k) ((k) % 2 ? 0 : (KING_BUCKETS * 768))
 #endif
 __device__ void apply_delta(const Net& net, const short* from, short* to, const Delta& d) {
     int base = LANE_BASE;
@@ -430,15 +480,16 @@ __device__ void apply_delta(const Net& net, const short* from, short* to, const 
         for (int persp = 0; persp < 2; ++persp) {
             uint4 v = load8(from + persp * H + UOFF(c)), w[4];
             int flip = persp ? d.flipB : d.flipW;
+            int kb = persp ? d.kbB : d.kbW;
 #pragma unroll
             for (int k = 0; k < 4; ++k)
 #ifdef NO_NEG_ROWS
-                if (k < d.n) w[k] = load8(net.ftw + (size_t)feat(persp, d.piece[k], d.sq[k], flip) * H + UOFF(c));
+                if (k < d.n) w[k] = load8(net.ftw + (size_t)feat(persp, d.piece[k], d.sq[k], flip, kb) * H + UOFF(c));
 #pragma unroll
             for (int k = 0; k < 4; ++k)
                 if (k < d.n) v = k % 2 ? add8(v, w[k]) : sub8(v, w[k]);
 #else
-                if (k < d.n) w[k] = load8(net.ftw + (size_t)(feat(persp, d.piece[k], d.sq[k], flip) + OFF_ROW(k)) * H + UOFF(c));
+                if (k < d.n) w[k] = load8(net.ftw + (size_t)(feat(persp, d.piece[k], d.sq[k], flip, kb) + OFF_ROW(k)) * H + UOFF(c));
 #pragma unroll
             for (int k = 0; k < 4; ++k)
                 if (k < d.n) v = add8(v, w[k]);
@@ -497,17 +548,229 @@ __device__ __forceinline__ int screlu2(unsigned a, unsigned w, int part) {
     part = dp2a_lo(p0, v, part);                            // + (short)(v0 * w0) * v0 + (high half) * 0
     return dp2a_hi(p1, v, part);                            // + (short)(v1 * w1) * v1 + (high half) * 0
 }
-// NNUE::evaluate: the side to move's view first, SCReLU, int16 v * w times v, truncating divisions.
+// Pairwise clipped multiply of two units: part + (short)(v0 * w) * v1 for each half,
+// v0 = clamp(a0, 0, QA), v1 = clamp(a1, 0, QA). Bit-exact with src/nnue.cpp in 7 PTX instructions.
+__device__ __forceinline__ int pairwise2(unsigned a0, unsigned a1, unsigned w, int part) {
+    unsigned v0 = clamp2(a0);                               // bytes v0_lo, 0, v0_hi, 0
+    unsigned v1 = clamp2(a1);                               // bytes v1_lo, 0, v1_hi, 0
+    unsigned p0 = v0 * w;                                   // low half (short)(v0_lo * w_lo)
+    unsigned p1 = (unsigned)dp2a_hi(w, v0 << 8, 0);         // low half (short)(v0_hi * w_hi)
+    part = dp2a_lo(p0, v1, part);                           // + (short)(v0_lo * w_lo) * v1_lo
+    return dp2a_hi(p1, v1, part);                           // + (short)(v0_hi * w_hi) * v1_hi
+}
+#ifdef THREAT_HIDDEN
+// CSNT: compute geometric attacks on the current leaf, including the first blocker.
+// Each lane accumulates two adjacent neurons in each half for both perspectives.
+__device__ int threat_pairwise(const Game* g, const Net& net, const short* head, int part) {
+    static_assert(THREAT_HIDDEN == 128, "CSNT uses two neurons per lane per half");
+    constexpr int ht = THREAT_HIDDEN, vocabulary = THREAT_VOCAB;
+    static_assert(vocabulary == 3072 || vocabulary == 6144, "unsupported CSNT vocabulary");
+    const int unit = 2 * lane_id();
+    const short* weights = net.outw + OUT_BUCKETS * (H + ht);
+    const short* bias = weights + vocabulary * ht;
+    const u64 occ = occupied(g);
+    const int orientW = flip_of(g, 0), orientB = 56 ^ flip_of(g, 1);
+    u64 pawn[2], minor[2], major[2], any[2];
+#if THREAT_VOCAB == 6144
+    u64 rook[2], passed[2];
+#endif
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        const u64 p = pcs(g, c, PAWN);
+        pawn[c] = c == 0 ? ((p & NOT_A) << 7) | ((p & NOT_H) << 9)
+                         : ((p & NOT_A) >> 9) | ((p & NOT_H) >> 7);
+        minor[c] = knight_att(pcs(g, c, KNIGHT));
+        major[c] = 0;
+        for (u64 b = pcs(g, c, BISHOP); b; b &= b - 1)
+            minor[c] |= bishop_att(lsb(b), occ);
+#if THREAT_VOCAB == 6144
+        for (u64 b = pcs(g, c, ROOK); b; b &= b - 1)
+            major[c] |= rook_att(lsb(b), occ);
+        rook[c] = major[c];
+        for (u64 b = pcs(g, c, QUEEN); b; b &= b - 1)
+            major[c] |= rook_att(lsb(b), occ) | bishop_att(lsb(b), occ);
+        // Enemy pawns ahead on the same or adjacent files prevent passage.
+        u64 span = pcs(g, c ^ 1, PAWN);
+        if (c == 0) {
+            span >>= 8; span |= span >> 8; span |= span >> 16; span |= span >> 32;
+        } else {
+            span <<= 8; span |= span << 8; span |= span << 16; span |= span << 32;
+        }
+        passed[c] = p & ~(span | ((span & NOT_A) >> 1) | ((span & NOT_H) << 1));
+#else
+        for (u64 b = pcs(g, c, ROOK) | pcs(g, c, QUEEN); b; b &= b - 1)
+            major[c] |= rook_att(lsb(b), occ);
+        for (u64 b = pcs(g, c, QUEEN); b; b &= b - 1)
+            major[c] |= bishop_att(lsb(b), occ);
+#endif
+        any[c] = pawn[c] | minor[c] | major[c] | king_att_sq(king_sq(g, c));
+    }
+    unsigned w0 = *(const unsigned*)(bias + unit), w1 = *(const unsigned*)(bias + ht/2 + unit);
+    unsigned b0 = w0, b1 = w1;
+    int used = 0;
+    // Native truncates after 32 victims, ordered by channel, colour and ascending square.
+#if THREAT_VOCAB == 6144
+    constexpr int channels[] = {3, 4, 7, 0, 1, 2, 6, 5};
+#else
+    constexpr int channels[] = {3, 0, 1, 2};
+#endif
+    for (int priority = 0; priority < vocabulary / 768 && used < 32; ++priority) {
+        const int channel = channels[priority];
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int enemy = c ^ 1;
+            u64 attacked;
+            switch (channel) {
+                case 0: attacked = pawn[enemy]; break;
+                case 1: attacked = minor[enemy]; break;
+                case 2: attacked = major[enemy]; break;
+                case 3: attacked = any[enemy] & ~any[c]; break;
+#if THREAT_VOCAB == 6144
+                case 4:
+                    attacked = (pawn[enemy] & ~(pcs(g, c, PAWN) | pcs(g, c, KING)))
+                             | (minor[enemy] & (pcs(g, c, ROOK) | pcs(g, c, QUEEN)))
+                             | (rook[enemy] & pcs(g, c, QUEEN));
+                    break;
+                case 5: attacked = pawn[c]; break;
+                case 6: attacked = any[enemy] & (minor[c] | major[c]); break;
+                case 7: attacked = passed[c]; break;
+#endif
+                default: attacked = 0;
+            }
+            for (u64 b = g->byColor[c] & attacked; b && used < 32; b &= b - 1, ++used) {
+                const int sq = lsb(b), pt = type_of(g->board[sq]);
+                const int fw = ((channel * 2 + c) * 6 + pt) * 64 + (sq ^ orientW);
+                const int fb = ((channel * 2 + enemy) * 6 + pt) * 64 + (sq ^ orientB);
+                const short* wrow = weights + fw * ht + unit;
+                const short* brow = weights + fb * ht + unit;
+                w0 = __vadd2(w0, *(const unsigned*)wrow);
+                w1 = __vadd2(w1, *(const unsigned*)(wrow + ht/2));
+                b0 = __vadd2(b0, *(const unsigned*)brow);
+                b1 = __vadd2(b1, *(const unsigned*)(brow + ht/2));
+            }
+        }
+    }
+    const unsigned stm = *(const unsigned*)(head + H/2 + unit);
+    const unsigned opp = *(const unsigned*)(head + (H+ht)/2 + H/2 + unit);
+    part = pairwise2(w0, w1, g->stm == 0 ? stm : opp, part);
+    return pairwise2(b0, b1, g->stm == 0 ? opp : stm, part);
+}
+#endif
+
+// NNUE::evaluate: SCReLU (CSNN/CSNM/CSNK) or Pairwise + Output Buckets (CSNO), bit-exact with src/nnue.cpp.
 __device__ int evaluate(const Game* g, const Net& net, const short* acc) {
     const short* a = acc_slot((short*)acc, g->accTop);
+#ifdef MLP_HEAD
+    static_assert((H % 256) == 0, "MLP_HEAD requires H divisible by 256");
+    constexpr int halfH = H / 2;
+    constexpr int chunks = halfH / 128; // 4-element chunks per lane per half
+    int pc = __popcll(occupied(g));
+    int ob = OUT_BUCKETS > 1 ? min(max((pc - 2) / 4, 0), OUT_BUCKETS - 1) : 0;
+    int lid = lane_id();
+    const int* wBase = (const int*)net.outw + (size_t)ob * (2 * chunks * 16 * 32);
+    int l1a[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+    for (int half = 0; half < 2; ++half) {
+        int persp = half == 0 ? g->stm : g->stm ^ 1;
+        const short* a0 = a + persp * H;
+        const short* a1 = a0 + halfH;
+        for (int k = 0; k < chunks; ++k) {
+            int idx = k * 128 + lid * 4;
+            uint2 p0 = *(const uint2*)(a0 + idx);
+            uint2 p1 = *(const uint2*)(a1 + idx);
+            int v00 = min(max((int)(short)(p0.x & 0xFFFF), 0), QA);
+            int v01 = min(max((int)(short)(p0.x >> 16), 0), QA);
+            int v02 = min(max((int)(short)(p0.y & 0xFFFF), 0), QA);
+            int v03 = min(max((int)(short)(p0.y >> 16), 0), QA);
+            int v10 = min(max((int)(short)(p1.x & 0xFFFF), 0), QA);
+            int v11 = min(max((int)(short)(p1.x >> 16), 0), QA);
+            int v12 = min(max((int)(short)(p1.y & 0xFFFF), 0), QA);
+            int v13 = min(max((int)(short)(p1.y >> 16), 0), QA);
+            unsigned u0 = (unsigned)((v00 * v10) >> 9);
+            unsigned u1 = (unsigned)((v01 * v11) >> 9);
+            unsigned u2 = (unsigned)((v02 * v12) >> 9);
+            unsigned u3 = (unsigned)((v03 * v13) >> 9);
+            int x4 = (int)(u0 | (u1 << 8) | (u2 << 16) | (u3 << 24));
+            if (x4) {
+                const int* wk = wBase + ((half * chunks + k) * 16) * 32 + lid;
+#pragma unroll
+                for (int o = 0; o < 16; ++o)
+                    l1a[o] = __dp4a(x4, wk[o * 32], l1a[o]);
+            }
+        }
+    }
+    constexpr float L1Scale = 1.0f / (127.0f * 64.0f);
+    const float* b1 = MLP_L1B + ob * 16;
+    float h1[15];
+#pragma unroll
+    for (int o = 0; o < 15; ++o) {
+        int sum = __reduce_add_sync(0xffffffffu, l1a[o]);
+        float v = fminf(fmaxf((float)sum * L1Scale + b1[o], 0.0f), 1.0f);
+        h1[o] = v * v;
+    }
+    int skipSum = __reduce_add_sync(0xffffffffu, l1a[15]);
+    float skip = (float)skipSum * L1Scale + b1[15];
+    // 32 lanes = 32 L2 neurons (1 neuron per lane)
+    const float* w2 = MLP_L2W + ob * 15 * 32 + lid;
+    float s = MLP_L2B[ob * 32 + lid];
+#pragma unroll
+    for (int o = 0; o < 15; ++o)
+        s = fmaf(h1[o], w2[o * 32], s);
+    float h2 = fminf(fmaxf(s, 0.0f), 1.0f);
+    float term = (h2 * h2) * MLP_L3W[ob * 32 + lid];
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1)
+        term += __shfl_xor_sync(0xffffffffu, term, off);
+    float out = skip + MLP_L3B[ob] + term;
+    return (int)(out * (float)EVAL_SCALE);
+#else
     int base = LANE_BASE, part = 0;
+#ifdef PAIRWISE
+    static_assert((H % 512) == 0, "PAIRWISE requires H divisible by 512 so lane owns both halves");
+    constexpr int halfH = H / 2;
+    constexpr int halfUnits = UNITS / 2;
+    int pc = __popcll(occupied(g));
+    int ob = OUT_BUCKETS > 1 ? min(max((pc - 2) / 4, 0), OUT_BUCKETS - 1) : 0;
+#ifdef THREAT_HIDDEN
+    constexpr int halfTotal = (H + THREAT_HIDDEN) / 2;
+#else
+    constexpr int halfTotal = halfH;
+#endif
+    const short* owBase = net.outw + (size_t)ob * (2 * halfTotal);
+    for (int half = 0; half < 2; ++half) {
+        int persp = half == 0 ? g->stm : g->stm ^ 1;
+        for (int c = 0; c < halfUnits; c += 8) {
+            uint4 a0v = load8(a + persp * H + UOFF(c));
+            uint4 a1v = load8(a + persp * H + halfH + UOFF(c));
+            uint4 wv = load8(owBase + half * halfTotal + UOFF(c));
+            unsigned a0w[4] = {a0v.x, a0v.y, a0v.z, a0v.w};
+            unsigned a1w[4] = {a1v.x, a1v.y, a1v.z, a1v.w};
+            unsigned ww[4] = {wv.x, wv.y, wv.z, wv.w};
+#ifdef SCALAR_EVAL
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int v0 = min(max((int)(short)(a0w[j / 2] >> (16 * (j % 2))), 0), QA);
+                int v1 = min(max((int)(short)(a1w[j / 2] >> (16 * (j % 2))), 0), QA);
+                int vw = (short)(v0 * (short)(ww[j / 2] >> (16 * (j % 2))));
+                part += vw * v1;
+            }
+#else
+#pragma unroll
+            for (int j = 0; j < 4; ++j) part = pairwise2(a0w[j], a1w[j], ww[j], part);
+#endif
+        }
+    }
+#ifdef THREAT_HIDDEN
+    part = threat_pairwise(g, net, owBase, part);
+#endif
+    int outb = net.outb[ob];
+#else
     for (int half = 0; half < 2; ++half) {
         int persp = half == 0 ? g->stm : g->stm ^ 1;
         for (int c = 0; c < UNITS; c += 8) {
             uint4 av = load8(a + persp * H + UOFF(c)), wv = load8(net.outw + half * H + UOFF(c));
             unsigned aw[4] = {av.x, av.y, av.z, av.w}, ww[4] = {wv.x, wv.y, wv.z, wv.w};
 #ifdef SCALAR_EVAL
-            for (int j = 0; j < 8; ++j) { // unit j of the group: half j % 2 of word j / 2
+            for (int j = 0; j < 8; ++j) {
                 int v = min(max((int)(short)(aw[j / 2] >> (16 * (j % 2))), 0), QA);
                 int vw = (short)(v * (short)(ww[j / 2] >> (16 * (j % 2))));
                 part += vw * v;
@@ -518,12 +781,14 @@ __device__ int evaluate(const Game* g, const Net& net, const short* acc) {
 #endif
         }
     }
-    // part = hi * 65536 + lo with lo in [0, 65535]: each half's total fits an int, and the sum is exact.
+    int outb = net.outb[0];
+#endif
     int hiSum = __reduce_add_sync(0xffffffffu, part >> 16);
     unsigned loSum = __reduce_add_sync(0xffffffffu, (unsigned)(part & 0xFFFF));
     long long sum = ((long long)hiSum << 16) + loSum;
-    sum = sum / QA + net.outb;
+    sum = sum / QA + outb;
     return (int)(sum * EVAL_SCALE / (QA * QB));
+#endif
 }
 
 // Board edits. do_move and undo_move read the position with every lane, and after a __syncwarp() one lane toggles
@@ -562,7 +827,7 @@ __device__ __forceinline__ void b_store(Game* g, const Board& b) {
     g->byColor[1] = b.bc[1];
 }
 
-// Prefetching (no value changes, only when data arrives), off unless PREFETCH is defined: measured on the
+// Extra history prefetches, off unless PREFETCH is defined: measured on the
 // RTX 5060 Ti it made the search 4-11% slower (15 lines a node, most never read before they are evicted).
 // PREFETCH_L1 asks for L1 instead of L2.
 __device__ __forceinline__ void prefetch_line(const void* p) {
@@ -572,20 +837,25 @@ __device__ __forceinline__ void prefetch_line(const void* p) {
     asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
 #endif
 }
-__device__ __forceinline__ TTEntry* tt_entry(TTEntry* tt, u64 key);
+__device__ __forceinline__ unsigned tt_index(u64 key) {
+    return (unsigned)__umul64hi(key, (u64)TT_BUCKETS);
+}
+__device__ __forceinline__ void tt_prefetch(const Tables* tb, u64 key) {
+    if (lane_id() == 0) prefetch_line(&tb->tt[tt_index(key)]);
+}
 __device__ __forceinline__ int pawn_index(const Game* g);
 __device__ __forceinline__ int nonpawn_index(const Game* g, int c);
 enum { PF_NONE, PF_QSEARCH, PF_SEARCH };
 // From the parent's do_move, with the child position already in g: what the child looks up first. Its
-// correction-history entries (both kinds), and in the main search its TT entry and the continuation-history row
+// correction-history entries (both kinds), and in the main search the continuation-history row
 // it scores quiet moves from (the moved piece and its target, 1,536 bytes: 13 lines when not 128-byte aligned).
 // Each lane computes the same indices and takes one address, so one prefetch instruction covers all of them.
-__device__ __forceinline__ void prefetch_child(const Game* g, Tables* tb, u64 key, int piece, int to, int kind) {
+__device__ __forceinline__ void prefetch_child(const Game* g, Tables* tb, int piece, int to, int kind) {
     int lane = lane_id(), us = g->stm;
     int pi = pawn_index(g), n0 = nonpawn_index(g, 0), n1 = nonpawn_index(g, 1);
     const char* row = (const char*)&tb->conthist[piece * 64 + to][0];
-    const char* a = lane == 0 ? (const char*)tt_entry(tb->tt, key)
-                  : lane == 1 ? (const char*)&tb->corr[us][pi]
+    if (lane == 0) return; // the bucket was prefetched by do_move
+    const char* a = lane == 1 ? (const char*)&tb->corr[us][pi]
                   : lane == 2 ? (const char*)&tb->npcorr[us][0][n0]
                   : lane == 3 ? (const char*)&tb->npcorr[us][1][n1]
                               : row + (lane - 4) * 128;
@@ -594,7 +864,7 @@ __device__ __forceinline__ void prefetch_child(const Game* g, Tables* tb, u64 ke
 
 // Position::do_move: plays a pseudo-legal move and returns whether it was legal. With tb and a prefetch kind,
 // it also prefetches what the child will look up first (prefetch_child).
-__device__ bool do_move(Game* g, u16 m, const Net& net, short* acc, Tables* tb = nullptr, int prefetch = PF_NONE,
+__device__ bool do_move(Game* g, u16 m, const Net& net, short* acc, Tables* tb, int prefetch = PF_NONE,
                         bool known = false) { // known: legal() said yes
     __syncwarp();
     int n = g->nstates, top = g->accTop, us = g->stm, them = us ^ 1, fm = g->fullmove;
@@ -710,8 +980,9 @@ __device__ bool do_move(Game* g, u16 m, const Net& net, short* acc, Tables* tb =
     g->fullmove = fm + (us == 1);
     g->accTop = top + 1;
     __syncwarp();
+    tt_prefetch(tb, st.key);
 #ifdef PREFETCH
-    if (prefetch != PF_NONE) prefetch_child(g, tb, st.key, pc, to, prefetch);
+    if (prefetch != PF_NONE) prefetch_child(g, tb, pc, to, prefetch);
 #endif
     // Legal first: the caller undoes an illegal move at once, and nothing ever reads its
     // accumulator, so it is only computed for legal ones. The search checks with legal() before.
@@ -719,11 +990,12 @@ __device__ bool do_move(Game* g, u16 m, const Net& net, short* acc, Tables* tb =
     if (legal) {
         d.flipW = flip_of(g, 0);
         d.flipB = flip_of(g, 1);
+        d.kbW = kb_of(g, 0);
+        d.kbB = kb_of(g, 1);
         apply_delta(net, acc_slot(acc, top), acc_slot(acc, top + 1), d);
 #ifdef MIRROR
-        // The mover's king crossed the d/e line, so its whole view flipped: rebuild that half. The CPU starts from
-        // its refresh cache instead, with the same integers, since sums of rows come out the same in any order.
-        if (type_of(pc) == KING && ((from ^ to) & 4)) refresh_half(g, net, acc_slot(acc, top + 1), us);
+        if (type_of(pc) == KING && (((from ^ to) & 4) || kb_sq(us, from) != kb_sq(us, to)))
+            refresh_half(g, net, acc_slot(acc, top + 1), us);
 #endif
     }
     __syncwarp();
@@ -801,7 +1073,7 @@ __device__ void undo_move(Game* g, u16 m) {
     __syncwarp();
 }
 
-__device__ void do_null_move(Game* g) {
+__device__ void do_null_move(Game* g, Tables* tb) {
     __syncwarp();
     int n = g->nstates, us = g->stm;
     StateInfo st = g->states[n - 1];
@@ -817,6 +1089,7 @@ __device__ void do_null_move(Game* g) {
     g->states[n] = st;
     g->nstates = n + 1;
     g->stm = us ^ 1;
+    tt_prefetch(tb, st.key);
     __syncwarp();
 }
 __device__ void undo_null_move(Game* g) {
@@ -941,9 +1214,20 @@ __device__ int generate(Game* g, u16* list, bool noisy) {
     return n;
 }
 
-// ---- TT (src/tt.cpp: one entry per index; an entry from the current search stays unless the new one,
-// for another position, is at least as deep; keep the old move) ----
-__device__ __forceinline__ TTEntry* tt_entry(TTEntry* tt, u64 key) { return tt + (key >> (64 - TT_BITS)); }
+// ---- TT (src/tt.cpp, bbfb82b3): four entries per multiply-high indexed bucket. ----
+__device__ __forceinline__ TTEntry tt_probe(const Tables* tb, u64 key) {
+    const TTBucket& bucket = tb->tt[tt_index(key)];
+    for (const TTEntry& entry : bucket.entries)
+        if (entry.key == key && entry.bound != BOUND_NONE) return entry;
+    return {};
+}
+__device__ __forceinline__ int tt_worth(const TTEntry& entry, u8 generation) {
+    return entry.bound == BOUND_NONE ? -1000 : (entry.gen == generation ? 256 : 0) + entry.depth;
+}
+__device__ __forceinline__ void tt_new_search(Tables* tb) {
+    if (lane_id() == 0) ++tb->gen;
+    __syncwarp();
+}
 __device__ __forceinline__ int score_to_tt(int s, int ply) {
     return s >= VALUE_MATE_IN_MAX_PLY ? s + ply : s <= -VALUE_MATE_IN_MAX_PLY ? s - ply : s;
 }
@@ -951,30 +1235,40 @@ __device__ __forceinline__ int score_from_tt(int s, int ply) {
     return s >= VALUE_MATE_IN_MAX_PLY ? s - ply : s <= -VALUE_MATE_IN_MAX_PLY ? s + ply : s;
 }
 __device__ void tt_store(Tables* tb, u64 key, u16 move, int score, int depth, int bound) {
-    TTEntry* e = tt_entry(tb->tt, key);
+    // Each game owns this table. Finish all readers before one lane updates the entry.
     __syncwarp();
-    TTEntry old = *e;
-    u8 gen = (u8)tb->gen;
-    // A deeper result for another position, written during this search, stays (every lane agrees).
-    if (old.key != key && old.gen == gen && depth < old.depth) return;
-    if (move == MOVE_NONE && old.key == key) move = old.move;
-    TTEntry n;
-    n.key = key; n.move = move; n.score = (short)score; n.depth = (signed char)depth; n.bound = (u8)bound; n.gen = gen; n.pad = 0;
-    __syncwarp();
-    *e = n;
+    if (lane_id() == 0) {
+        TTBucket& bucket = tb->tt[tt_index(key)];
+        TTEntry* entry = nullptr;
+        for (TTEntry& c : bucket.entries)
+            if (c.key == key && c.bound != BOUND_NONE) {
+                entry = &c;
+                break;
+            }
+        if (!entry) {
+            entry = &bucket.entries[0];
+            for (TTEntry& c : bucket.entries)
+                if (tt_worth(c, tb->gen) < tt_worth(*entry, tb->gen)) entry = &c;
+            if (entry->bound != BOUND_NONE && entry->gen == tb->gen && depth < entry->depth)
+                entry = nullptr;
+        }
+        if (entry) {
+            if (move == MOVE_NONE && entry->key == key) move = entry->move;
+            *entry = {key, move, (short)score, (signed char)depth, (u8)bound, tb->gen, 0};
+        }
+    }
     __syncwarp();
 }
 // Search::clear(): an empty TT and correction history.
 __device__ void clear_tables(Tables* tb) {
-    TTEntry z;
-    z.key = 0; z.move = 0; z.score = 0; z.depth = 0; z.bound = 0; z.gen = 0; z.pad = 0;
-    for (int i = lane_id(); i < (1 << TT_BITS); i += 32) tb->tt[i] = z;
+    for (int i = lane_id(); i < 4 * TT_BUCKETS; i += 32)
+        tb->tt[i / 4].entries[i % 4] = {};
     for (int i = lane_id(); i < 2 * CORR_SIZE; i += 32) (&tb->corr[0][0])[i] = 0;
     for (int i = lane_id(); i < 4 * CORR_SIZE; i += 32) (&tb->npcorr[0][0][0])[i] = 0;
+    for (int i = lane_id(); i < 4 * CORR_SIZE; i += 32) (&tb->piececorr[0][0][0])[i] = 0;
     int4* ch = reinterpret_cast<int4*>(&tb->conthist[0][0]);
     for (int i = lane_id(); i < CH_BLOCKS; i += 32) ch[i] = make_int4(0, 0, 0, 0);
     for (int i = lane_id(); i < CH_WORDS; i += 32) tb->chMask[i] = 0;
-    if (lane_id() == 0) tb->gen = 0;
     __syncwarp();
 }
 
@@ -989,11 +1283,11 @@ __device__ __forceinline__ bool is_quiet(const Game* g, u16 m) {
 __device__ bool see_ge(const Game* g, u16 m, int threshold);
 // The continuation-history entry for quiet move m after the move `back` plies earlier (the engine's
 // cont_entry), or null at the root, after a null move, or with continuation history off.
-__device__ __forceinline__ short* cont_entry(Game* g, Tables* tb, int on, int ply, int back, u16 m) {
+__device__ __forceinline__ short* cont_entry(Game* g, Tables* tb, int on, int ply, int back, u16 m, u8 moved) {
     if (!on || ply < back) return nullptr;
     u16 prev = g->moveStack[ply - back];
     if (prev == MOVE_NONE) return nullptr;
-    return &tb->conthist[g->pieceStack[ply - back] * 64 + ((prev >> 6) & 63)][g->board[m & 63] * 64 + ((m >> 6) & 63)];
+    return &tb->conthist[g->pieceStack[ply - back] * 64 + ((prev >> 6) & 63)][moved * 64 + ((m >> 6) & 63)];
 }
 // Move order exactly as src/search.cpp scores it: the TT move, captures by MVV-LVA (in the main search those
 // that lose material by SEE go below every quiet move), a queen promotion, the two killers, then quiet moves
@@ -1014,8 +1308,8 @@ __device__ void score_moves(Game* g, Tables* tb, int contHist, const u16* list, 
         else if (ply >= 0 && m == g->killers[ply][1]) s = 70000;
         else if (ply >= 0) {
             s = g->history[g->stm][from][to];
-            if (const short* c = cont_entry(g, tb, contHist, ply, 1, m)) s += *c;
-            if (const short* c = cont_entry(g, tb, contHist, ply, 2, m)) s += *c;
+            if (const short* c = cont_entry(g, tb, contHist, ply, 1, m, g->board[m & 63])) s += *c;
+            if (const short* c = cont_entry(g, tb, contHist, ply, 2, m, g->board[m & 63])) s += *c;
         }
         else s = 0;
         scores[i] = s;
@@ -1035,8 +1329,8 @@ __device__ __forceinline__ void mark_cont(Tables* tb, const short* c) {
 // Gravity moves history and both continuation entries toward +-16384 by the same bonus.
 __device__ void update_history(Game* g, Tables* tb, int contHist, int ply, u16 m, int bonus) {
     int& h = g->history[g->stm][m & 63][(m >> 6) & 63];
-    short* c1 = cont_entry(g, tb, contHist, ply, 1, m);
-    short* c2 = cont_entry(g, tb, contHist, ply, 2, m);
+    short* c1 = cont_entry(g, tb, contHist, ply, 1, m, g->board[m & 63]);
+    short* c2 = cont_entry(g, tb, contHist, ply, 2, m, g->board[m & 63]);
     int v = h, v1 = c1 ? *c1 : 0, v2 = c2 ? *c2 : 0;
     v += bonus - v * abs(bonus) / 16384;
     v1 += bonus - v1 * abs(bonus) / 16384;
@@ -1064,11 +1358,21 @@ __device__ __forceinline__ int nonpawn_index(const Game* g, int c) {
     h ^= h >> 29;
     return (int)(h >> 50);
 }
-// The network's eval plus what correction history has learned for these pawns and non-pawn pieces.
+// Fold the high and low halves of a full product, as CPU piece_index does.
+__device__ __forceinline__ u64 fold(u64 x, u64 k) { return (x * k) ^ __umul64hi(x, k); }
+__device__ __forceinline__ int piece_index(const Game* g, int a, int b) {
+    u64 keyed = g->byType[a] | g->byType[b] | g->byType[KING];
+    u64 h = fold(g->byType[a], 0x9E3779B97F4A7C15ULL) ^ fold(g->byType[b], 0xC2B2AE3D27D4EB4FULL)
+          ^ fold(g->byType[KING], 0x165667B19E3779F9ULL) ^ fold(g->byColor[0] & keyed, 0xD6E8FEB86659FD93ULL);
+    return int(fold(h, 0xBF58476D1CE4E5B9ULL) >> 50);
+}
 __device__ int corrected_eval(const Game* g, const Net& net, const short* acc, const Tables* tb) {
     int us = g->stm;
     int nonPawn = tb->npcorr[us][0][nonpawn_index(g, 0)] + tb->npcorr[us][1][nonpawn_index(g, 1)];
-    int e = evaluate(g, net, acc) + (tb->corr[us][pawn_index(g)] + nonPawn / 2) / 16;
+    // CPU CorrMinor and CorrMajor are both 32 in sixty-fourths.
+    int pieces = tb->piececorr[us][0][piece_index(g, KNIGHT, BISHOP)]
+               + tb->piececorr[us][1][piece_index(g, ROOK, QUEEN)];
+    int e = evaluate(g, net, acc) + (tb->corr[us][pawn_index(g)] + nonPawn / 2 + pieces / 2) / 16;
     return min(max(e, -VALUE_MATE_IN_MAX_PLY + 1), VALUE_MATE_IN_MAX_PLY - 1);
 }
 // Moves the entries toward the search result, more for deeper searches; the gravity term keeps them within
@@ -1078,16 +1382,22 @@ __device__ void update_corrhist(const Game* g, Tables* tb, int diff, int depth) 
     short* e = &tb->corr[us][pawn_index(g)];
     short* nw = &tb->npcorr[us][0][nonpawn_index(g, 0)];
     short* nb = &tb->npcorr[us][1][nonpawn_index(g, 1)];
+    short* minor = &tb->piececorr[us][0][piece_index(g, KNIGHT, BISHOP)];
+    short* major = &tb->piececorr[us][1][piece_index(g, ROOK, QUEEN)];
     __syncwarp();
-    int v = *e, vw = *nw, vb = *nb;
+    int v = *e, vw = *nw, vb = *nb, minorValue = *minor, majorValue = *major;
     int bonus = min(max(diff * depth / 4, -CORR_LIMIT / 4), CORR_LIMIT / 4);
     v += bonus - v * abs(bonus) / CORR_LIMIT;
     vw += bonus - vw * abs(bonus) / CORR_LIMIT;
     vb += bonus - vb * abs(bonus) / CORR_LIMIT;
+    minorValue += bonus - minorValue * abs(bonus) / CORR_LIMIT;
+    majorValue += bonus - majorValue * abs(bonus) / CORR_LIMIT;
     __syncwarp();
     *e = (short)v;
     *nw = (short)vw;
     *nb = (short)vb;
+    *minor = (short)minorValue;
+    *major = (short)majorValue;
     __syncwarp();
 }
 __device__ u16 pick_move(u16* list, int* scores, int n, int i) {
@@ -1137,19 +1447,19 @@ __device__ bool see_ge(const Game* g, u16 m, int threshold) {
     }
     return result;
 }
-__device__ u16 first_legal_move(Game* g, const Net& net, short* acc, int ply) {
+__device__ u16 first_legal_move(Game* g, const Net& net, short* acc, int ply, Tables* tb) {
     u16* list = g->moves[ply];
     int n = generate(g, list, false);
     __syncwarp();
     for (int i = 0; i < n; ++i) {
         u16 m = list[i];
-        bool legal = do_move(g, m, net, acc);
+        bool legal = do_move(g, m, net, acc, tb);
         undo_move(g, m);
         if (legal) return m;
     }
     return MOVE_NONE;
 }
-__device__ bool has_legal_move(Game* g, const Net& net, short* acc, int ply) {
+__device__ bool has_legal_move(Game* g, const Net& net, short* acc, int ply, Tables* tb) {
     int us = g->stm, k = king_sq(g, us);
     u64 own = g->byColor[us], occ = occupied(g);
     for (u64 b = own & ~g->byType[KING]; b; b &= b - 1) {
@@ -1170,7 +1480,7 @@ __device__ bool has_legal_move(Game* g, const Net& net, short* acc, int ply) {
         }
         if (targets) return true;
     }
-    return first_legal_move(g, net, acc, ply) != MOVE_NONE;
+    return first_legal_move(g, net, acc, ply, tb) != MOVE_NONE;
 }
 
 // The states of a call. A search call starts in S_ENTRY, a quiescence call in Q_ENTRY; the others
@@ -1274,8 +1584,8 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
             bool hit = false;
             TTEntry e = {};
             if (!f.excl) {
-                PB(6) e = *tt_entry(tb->tt, f.key); PE(6)
-                hit = e.key == f.key && e.bound != BOUND_NONE;
+                PB(6) e = tt_probe(tb, f.key); PE(6)
+                hit = e.bound != BOUND_NONE;
             }
             f.ttMove = hit ? e.move : MOVE_NONE;
             f.ttScore = hit ? score_from_tt(e.score, f.ply) : 0;
@@ -1286,21 +1596,31 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                     RETURN(f.ttScore)
             }
             PB(5) f.staticEval = f.inCheck ? -VALUE_INF : corrected_eval(g, net, acc, tb); PE(5)
-            if (!f.excl) g->evalStack[f.ply] = f.staticEval;
-            f.improving = !f.inCheck && f.ply >= 2 && f.staticEval > g->evalStack[f.ply - 2];
+            g->evalStack[f.ply] = f.staticEval;
+            f.improving = false;
+            if (!f.inCheck) {
+                int prev = f.ply >= 2 ? g->evalStack[f.ply - 2] : -VALUE_INF;
+                if (prev == -VALUE_INF)
+                    prev = f.ply >= 4 ? g->evalStack[f.ply - 4] : -VALUE_INF;
+                f.improving = prev == -VALUE_INF || f.staticEval > prev;
+            }
+            int eval = f.staticEval;
+            if (!f.inCheck && abs(f.ttScore) < VALUE_MATE_IN_MAX_PLY
+                && (f.ttBound == BOUND_EXACT || (f.ttBound == BOUND_LOWER && f.ttScore > eval)
+                    || (f.ttBound == BOUND_UPPER && f.ttScore < eval)))
+                eval = f.ttScore;
             int us = g->stm;
             if (!f.root && !f.pvNode && !f.inCheck && !f.excl && f.depth <= p.rfpDepth && g->states[g->nstates - 1].rule50 + f.depth < 100
                 && abs(f.beta) < VALUE_MATE_IN_MAX_PLY && (g->byColor[us] & ~(g->byType[PAWN] | g->byType[KING]))) {
-                if (abs(f.staticEval) < VALUE_MATE_IN_MAX_PLY && f.staticEval - p.rfpMargin * (f.depth - (p.rfpImproving && f.improving)) >= f.beta)
-                    RETURN(has_legal_move(g, net, acc, f.ply) ? f.staticEval : 0)
+                if (abs(eval) < VALUE_MATE_IN_MAX_PLY && eval - p.rfpMargin * (f.depth - (p.rfpImproving && f.improving)) >= f.beta)
+                    RETURN(has_legal_move(g, net, acc, f.ply, tb) ? eval : 0)
             }
             bool hasPieces = (g->byColor[us] & ~g->byType[PAWN] & ~g->byType[KING]) != 0;
-            if (!f.pvNode && !f.inCheck && !f.root && !f.excl && f.depth >= p.nmpDepth && hasPieces && g->moveStack[f.ply - 1] != MOVE_NONE && f.staticEval >= f.beta) {
-                int R = p.nmpBase + f.depth / p.nmpDiv + (p.nmpEvalDiv ? min((f.staticEval - f.beta) / p.nmpEvalDiv, p.nmpEvalMax) : 0);
+            if (!f.pvNode && !f.inCheck && !f.root && !f.excl && f.depth >= p.nmpDepth && hasPieces && g->moveStack[f.ply - 1] != MOVE_NONE && eval >= f.beta) {
+                int R = p.nmpBase + f.depth / p.nmpDiv + (p.nmpEvalDiv ? min((eval - f.beta) / p.nmpEvalDiv, p.nmpEvalMax) : 0);
                 g->moveStack[f.ply] = MOVE_NONE;
-                g->doubleExt[f.ply + 1] = g->doubleExt[f.ply];
                 __syncwarp();
-                do_null_move(g);
+                do_null_move(g, tb);
                 CALL(S_NULL_DONE, S_ENTRY, -f.beta, -f.beta + 1, f.depth - 1 - R, in_check(g))
             }
             f.state = S_MOVES;
@@ -1341,8 +1661,10 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 ++f.i;
                 if (m == f.excl) continue;
                 bool quiet = is_quiet(g, m);
-                if (!f.pvNode && !f.inCheck && quiet && f.depth <= p.lmpDepth && f.best > -VALUE_MATE_IN_MAX_PLY && f.quietCount >= (p.lmpBase + f.depth * f.depth) / (p.lmpImproving && !f.improving ? 2 : 1)) continue;
-                if (!f.pvNode && !f.inCheck && quiet && f.depth <= p.futDepth && f.best > -VALUE_MATE_IN_MAX_PLY && f.staticEval + p.futMargin * f.depth <= f.alpha) continue;
+                if (!f.pvNode && !f.inCheck && quiet && f.depth <= p.lmpDepth && f.best > -VALUE_MATE_IN_MAX_PLY && f.quietCount >= (p.lmpBase + f.depth * f.depth) / (p.lmpImproving && !f.improving ? 2 : 1)
+                    && !quiet_gives_check(g, m)) continue;
+                if (!f.pvNode && !f.inCheck && quiet && f.depth <= p.futDepth && f.best > -VALUE_MATE_IN_MAX_PLY && f.staticEval + p.futMargin * f.depth <= f.alpha
+                    && !quiet_gives_check(g, m)) continue;
                 if (!f.pvNode && !f.inCheck && quiet && f.depth <= p.histPruneDepth && f.best > -VALUE_MATE_IN_MAX_PLY && scores[f.i - 1] < -p.histPruneMargin * f.depth) continue;
                 if (!f.root && !f.inCheck && f.depth <= p.seeDepth && f.best > -VALUE_MATE_IN_MAX_PLY) {
                     PB(7) bool seeOk = see_ge(g, m, quiet ? -p.seeQuiet * f.depth : -p.seeCapture * f.depth * f.depth); PE(7)
@@ -1421,6 +1743,11 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 int r = p.lmr[min(f.depth, 63)][min(f.legalMoves, 63)];
                 if (p.lmrImproving && !f.improving) ++r;
                 if (f.pvNode) --r;
+                int qh = g->history[g->stm ^ 1][f.m & 63][(f.m >> 6) & 63];
+                for (int back = 1; back <= 2; ++back)
+                    if (const short* c = cont_entry(g, tb, p.contHist, f.ply, back, f.m, g->pieceStack[f.ply]))
+                        qh += *c;
+                r -= qh / 8192;
                 f.r = max(0, min(r, f.depth - 2));
             }
             CALL(S_RED_DONE, S_ENTRY, -f.alpha - 1, -f.alpha, newDepth - f.r, givesCheck)
@@ -1579,9 +1906,7 @@ __device__ void think_start(Game* g, Tables* tb, u64 nodeLimit) {
     for (int i = lane; i < MAX_PLY + 1; i += 32) g->moveStack[i] = 0;
     for (int i = lane; i < MAX_PLY + 2; i += 32) g->doubleExt[i] = 0;
     int stm = g->stm;
-    unsigned gen = tb->gen;
-    __syncwarp();
-    tb->gen = gen + 1; // TT.new_search()
+    tt_new_search(tb);
     g->nodes = 0;
     g->nodeLimit = nodeLimit;
     g->stopped = 0;
@@ -1649,7 +1974,7 @@ __device__ bool think_run(Game* g, const Net& net, const Params& p, short* acc, 
         ++depth;
         state = T_DEPTH;
     }
-    if (best == MOVE_NONE) best = first_legal_move(g, net, acc, 0);
+    if (best == MOVE_NONE) best = first_legal_move(g, net, acc, 0, tb);
     __syncwarp();
     g->thinkBest = best;
     g->thinkScore = bestScore;
@@ -1666,7 +1991,7 @@ __device__ bool is_noisy(const Game* g, u16 m) {
 
 // Sets up each game's accumulator and clears its TT and correction history (Search::clear()); the host
 // has written the position, its single state and the counters.
-extern "C" __global__ void datagen_setup(Game* games, int n, const short* ftw, const short* ftb, const short* outw, int outb,
+extern "C" __global__ void datagen_setup(Game* games, int n, const short* ftw, const short* ftb, const short* outw, const int* outb,
                                           short* accs, Tables* tables) {
     Net net = {ftw, ftb, outw, outb};
     int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -1681,7 +2006,7 @@ extern "C" __global__ void datagen_setup(Game* games, int n, const short* ftw, c
 }
 
 // Plays one ply of every unfinished game.
-extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, const short* ftb, const short* outw, int outb,
+extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, const short* ftb, const short* outw, const int* outb,
                                          const Params* params, short* accs, Tables* tables, unsigned long long nodes,
                                          unsigned long long budget) {
     Net net = {ftw, ftb, outw, outb};
@@ -1694,7 +2019,7 @@ extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, co
     Tables* tb = tables + w;
     if (g->thinkState == T_IDLE) { // a new ply
         if (g->ply >= MAX_PLIES) { g->result = 0.5f; g->done = 1; return; }
-        if (first_legal_move(g, net, acc, 0) == MOVE_NONE) {
+        if (first_legal_move(g, net, acc, 0, tb) == MOVE_NONE) {
             g->result = in_check(g) ? (g->stm == 0 ? 0.0f : 1.0f) : 0.5f;
             g->done = 1;
             return;
@@ -1736,7 +2061,7 @@ extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, co
     g->winStreak = ws;
     if (ws >= WIN_PLIES) { g->result = 1.0f; g->done = 1; return; }
     if (ws <= -WIN_PLIES) { g->result = 0.0f; g->done = 1; return; }
-    do_move(g, best, net, acc);
+    do_move(g, best, net, acc, tb);
     // Keep only the new position's accumulator, in slot 0 (the values are the same at any depth).
     short* top = acc_slot(acc, g->accTop);
     int base = LANE_BASE;
@@ -1753,7 +2078,7 @@ extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, co
 // Rescoring (gpu/datagen.py rescore, as gpu/ref.cpp's score mode): one search per position from a cold
 // start: datagen_setup has cleared the game's tables, think_start gives a fresh Searcher, and the search's
 // score goes to scores[], White-relative. The game is then done.
-extern "C" __global__ void score_step(Game* games, int n, const short* ftw, const short* ftb, const short* outw, int outb,
+extern "C" __global__ void score_step(Game* games, int n, const short* ftw, const short* ftb, const short* outw, const int* outb,
                                       const Params* params, short* accs, Tables* tables, unsigned long long nodes,
                                       unsigned long long budget, int* scores) {
     Net net = {ftw, ftb, outw, outb};
@@ -1849,7 +2174,7 @@ __device__ __forceinline__ u64 splitmix64(u64& x) {
 // with its own RNG seeded by the game's id), a fresh accumulator and cleared tables. A game whose
 // opening runs out of legal moves is marked done with result -1 and gets no samples.
 extern "C" __global__ void datagen_opening(Game* games, const int* slots, int k, const u8* start, const u64* ids, u64 seed,
-                                           int randomPlies, const short* ftw, const short* ftb, const short* outw, int outb,
+                                           int randomPlies, const short* ftw, const short* ftb, const short* outw, const int* outb,
                                            short* accs, Tables* tables) {
     int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = lane_id();
     if (w >= k) return;
@@ -1868,7 +2193,7 @@ extern "C" __global__ void datagen_opening(Game* games, const int* slots, int k,
         __syncwarp();
         for (int j = 0; j < n; ++j) {
             u16 m = list[j];
-            bool ok = do_move(g, m, net, acc);
+            bool ok = do_move(g, m, net, acc, tables + slot);
             undo_move(g, m);
             if (ok) {
                 legal[nl++] = m;
@@ -1880,7 +2205,7 @@ extern "C" __global__ void datagen_opening(Game* games, const int* slots, int k,
             break;
         }
         u16 m = legal[splitmix64(rng) % (u64)nl];
-        do_move(g, m, net, acc);
+        do_move(g, m, net, acc, tables + slot);
         __syncwarp();
     }
     clear_tables(tables + slot);
@@ -1918,9 +2243,8 @@ extern "C" __global__ void datagen_profile(const Game* games, int n, long long* 
 // ---- Matches: network A against network B at a fixed node count (issue #31, testing) ----
 // Each side keeps its own TT, as two engines would; the side to move refreshes its accumulator with
 // its own network at every ply. Games end as in our fastchess SPRTs: checkmate, stalemate, threefold
-// repetition, the fifty-move rule, insufficient material, or adjudication (resign when the scores
-// from White's view stay at 400 or more, or -400 or less, for 6 plies running, i.e. 3 moves of each
-// engine; a draw from move 40 when |score| <= 10 for 16 plies running); 600 plies is a draw.
+// repetition, the fifty-move rule, insufficient material, or the native fastchess score adjudicators.
+// The GPU also draws at its 600-ply limit.
 __device__ bool insufficient(const Game* g) {
     u64 heavy = g->byType[PAWN] | g->byType[ROOK] | g->byType[QUEEN];
     return !heavy && __popcll(g->byType[KNIGHT] | g->byType[BISHOP]) <= 1;
@@ -1961,14 +2285,28 @@ __device__ __forceinline__ bool a_to_move(const Game* g) {
     return (g->thinkState == T_IDLE ? g->stm : g->rootStm) == g->aColor;
 }
 
+// fastchess f618e34 feeds each mover's own UCI score into the two-sided trackers.
+__device__ __forceinline__ void update_match_adjudication(int rawScore, int halfmoveClock, int& resignPlies, int& drawPlies) {
+    int absoluteCp = abs(rawScore) * 100 / 337; // native net40 UCI normalization truncates toward zero
+    resignPlies = absoluteCp >= 400 ? resignPlies + 1 : 0;
+    drawPlies = absoluteCp <= 10 ? (halfmoveClock == 0 ? 1 : drawPlies + 1) : 0;
+}
+
+__device__ __forceinline__ int match_adjudication_result(int stm, int fullmove, int lastScore, int resignPlies, int drawPlies) {
+    if (resignPlies >= 6 && lastScore < 0) return stm == 0 ? 2 : 0; // last mover resigned
+    if (fullmove - 1 >= 40 && drawPlies >= 16) return 1;
+    return -1;
+}
+
 // One kernel launch's share of game g's current ply, for the side to move: its network, constants and tables.
 __device__ void match_ply(Game* g, const Net& net, const Params& p, short* acc, Tables* tb, unsigned long long nodes,
                           unsigned long long budget) {
     bool idle = g->thinkState == T_IDLE; // otherwise a search is under way, in some position of its tree
     int result = -1;
     if (idle) { // a new ply
-        if (first_legal_move(g, net, acc, 0) == MOVE_NONE) result = in_check(g) ? (g->stm == 0 ? 0 : 2) : 1;
+        if (first_legal_move(g, net, acc, 0, tb) == MOVE_NONE) result = in_check(g) ? (g->stm == 0 ? 0 : 2) : 1;
         else if (g->states[g->nstates - 1].rule50 >= 100 || insufficient(g) || threefold(g) || g->ply >= 600) result = 1;
+        else if (g->ply > 0) result = match_adjudication_result(g->stm, g->fullmove, g->thinkScore, g->resignPlies, g->drawPlies);
         if (result >= 0) {
             __syncwarp();
             g->matchResult = result;
@@ -1985,23 +2323,11 @@ __device__ void match_ply(Game* g, const Net& net, const Params& p, short* acc, 
     if (!think_run(g, net, p, acc, tb, budget)) return;
     int score = g->thinkScore;
     u16 best = g->thinkBest;
-    int whiteScore = g->stm == 0 ? score : -score;
-    int rp = g->resignPlies, dp = g->drawPlies, fm = g->fullmove;
-    rp = whiteScore >= 400 ? (rp > 0 ? rp + 1 : 1) : whiteScore <= -400 ? (rp < 0 ? rp - 1 : -1) : 0;
-    dp = (fm >= 40 && abs(whiteScore) <= 10) ? dp + 1 : 0;
-    if (rp >= 6) result = 2;
-    else if (rp <= -6) result = 0;
-    else if (dp >= 16) result = 1;
-    __syncwarp();
+    int rp = g->resignPlies, dp = g->drawPlies;
+    do_move(g, best, net, acc, tb);
+    update_match_adjudication(score, g->states[g->nstates - 1].rule50, rp, dp);
     g->resignPlies = rp;
     g->drawPlies = dp;
-    __syncwarp();
-    if (result >= 0) {
-        g->matchResult = result;
-        __syncwarp();
-        return;
-    }
-    do_move(g, best, net, acc);
     int pl = g->ply;
     __syncwarp();
     g->accTop = 0;
@@ -2010,8 +2336,8 @@ __device__ void match_ply(Game* g, const Net& net, const Params& p, short* acc, 
 }
 
 // A ply of every game, for whichever side is to move.
-extern "C" __global__ void match_step(Game* games, int n, const short* ftwA, const short* ftbA, const short* outwA, int outbA,
-                                      const short* ftwB, const short* ftbB, const short* outwB, int outbB,
+extern "C" __global__ void match_step(Game* games, int n, const short* ftwA, const short* ftbA, const short* outwA, const int* outbA,
+                                      const short* ftwB, const short* ftbB, const short* outwB, const int* outbB,
                                       const Params* pa, const Params* pb, int perGame,
                                       short* accs, Tables* tablesA, Tables* tablesB, unsigned long long nodes,
                                       unsigned long long budget) {
@@ -2028,7 +2354,7 @@ extern "C" __global__ void match_step(Game* games, int n, const short* ftwA, con
 // A ply of the games where `side` (0: A, 1: B) is to move, with that side's network, constants, accumulators,
 // tables and node count; the others wait. Run once per side, from a build of each side's hidden size, it plays
 // what match_step plays.
-extern "C" __global__ void match_side(Game* games, int n, const short* ftw, const short* ftb, const short* outw, int outb,
+extern "C" __global__ void match_side(Game* games, int n, const short* ftw, const short* ftb, const short* outw, const int* outb,
                                       const Params* p, int perGame, short* accs, Tables* tables, int side,
                                       unsigned long long nodes, unsigned long long budget) {
     int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;

@@ -20,7 +20,9 @@ n = dg.capacity
 fens = [l.split(" | ")[0].strip() for l in open(path) if l.strip()]
 chunks = [fens[i:i + n] for i in range(0, len(fens) - n + 1, n)]
 starts = [cp.asarray(np.stack([D.compact(f) for f in ch])) for ch in chunks]
-net_args = (dg.ftw, dg.ftb, dg.outw, np.int32(dg.outb))
+# Older gpu/ directories accepted the output bias by value. Bucketed builds take its device pointer.
+outb = dg.outb if isinstance(dg.outb, cp.ndarray) else np.int32(dg.outb)
+net_args = (dg.ftw, dg.ftb, dg.outw, outb)
 done, scores = cp.zeros(n, cp.int32), cp.zeros(n, cp.int32)
 grid_t = ((n + 127) // 128,)
 grid_w = dg.blocks(n) if hasattr(dg, "blocks") else ((n + 3) // 4,)  # one game per GS lanes, or per warp
