@@ -1,0 +1,6 @@
+# FIXTURE — not a ChessSI gauntlet. The ratings below are made up so the
+# rating.txt parser can be tested. They must not be plotted as engine strength.
+Opponent      CCRL    W    D    L  Score  Perf
+sample-a      1400   10    2    8  0.550  1414
+sample-b      1600    4    2   14  0.250  1382
+Rating: 1400 +/- 40 (95%), 0 time forfeits excluded
