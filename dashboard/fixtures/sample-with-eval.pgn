@@ -1,0 +1,10 @@
+[Event "FIXTURE sample with eval comments"]
+[Site "dashboard/fixtures"]
+[Date "2026.12.02"]
+[Round "1"]
+[White "sample-engine"]
+[Black "sample-engine"]
+[Result "1-0"]
+[Annotator "Synthetic fixture. These eval comments were not produced by ChessSI."]
+
+1. e4 {+0.30/10 0.08s} e5 {-0.22/11 0.08s} 2. Qh5 {+0.55/12 0.10s} Nc6 {-0.40/12 0.09s} 3. Bc4 {+1.40/14 0.12s} Nf6 {-0.80/13 0.10s} 4. Qxf7# {+M1/8 0.05s} 1-0
