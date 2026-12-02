@@ -2149,9 +2149,12 @@ extern "C" __global__ void datagen_collect(const Game* games, int n, int* done, 
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const Game* g = games + i;
-    done[i] = g->done; result[i] = g->result; nsamples[i] = g->nsamples; plies[i] = g->ply;
+    done[i] = g->done; result[i] = g->result; nsamples[i] = g->nsamples;
+    // A decisive search is logged before resignation ends the game without making that move.
+    const bool adjudicated = g->done && (g->winStreak >= WIN_PLIES || g->winStreak <= -WIN_PLIES);
+    plies[i] = g->ply + int(adjudicated);
     for (int k = 0; k < g->nsamples; ++k) samples[(size_t)i * MAX_SAMPLES + k] = g->samples[k];
-    for (int k = 0; k < g->ply && k < MAX_PLIES; ++k) {
+    for (int k = 0; k < plies[i] && k < MAX_PLIES; ++k) {
         int* l = plyLog + ((size_t)i * MAX_PLIES + k) * 3;
         l[0] = g->plyBest[k]; l[1] = g->plyScore[k]; l[2] = g->plyNodes[k];
     }
