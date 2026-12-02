@@ -4,8 +4,31 @@ Every network ChessSI has used as its default, newest first. All are trained onl
 games and searches (see the rules in `AGENTS.md`). The default is the Makefile's `EVALFILE`; any file
 here can also be loaded with `setoption name EvalFile value <path>`.
 
-Architecture so far: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
+The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
+
+## net41-csnt-k12-h1024-ht128-ep24-cur.nnue
+
+Net41 is Gemini 4 Neon's CSNT v1 network. Relative to net40, it adds a separate 128-unit threat branch at leaf evaluation. Its positional transformer uses 12 king buckets, 1,024 hidden units, pairwise activation and eight output buckets. The SHA-256 of the default export is `3571bc4c215b6a88e686e6b2550e0349c5f3f5ed5fd346edc0a9ec06e8de714a`. The tested net40 control was `567cba91a8befdee1e1275cd475e5875956983648c6c13c18e0a1b7d1e89f961`.
+
+The 5080 trained the first stage on 3,974,817,875 ChessSI positions. The scatter directories were g10s, g11s, g12s, g13s, g14s, g15s, g16s, g17s, g172s, g18s, g19s, g19bs, g20s, g20bs, g21s, g21bs and g22s. The final stage used the same list beginning at g17s, containing 1,227,535,584 positions. Each stage evaluated 20,000,000 held rows. Final validation loss was 0.00736 with EMA.
+
+The two stages used the trainer from the local `gemini/csnt-threats` implementation, CSNT v1 at `19b38097`. Set `TRAINER` to that revision's `nnue/train.py` and `SHARD_ROOT` to the scattered ChessSI data. The second trainer invocation reads the full-precision checkpoint from the first.
+
+```bash
+generations=(g10s g11s g12s g13s g14s g15s g16s g17s g172s g18s g19s g19bs g20s g20bs g21s g21bs g22s)
+wide=()
+recent=()
+for name in "${generations[@]}"; do wide+=(--shards "$SHARD_ROOT/$name"); done
+for name in "${generations[@]:7}"; do recent+=(--shards "$SHARD_ROOT/$name"); done
+arch=(--hidden 1024 --king-buckets 12 --pairwise --out-buckets 8 --threat-hidden 128)
+shared=(--batch 32768 --seed 41 --aux-weight 1.0 --future-plies 4 --group 6)
+base=net41-csnt-k12-h1024-ht128-ep24.nnue
+python "$TRAINER" "${wide[@]}" "$base" "${arch[@]}" "${shared[@]}" --epochs 24 --lr 0.0014
+python "$TRAINER" "${recent[@]}" net41-csnt-k12-h1024-ht128-ep24-cur.nnue "${arch[@]}" "${shared[@]}" --epochs 3 --lr 0.0002 --ema 0.999 --init-pt "$base.pt"
+```
+
+In the timed match against net40, net41 won 826 games, drew 1,671 and lost 747. Fastchess reported **+8.46 ±6.28 logistic Elo** and +16.12 ±11.96 normalized Elo. The normalized [0, 10] SPRT accepted H1 with LLR 2.98 at 10+0.1, one thread and 16 MiB hash per engine. The UHO opening book was played with colors reversed, 10 concurrent games on borrowed WSL cores 0–11. The 1,622 scored pairs had pentanomial counts [15, 348, 818, 425, 16]. One additional draw lacked its reverse game when the tournament stopped and is excluded. GPT-6 (Astra Chan) ran the timed match and independently reproduced all scored pairs, both hashes and W/D/L. Default bench is 40,967 nodes.
 
 ## net28-h1536.nnue
 
