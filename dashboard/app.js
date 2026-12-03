@@ -1,8 +1,8 @@
 /* ChessSI self-play desk. All numbers come from data/index.json. */
 
 const STATUS = {
-  pass: "Passed",
-  fail: "Failed",
+  pass: "H1 accepted",
+  fail: "H0 accepted",
   inconclusive: "Inconclusive",
   stopped: "Stopped",
   running: "Running",
@@ -66,8 +66,45 @@ function fmtElo(value, error) {
 }
 
 function eloLabel(run) {
-  if (run.elo_text && !run.elo_text.includes(",") && run.elo_text.length < 40) return run.elo_text;
-  return fmtElo(run.elo, run.elo_error);
+  if (run.elo != null) return fmtElo(run.elo, run.elo_error);
+  if (run.elo_text) return String(run.elo_text).replaceAll("+/-", "±");
+  return "—";
+}
+
+function niceLimit(value, dir) {
+  const abs = Math.abs(value) || 1;
+  const step = 10 ** Math.floor(Math.log10(abs));
+  const unit = step >= abs / 2 ? step / 2 : step;
+  return dir < 0 ? Math.floor(value / unit) * unit : Math.ceil(value / unit) * unit;
+}
+
+function commitLink(hash) {
+  if (!hash) return null;
+  const short = String(hash).slice(0, 8);
+  return el("a", {
+    class: "commit",
+    href: "https://github.com/LupeHiguera/ChessSI/commit/" + encodeURIComponent(hash),
+    title: hash,
+  }, [short]);
+}
+
+function withAlpha(color, alpha) {
+  if (typeof color === "string" && /^#[0-9a-fA-F]{6}$/.test(color)) {
+    const r = parseInt(color.slice(1, 3), 16);
+    const g = parseInt(color.slice(3, 5), 16);
+    const b = parseInt(color.slice(5, 7), 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  return color;
+}
+
+function ratingLabel(row) {
+  let name = row.name || "";
+  if (row.commit) {
+    const hash = String(row.commit).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    name = name.replace(new RegExp("^Main\\s+" + hash + ":\\s*"), "");
+  }
+  return name;
 }
 
 function fmtLlr(value) {
@@ -102,11 +139,18 @@ function llrTrack(run) {
   const scale = llrScale(run);
   const track = el("span", { class: "track" });
   track.append(el("span", { class: "zero" }));
+  const bound = Math.max(Math.abs(scale.lo), Math.abs(scale.hi)) || 2.94;
+  const mark = (value) => {
+    const node = el("span", { class: "bound" });
+    const pos = 50 + (value / bound) * 50;
+    node.style.left = Math.max(0, Math.min(100, pos)) + "%";
+    return node;
+  };
+  track.append(mark(scale.lo), mark(scale.hi));
   if (run.llr == null) {
     track.title = "LLR was not in the source";
     return el("span", { class: "llr" }, [el("b", {}, ["—"]), track]);
   }
-  const bound = Math.max(Math.abs(scale.lo), Math.abs(scale.hi)) || 2.94;
   const t = Math.max(-1, Math.min(1, run.llr / bound));
   const fill = el("i", { class: t < 0 ? "neg" : "pos" });
   const end = 50 + t * 50;
@@ -173,9 +217,12 @@ const errorBars = {
         const y1 = chart.scales.y.getPixelForValue(raw.yMin);
         const y2 = chart.scales.y.getPixelForValue(raw.yMax);
         const x = point.x;
+        const top = Math.min(y1, y2);
         ctx.save();
+        ctx.fillStyle = withAlpha(dataset.borderColor, 0.15);
+        ctx.fillRect(x - 3, top, 6, Math.abs(y2 - y1));
         ctx.strokeStyle = dataset.borderColor;
-        ctx.lineWidth = 1.25;
+        ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(x, y1);
         ctx.lineTo(x, y2);
@@ -198,7 +245,7 @@ const plyline = {
     const { chartArea, ctx } = chart;
     if (!chartArea || x < chartArea.left || x > chartArea.right) return;
     ctx.save();
-    ctx.strokeStyle = "rgba(224,177,90,.9)";
+    ctx.strokeStyle = "rgba(236,231,214,.85)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x, chartArea.top);
@@ -348,13 +395,17 @@ function renderSprt(root) {
   const filters = el("div", { class: "filters" });
   const choices = [
     ["all", `All ${countWhere((r) => !r.fixture)}`],
-    ["pass", `Passed ${countWhere((r) => !r.fixture && r.status === "pass")}`],
-    ["fail", `Failed ${countWhere((r) => !r.fixture && r.status === "fail")}`],
+    ["pass", `H1 ${countWhere((r) => !r.fixture && r.status === "pass")}`],
+    ["fail", `H0 ${countWhere((r) => !r.fixture && r.status === "fail")}`],
     ["undecided", `Undecided ${countWhere((r) => !r.fixture && r.status !== "pass" && r.status !== "fail")}`],
     ["samples", `Sample ${countWhere((r) => r.fixture)}`],
   ];
   for (const [id, label] of choices) {
-    const button = el("button", { type: "button", class: state.filter === id ? "on" : "" }, [label]);
+    const button = el("button", {
+      type: "button",
+      class: state.filter === id ? "on" : "",
+      "aria-pressed": state.filter === id ? "true" : "false",
+    }, [label]);
     button.addEventListener("click", () => {
       state.filter = id;
       render();
@@ -374,24 +425,27 @@ function renderSprt(root) {
   root.append(el("div", { class: "toolbar" }, [filters, search]));
 
   const selected = state.sprtId && runs().find((run) => run.id === state.sprtId);
+  const layout = el("div", { class: "sprt-layout" + (selected ? " has-detail" : "") });
   if (state.sprtId && !selected) {
     root.append(el("p", { class: "note" }, ["That run is not in the current data."]));
   } else if (selected) {
-    root.append(renderDetail(selected));
+    layout.append(renderDetail(selected));
   }
 
   const list = visibleRuns();
-  root.append(el("p", { class: "note" }, [`${list.length} shown`]));
+  const showWdl = list.some((run) => run.wins != null);
+  const tableBlock = el("div", { class: "sprt-table" });
+  tableBlock.append(el("p", { class: "note" }, [`${list.length} shown`]));
 
-  const head = el("tr", {}, [
-    th("Status", null),
-    th("Date", "date"),
+  const headCells = [
+    th("Status", null, "col-status"),
+    th("Date", "date", "col-date"),
     th("Patch", "title"),
-    th("Games", "games"),
-    th("W / D / L", null),
-    th("Elo", "elo"),
-    th("LLR", "llr"),
-  ]);
+    th("Games", "games", "col-games"),
+  ];
+  if (showWdl) headCells.push(th("W / D / L", null, "col-wdl"));
+  headCells.push(th("Elo", "elo", "col-elo"), th("LLR", "llr", "col-llr"));
+  const head = el("tr", {}, headCells);
   const body = el("tbody");
   for (const run of list) {
     const title = el("div", { class: "title" }, [
@@ -400,15 +454,18 @@ function renderSprt(root) {
     ]);
     const elo = el("div", { class: "num" }, [eloLabel(run)]);
     if (run.elo_is_prescreen) elo.append(el("span", { class: "tag" }, ["pre-screen"]));
-    const row = el("tr", { "data-id": run.id, tabindex: "0", class: run.id === state.sprtId ? "selected" : "" }, [
-      el("td", {}, [pills(run)]),
-      el("td", { class: "date" }, [run.fixture ? "sample" : run.date || "—"]),
+    const cells = [
+      el("td", { class: "col-status" }, [pills(run)]),
+      el("td", { class: "date col-date" }, [run.fixture ? "sample" : run.date || "—"]),
       el("td", {}, [title]),
-      el("td", {}, [gamesCell(run)]),
-      el("td", { class: "num", title: run.wins == null ? "W/D/L was not in the source" : "Wins / draws / losses for the candidate" }, [wdl(run)]),
-      el("td", {}, [elo]),
-      el("td", {}, [llrTrack(run)]),
-    ]);
+      el("td", { class: "col-games" }, [gamesCell(run)]),
+    ];
+    if (showWdl) {
+      cells.push(el("td", { class: "num col-wdl", title: run.wins == null ? "W/D/L was not in the source" : "Wins / draws / losses for the candidate" }, [wdl(run)]));
+    }
+    cells.push(el("td", { class: "col-elo" }, [elo]), el("td", { class: "col-llr" }, [llrTrack(run)]));
+    const rowClass = [run.id === state.sprtId ? "selected" : "", run.status || ""].filter(Boolean).join(" ");
+    const row = el("tr", { "data-id": run.id, tabindex: "0", class: rowClass }, cells);
     row.addEventListener("click", () => {
       location.hash = "#/sprt/" + run.id;
     });
@@ -420,11 +477,17 @@ function renderSprt(root) {
     });
     body.append(row);
   }
-  root.append(el("div", { class: "table-wrap" }, [el("table", { class: "rows" }, [el("thead", {}, [head]), body])]));
+  tableBlock.append(el("div", { class: "table-wrap" }, [el("table", { class: "rows" }, [el("thead", {}, [head]), body])]));
+  layout.append(tableBlock);
+  root.append(layout);
 }
 
-function th(label, key) {
-  if (!key) return el("th", {}, [label]);
+function th(label, key, className) {
+  const cell = el("th", className ? { class: className } : {});
+  if (!key) {
+    cell.append(label);
+    return cell;
+  }
   const mark = state.sortKey === key ? (state.sortDir < 0 ? " ↓" : " ↑") : "";
   const button = el("button", { type: "button" }, [label + mark]);
   button.addEventListener("click", () => {
@@ -435,7 +498,8 @@ function th(label, key) {
     }
     render();
   });
-  return el("th", {}, [button]);
+  cell.append(button);
+  return cell;
 }
 
 function renderDetail(run) {
@@ -445,9 +509,10 @@ function renderDetail(run) {
       "Fixture. These numbers were written so the charts have a curve to draw. They are not a ChessSI test.",
     ]));
   }
-  const heading = el("h2", {}, [run.title || "Run"]);
-  box.append(heading);
-  box.append(el("p", {}, [pills(run)]));
+  box.append(el("div", { class: "detail-head" }, [
+    el("h2", {}, [run.title || "Run"]),
+    pills(run),
+  ]));
   const meta = [run.fixture ? "sample" : run.date, run.model, run.kind, run.result].filter(Boolean).join(" · ");
   box.append(el("p", { class: "meta" }, [meta]));
 
@@ -459,8 +524,12 @@ function renderDetail(run) {
   if (run.nelo != null) facts.append(stat("nElo", fmtElo(run.nelo, run.nelo_error)));
   const scale = llrScale(run);
   facts.append(stat("LLR", run.llr == null ? "—" : fmtLlr(run.llr)));
+  facts.append(stat(
+    "LLR bounds",
+    `${fmtLlr(scale.lo)} / ${fmtLlr(scale.hi)}${scale.assumed ? " (usual α=β=0.05)" : ""}`,
+  ));
   const bounds = run.elo0 == null ? "not recorded" : `[${trimNum(run.elo0)}, ${trimNum(run.elo1)}]`;
-  facts.append(stat("SPRT bounds", bounds));
+  facts.append(stat("Elo bounds", bounds));
   if (run.pentanomial) facts.append(stat("Pentanomial", run.pentanomial.join(" · ")));
   box.append(facts);
 
@@ -496,7 +565,7 @@ function renderDetail(run) {
 }
 
 function lineCard(title, build) {
-  const canvas = el("canvas");
+  const canvas = el("canvas", { "aria-label": title });
   const card = el("div", { class: "chart-card" }, [el("h3", {}, [title]), el("div", { class: "chart-box" }, [canvas])]);
   queueMicrotask(() => build(canvas));
   return card;
@@ -508,18 +577,24 @@ function trajectoryChart(canvas, run, which) {
   options.plugins.legend.display = false;
   let data;
   let lines;
+  const scale = llrScale(run);
+  let color = "#cfc6ad";
   if (which === "llr") {
-    const scale = llrScale(run);
     data = points.map((point) => ({ x: point.games, y: point.llr }));
-    const ys = points.map((point) => point.llr).concat([scale.lo, scale.hi]);
-    const pad = (Math.max(...ys) - Math.min(...ys) || 1) * 0.12;
-    options.scales.y.min = Math.min(...ys) - pad;
-    options.scales.y.max = Math.max(...ys) + pad;
+    const ys = points.map((point) => point.llr).concat([scale.lo, scale.hi, 0]);
+    options.scales.y.min = niceLimit(Math.min(...ys), -1);
+    options.scales.y.max = niceLimit(Math.max(...ys), 1);
     lines = [
-      { y: scale.hi, color: "#8fbf78", label: "H1" },
-      { y: scale.lo, color: "#e07a6a", label: "H0" },
-      { y: 0, color: "#6f6b5c", dash: [2, 3], label: "" },
+      { y: scale.hi, color: "#8fbf78", label: `H1 ${fmtLlr(scale.hi)}` },
+      { y: scale.lo, color: "#e07a6a", label: `H0 ${fmtLlr(scale.lo)}` },
+      { y: 0, color: "#9a9584", dash: [2, 3], label: "" },
     ];
+    const last = points[points.length - 1];
+    if (last && last.llr != null) {
+      if (Math.abs(last.llr - scale.hi) <= 0.3) color = "#8fbf78";
+      else if (Math.abs(last.llr - scale.lo) <= 0.3) color = "#e07a6a";
+    }
+    canvas.setAttribute("aria-label", `LLR ${fmtLlr(last.llr)} after ${fmtInt(last.games)} games, bounds ${fmtLlr(scale.lo)} to ${fmtLlr(scale.hi)}`);
   } else {
     data = points.map((point) => ({
       x: point.games,
@@ -528,10 +603,11 @@ function trajectoryChart(canvas, run, which) {
       yMax: point.elo_error == null ? null : point.elo + point.elo_error,
     }));
     const ys = data.flatMap((point) => [point.yMin ?? point.y, point.yMax ?? point.y, 0]);
-    const pad = (Math.max(...ys) - Math.min(...ys) || 1) * 0.12;
-    options.scales.y.min = Math.min(...ys) - pad;
-    options.scales.y.max = Math.max(...ys) + pad;
-    lines = [{ y: 0, color: "#6f6b5c", dash: [2, 3], label: "0" }];
+    options.scales.y.min = niceLimit(Math.min(...ys), -1);
+    options.scales.y.max = niceLimit(Math.max(...ys), 1);
+    lines = [{ y: 0, color: "#9a9584", dash: [2, 3], label: "0" }];
+    const last = points[points.length - 1];
+    canvas.setAttribute("aria-label", `Elo ${fmtElo(last.elo, last.elo_error)} after ${fmtInt(last.games)} games`);
   }
   options.plugins.hlines.lines = lines;
   const xs = data.map((point) => point.x);
@@ -543,15 +619,17 @@ function trajectoryChart(canvas, run, which) {
   options.scales.x.title = { display: true, text: "games" };
   options.plugins.tooltip.callbacks = {
     title: (items) => fmtInt(items[0].raw.x) + " games",
-    label: (item) => (which === "llr" ? "LLR " + fmtLlr(item.raw.y) : "Elo " + fmtElo(item.raw.y, null)),
+    label: (item) => (which === "llr"
+      ? "LLR " + fmtLlr(item.raw.y)
+      : "Elo " + fmtElo(item.raw.y, item.raw.yMax != null ? item.raw.yMax - item.raw.y : null)),
   };
   mountChart(canvas, {
     type: "line",
     data: {
       datasets: [{
         data,
-        borderColor: "#e0b15a",
-        backgroundColor: "#e0b15a",
+        borderColor: color,
+        backgroundColor: color,
         tension: 0,
         pointRadius: points.length > 30 ? 0 : 3,
         pointHoverRadius: 5,
@@ -579,11 +657,18 @@ function renderElo(root) {
     const rows = ratings.filter((row) => row.protocol === protocol);
     if (!rows.length) continue;
     const latest = rows.reduce((best, row) => (row.date >= best.date ? row : best));
+    const when = el("p", { class: "d" });
+    const whenBits = [latest.date, latest.games_text].filter(Boolean).join(" · ");
+    if (whenBits) when.append(whenBits);
+    if (latest.commit) {
+      if (whenBits) when.append(" · ");
+      when.append(commitLink(latest.commit));
+    }
     heroes.append(el("article", { class: "hero" }, [
       el("p", { class: "k" + (protocol === "CCRL-style" ? " ccrl" : "") }, [protocol]),
       el("p", { class: "n" }, [String(Math.round(latest.rating)), el("span", {}, [" ± " + Math.round(latest.error)])]),
-      el("p", { class: "d blurb" }, [latest.name]),
-      el("p", { class: "d" }, [[latest.date, latest.games_text].filter(Boolean).join(" · ")]),
+      el("p", { class: "d blurb" }, [ratingLabel(latest)]),
+      when,
     ]));
   }
   root.append(heroes);
@@ -597,6 +682,13 @@ function renderElo(root) {
   root.append(el("p", { class: "note" }, [
     "Through 2026-10-31 the README’s gauntlets were at 10+0.1 against Stash. The later points are the longer CCRL-style conditions, drawn as their own series so the two are not read as one scale.",
   ]));
+  const offScale = ratings.filter((row) => row.rating < 3000);
+  for (const row of offScale) {
+    const label = /PeSTO/i.test(row.name || "") ? "Classical / PeSTO" : ratingLabel(row);
+    root.append(el("p", { class: "note" }, [
+      `${label}, ${row.date}: ${Math.round(row.rating)} ± ${Math.round(row.error)}, off scale`,
+    ]));
+  }
 
   const nets = state.index.networks || [];
   if (nets.length) {
@@ -621,12 +713,18 @@ function renderElo(root) {
   table.append(el("thead", {}, [el("tr", {}, ["Date", "Build", "Protocol", "Rating", "Games"].map((label) => el("th", {}, [label])))]));
   const body = el("tbody");
   for (const row of ratings) {
+    const build = el("td");
+    build.append(ratingLabel(row));
+    if (row.commit) {
+      build.append(" ");
+      build.append(commitLink(row.commit));
+    }
     body.append(el("tr", {}, [
       el("td", { class: "date" }, [row.date]),
-      el("td", {}, [row.name]),
+      build,
       el("td", {}, [row.protocol || "—"]),
       el("td", { class: "num" }, [fmtElo(row.rating, row.error).replace("+", "")]),
-      el("td", {}, [row.games_text || fmtInt(row.games)]),
+      el("td", { class: "num" }, [row.games_text || fmtInt(row.games)]),
     ]));
   }
   table.append(body);
@@ -639,8 +737,13 @@ function renderElo(root) {
     section.append(el("p", { class: "note" }, ["These stay off the curve because the file did not record when the match was played."]));
     for (const row of undated) {
       const line = `${row.name}: ${Math.round(row.rating)} ± ${Math.round(row.error)}`;
-      const extra = [row.commit, row.protocol, row.games != null ? fmtInt(row.games) + " games" : null].filter(Boolean).join(" · ");
-      section.append(el("p", { class: "meta" }, [extra ? `${line} · ${extra}` : line]));
+      const extra = [row.protocol, row.games != null ? fmtInt(row.games) + " games" : null].filter(Boolean).join(" · ");
+      const meta = el("p", { class: "meta" }, [extra ? `${line} · ${extra}` : line]);
+      if (row.commit) {
+        meta.append(" · ");
+        meta.append(commitLink(row.commit));
+      }
+      section.append(meta);
       section.append(el("p", { class: "sources" }, [row.source]));
     }
     root.append(section);
@@ -660,20 +763,24 @@ function ratingChart(canvas, ratings) {
   options.plugins.legend.display = true;
   options.plugins.legend.labels = { boxWidth: 10, boxHeight: 10 };
   options.interaction = { mode: "nearest", intersect: false };
-  const ys = points.flatMap((point) => [point.yMin, point.yMax]);
-  const xs = points.map((point) => point.x);
-  options.scales.y.min = Math.min(...ys) - 30;
-  options.scales.y.max = Math.max(...ys) + 40;
+  const plotted = points.filter((point) => point.rating >= 3000);
+  const scalePoints = plotted.length ? plotted : points;
+  const base = 3000;
+  const xs = scalePoints.map((point) => point.x);
+  options.scales.y.min = base + niceLimit(Math.min(...scalePoints.map((point) => point.yMin - base)), -1);
+  options.scales.y.max = base + niceLimit(Math.max(...scalePoints.map((point) => point.yMax - base)), 1);
   options.scales.x.min = Math.min(...xs) - 0.8;
   options.scales.x.max = Math.max(...xs) + 0.8;
   options.scales.x.ticks.callback = (value) => formatDay(value);
+  const latest = scalePoints.reduce((best, point) => (point.date >= best.date ? point : best));
+  canvas.setAttribute("aria-label", `${Math.round(latest.rating)} ± ${Math.round(latest.error)} on ${latest.date}`);
   options.plugins.tooltip.callbacks = {
     title: (items) => items[0].raw.date,
     label: (item) => {
       const row = item.raw;
-      const lines = [row.name, `${Math.round(row.rating)} ± ${Math.round(row.error)}`];
+      const lines = [ratingLabel(row), `${Math.round(row.rating)} ± ${Math.round(row.error)}`];
       if (row.net) lines.push(row.net);
-      if (row.commit) lines.push(row.commit);
+      if (row.commit) lines.push(String(row.commit).slice(0, 8));
       if (row.games_text) lines.push(row.games_text);
       if (row.protocol) lines.push(row.protocol);
       if (row.protocol_note) lines.push(row.protocol_note);
@@ -681,12 +788,12 @@ function ratingChart(canvas, ratings) {
     },
   };
   const series = [
-    ["10+0.1", "#e0b15a"],
+    ["10+0.1", "#d7d2c6"],
     ["CCRL-style", "#8fb8c9"],
   ];
   const datasets = series.map(([protocol, color]) => ({
     label: protocol,
-    data: points.filter((point) => point.protocol === protocol).sort((a, b) => a.x - b.x),
+    data: plotted.filter((point) => point.protocol === protocol).sort((a, b) => a.x - b.x),
     borderColor: color,
     backgroundColor: color,
     tension: 0,
@@ -802,7 +909,7 @@ function renderBoard() {
     const canvas = el("canvas");
     graph.append(el("div", { class: "chart-box short" }, [canvas]));
     if (game.moves.some((move) => move.mate != null)) {
-      graph.append(el("p", { class: "note" }, ["Mates are drawn at the edge of the ±8 pawn scale. The tooltip has the mate distance."]));
+      graph.append(el("p", { class: "note" }, ["Mates are drawn at the edge of the ±5 pawn scale. The tooltip has the mate distance."]));
     }
     queueMicrotask(() => {
       evalChart = evalGraph(canvas, game);
@@ -847,13 +954,15 @@ function showPly(n) {
     const dark = (file + rank) % 2 === 1;
     square.className = "sq " + (dark ? "dark" : "light");
     if (last && (name === last.from || name === last.to)) square.classList.add("on");
+    square.textContent = "";
+    square.style.backgroundImage = "";
     if (piece) {
       const side = piece === piece.toUpperCase() ? "w" : "b";
+      const kind = piece.toLowerCase();
       square.classList.add(side);
-      square.textContent = GLYPH[piece.toLowerCase()] || "";
-      square.setAttribute("aria-label", `${name} ${side === "w" ? "white" : "black"} ${PIECE[piece.toLowerCase()]}`);
+      square.style.backgroundImage = `url("vendor/pieces/${side}${kind.toUpperCase()}.svg")`;
+      square.setAttribute("aria-label", `${name} ${side === "w" ? "white" : "black"} ${PIECE[kind]}`);
     } else {
-      square.textContent = "";
       square.setAttribute("aria-label", name);
     }
   });
@@ -862,11 +971,13 @@ function showPly(n) {
 
   const info = evalAt(game);
   bar.classList.toggle("unavailable", info.kind === "unavailable");
+  readout.classList.toggle("missing", info.kind === "unavailable" || info.kind === "missing" || info.kind === "start");
   const fill = bar.querySelector(".fill");
   let fraction = 0.5;
-  if (info.kind === "cp") fraction = 1 / (1 + 10 ** (-Math.max(-2000, Math.min(2000, info.cp)) / 400));
-  else if (info.kind === "mate") fraction = info.mate > 0 ? 1 : 0;
-  else if (info.kind === "unavailable" || info.kind === "missing" || info.kind === "start") fraction = info.kind === "cp" ? fraction : 0.5;
+  if (info.kind === "cp") {
+    const cp = Math.max(-500, Math.min(500, info.cp));
+    fraction = 1 / (1 + 10 ** (-cp / 250));
+  } else if (info.kind === "mate") fraction = info.mate > 0 ? 1 : 0;
   fill.style.height = info.kind === "unavailable" || info.kind === "missing" || info.kind === "start" ? "0" : (fraction * 100) + "%";
   if (info.kind === "unavailable") {
     readout.textContent = "Eval unavailable";
@@ -931,20 +1042,21 @@ function evalAt(game) {
 function evalGraph(canvas, game) {
   const data = game.moves.map((move) => {
     let y = null;
-    if (move.mate != null) y = Math.sign(move.mate) * 800;
-    else if (move.eval_cp != null) y = move.eval_cp;
+    if (move.mate != null) y = Math.sign(move.mate) * 500;
+    else if (move.eval_cp != null) y = Math.max(-500, Math.min(500, move.eval_cp));
     return { x: move.ply, y, mate: move.mate, eval_cp: move.eval_cp, san: move.san };
   });
-  const ys = data.map((point) => point.y).filter((value) => value != null);
-  const min = Math.min(-80, ...ys);
-  const max = Math.max(80, ...ys);
-  const pad = (max - min) * 0.08;
   const options = baseOptions();
-  options.scales.y.min = min - pad;
-  options.scales.y.max = max + pad;
+  options.scales.y.min = -500;
+  options.scales.y.max = 500;
   const xs = data.map((point) => point.x);
-  options.scales.x.min = Math.min(...xs) - 0.4;
-  options.scales.x.max = Math.max(...xs) + 0.4;
+  options.scales.x.min = 0;
+  options.scales.x.max = Math.max(...xs);
+  const last = data[data.length - 1];
+  const end = last.mate != null
+    ? `${last.mate > 0 ? "White" : "Black"} mates in ${Math.abs(last.mate)}`
+    : (last.eval_cp == null ? "no eval" : fmtCp(last.eval_cp));
+  canvas.setAttribute("aria-label", `Evaluation ${end} at ply ${last.x}, scale -5 to +5 pawns`);
   options.scales.y.ticks = options.scales.y.ticks || {};
   options.scales.y.ticks.callback = (value) => (value / 100).toFixed(1);
   options.scales.x.title = { display: true, text: "ply" };
@@ -973,8 +1085,8 @@ function evalGraph(canvas, game) {
     data: {
       datasets: [{
         data,
-        borderColor: "#e0b15a",
-        backgroundColor: "#e0b15a",
+        borderColor: "#cfc6ad",
+        backgroundColor: "#cfc6ad",
         tension: 0,
         spanGaps: false,
         borderWidth: 2,
@@ -992,7 +1104,10 @@ function renderHeader() {
   const stats = document.querySelector("#stats");
   stats.textContent = `${summary.sprt_recorded || 0} logged tests · ${summary.passed || 0} passed · ${summary.failed || 0} failed · ${summary.undecided || 0} undecided`;
   document.querySelectorAll(".views a").forEach((link) => {
-    link.classList.toggle("on", link.dataset.view === state.view);
+    const on = link.dataset.view === state.view;
+    link.classList.toggle("on", on);
+    if (on) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   });
   const foot = document.querySelector("#foot");
   foot.textContent = `Data built ${state.index.generated || ""}. ${state.index.note || ""}`;
@@ -1085,7 +1200,7 @@ document.addEventListener("click", (event) => {
 async function main() {
   Chart.defaults.color = "#a39e8a";
   Chart.defaults.borderColor = "#34392c";
-  Chart.defaults.font.family = '"JetBrains Mono", "Cascadia Mono", monospace';
+  Chart.defaults.font.family = '"JetBrains Mono", ui-monospace, monospace';
   Chart.defaults.font.size = 11;
   try {
     const response = await fetch("data/index.json");

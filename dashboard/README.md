@@ -13,8 +13,9 @@ From the repo root:
 ./dashboard/run.sh
 ```
 
-Then open <http://127.0.0.1:8765>. The script installs the Python `chess`
-package if it is missing, rebuilds `dashboard/data/`, and serves the page.
+Then open <http://127.0.0.1:8765>. The script creates `dashboard/.venv`
+if needed, installs the Python `chess` package there, rebuilds
+`dashboard/data/`, and serves the page.
 Stop it with Ctrl-C. Another port: `./dashboard/run.sh --port 8770`.
 
 Re-run the same command after a test finishes. The server does not watch
