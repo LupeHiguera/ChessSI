@@ -7,8 +7,8 @@ is needed. The engine itself is unchanged.
 | File | What it does |
 | --- | --- |
 | `chess.cu`, `perft.py` | Move generation and perft. Exact on `tests/perft.epd` to depth 5; Kiwipete depth 5 runs at 5.4 billion nodes per second on an RTX 5080 |
-| `nnue.cu`, `nnue_check.py` | NNUE evaluation, one warp per position. Bit-exact with the engine on 100,000 positions |
-| `datagen.cu`, `datagen.py` | Self-play data generation: an exact port of `src/search.cpp`, the move order of `src/movegen.cpp`, the Zobrist keys and the datagen game loop |
+| `nnue.cu`, `nnue_check.py` | Historical CSNN evaluation benchmark, one warp per position. Bit-exact with the engine on 100,000 positions |
+| `datagen.cu`, `datagen.py` | Fixed-node self-play using the CUDA search, native move ordering and the datagen game loop |
 | `ref.cpp` | CPU reference: `Datagen::play_game` from given positions with a 1 MB TT, to check `datagen.py` line for line |
 | `match.py` | Fixed-node matches between two networks, both sides on the GPU, of one size or two, with optional node odds |
 | `sprt.py` | The same games as an SPRT: pairs streamed through the GPU until the LLR crosses a bound |
@@ -19,6 +19,20 @@ is needed. The engine itself is unchanged.
 ```
 python gpu/datagen.py run <net.nnue> <out.txt> <games> [nodes=5000] [capacity=1024] [seed=1] [random plies=8]
 ```
+
+The same command loads the net41 default and the wider threat vocabulary. The CSNT
+header selects 3,072 or 6,144 features with H1024, 12 king buckets, eight output buckets
+and a 128-unit threat accumulator. For example, from the repository root:
+
+```sh
+python gpu/datagen.py run nets/net41-csnt-k12-h1024-ht128-ep24-cur.nnue games.txt 128 5000 128
+```
+
+`gpu/match.py` and `gpu/sprt.py` also accept two different network layouts. Each side uses its
+own weights and search tables through the game. Fixed-node matches screen new networks.
+Use native timed games to measure playing strength. The deeper parity reference uses the
+moving piece saved before the move for continuation history when calculating late-move
+reductions. The original net41 native release can diverge at that lookup.
 
 It writes the same lines as `chesssi datagen`: `<fen> | <score> | <result> | <eval>`. The kernel is compiled for
 the network's hidden size, any multiple of 256: with net19b-h512 and with seeded synthetic 768- and 1024-unit

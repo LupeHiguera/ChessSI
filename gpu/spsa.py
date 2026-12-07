@@ -72,7 +72,7 @@ def main():
     dg = GpuDatagen(net_path, n, kernel="match_step")
     n = dg.capacity
     tables_b = cp.zeros(n * dg.tables_bytes, cp.uint8)  # side B's TTs and correction histories
-    net = (dg.ftw, dg.ftb, dg.outw, np.int32(dg.outb))
+    net = (dg.ftw, dg.ftb, dg.outw, dg.outb)
     k = {name: dg.mod.get_function(name) for name in ("match_init", "match_setup", "match_step", "match_results")}
     pa, pb = np.zeros(n, PARAMS), np.zeros(n, PARAMS)
     pa_gpu, pb_gpu = cp.zeros(n * PARAMS.itemsize, cp.uint8), cp.zeros(n * PARAMS.itemsize, cp.uint8)

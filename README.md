@@ -58,21 +58,19 @@ The engine:
   with constants tuned by SPSA.
 - **Move ordering:** killer moves, a history heuristic with continuation history (how a move fared
   after the previous move and the one before), and losing captures after the quiet moves.
-- **Evaluation:** NNUE, (768 → 1536) × 2 → SCReLU → 1, compiled into the binary, plus correction
-  history, which learns during a game how far the network is off for each pawn structure and for each
-  side's non-pawn pieces.
-  - The network is trained only on ChessSI's own games. The default, net28-h1536, was trained for 10
-    epochs on 2.747B unique generation-10 to 16 positions labelled by ChessSI, using the streaming
-    trainer and scattered shards; the history is in [nets/README.md](nets/README.md).
+- **Evaluation:** The default net41 network combines a 1,024-unit positional layer with a separate
+  128-unit threat layer. The engine embeds the weights at build time. Correction history adjusts the
+  evaluation during search. ChessSI trained net41 on its own games and search scores.
+  [Weights and training recipe](nets/README.md) · [Timed match evidence](docs/results/net41-2026-12/)
   - The output layer is vectorized by hand (AVX2 and AVX-VNNI).
   - PeSTO tables are the fallback.
 - **GPU tools:** a CUDA search port (`gpu/`), checked against its CPU reference, generates self-play
   data and plays fixed-node matches between candidate networks. CPU SPRTs decide whether a network
   becomes the default. GPU search-change testing and SPSA were paused after calibration disagreed
   with CPU results; their earlier measurements remain in the benchmark log.
-- **Bench:** `49864` nodes with net28-h1536 and the search changes accepted up to 2026-11-25.
+- **Bench:** `41553` nodes with net41 and pin-aware static exchange evaluation.
 
-The newer merged engine has not yet had a CCRL-style gauntlet; 3482 ±21 remains the latest measured estimate.
+The rating table gives historical estimates for the builds listed. The [net41 match records](docs/results/net41-2026-12/) measure improvements over named ChessSI versions.
 
 Research so far:
 

@@ -15,3 +15,5 @@ jobs:
         run: make test
       - name: Bench
         run: ./chesssi bench
+      - name: Verify published match results
+        run: python3 docs/results/net41-2026-12/verify.py

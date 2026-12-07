@@ -1,0 +1,94 @@
+{
+  "referee": "fastchess alpha 1.8.2 compiled for ubuntu-22.04 20260726-f618e34 (CI)",
+  "referee_sha256": "3d0a8f3c8b837a96366ac838f3ddf6fe87b813abb4ad2852284c0ce409132566",
+  "opening_book": "UHO_Lichess_4852_v1.epd",
+  "opening_book_sha256": "7a7f6470615a69c6cf23d565417701d38732876f480af90d67b42abade35644a",
+  "matches": {
+    "net41-vs-net40": {
+      "candidate": "net41-csnt-k12-h1024-ht128-ep24-cur",
+      "baseline": "net40-csno-k12-h1024-ep24-cur",
+      "wdl": [
+        826,
+        1671,
+        747
+      ],
+      "pentanomial": [
+        15,
+        348,
+        818,
+        425,
+        16
+      ],
+      "seed": 2026120141,
+      "concurrency": 10,
+      "elo1": 10,
+      "logistic_elo": 8.46,
+      "error_95": 6.28,
+      "terminal_llr": 2.98,
+      "source": "bbfb82b3",
+      "engines_sha256": {
+        "both": "fd09e0c04916d733b651101dcbb5d7c9fb3d9edc123d248f6bf1a15c74b02c70"
+      },
+      "networks_sha256": {
+        "net41-csnt-k12-h1024-ht128-ep24-cur": "3571bc4c215b6a88e686e6b2550e0349c5f3f5ed5fd346edc0a9ec06e8de714a",
+        "net40-csno-k12-h1024-ep24-cur": "567cba91a8befdee1e1275cd475e5875956983648c6c13c18e0a1b7d1e89f961"
+      },
+      "public_sha256": {
+        "net41-vs-net40.pgn.gz": "7a0897e7600a43eaebab080e0f7b176533811fa1c0541608264091e3a0765163",
+        "net41-vs-net40.referee.txt.gz": "e028f89accd1b34d8a62879ef6bfd07d12abc67cca71acb1ec5512a2f2f9bb4f"
+      },
+      "archive_sha256": {
+        "games.pgn": "236ad7e5eb0872586dbc17017466a828788b1bc7389a4bc13ce3fea7a3edd1bb",
+        "fastchess.log": "1442bed6f7a86e1c6e77792bf91d61ab2a78e0b009bbf90c40d07af0eac94fb8",
+        "result.json": "bba572aaf0986e5e2a4b41942efc57246423e9f5282dc9cc97c50dac5efb91f7",
+        "manifest.json": "7f2ef9dfe0f66b4263be2a02d2da9c08c4f25bd17d3d09a1eaa0b2044ffa0087"
+      }
+    },
+    "pin-see-vs-parent": {
+      "candidate": "net41-pin-see",
+      "baseline": "net41-parent",
+      "wdl": [
+        1762,
+        4016,
+        1626
+      ],
+      "pentanomial": [
+        32,
+        817,
+        1871,
+        947,
+        35
+      ],
+      "seed": 721401,
+      "concurrency": 4,
+      "elo1": 5,
+      "logistic_elo": 6.38,
+      "error_95": 4.14,
+      "terminal_llr": 2.97,
+      "source": "b985fc899460c2d16772b0ad6319097be84b69f4",
+      "parent_source": "573d82b9209abb834b386b8ef511216d54ca7ad8",
+      "tested_search_cpp_sha256": "dd261cd172d1f890d15ee63e5e957ff64f0cf77cf9f65f33792695c2d7e1113d",
+      "engines_sha256": {
+        "candidate": "370f2b035bc04a9dc61987cdfebc1bf34627ef5ea0a6a47ed66ee98cfa73ae0d",
+        "parent": "af8f21eeeb20a8aacf6ae09abca87ed43094e20a6bcfc2a7b7aad73fb84013c2"
+      },
+      "networks_sha256": {
+        "both": "3571bc4c215b6a88e686e6b2550e0349c5f3f5ed5fd346edc0a9ec06e8de714a"
+      },
+      "public_sha256": {
+        "pin-see-vs-parent.pgn.gz": "561f08fb7128009fdf7afd8cfe34e7a0234f66c8d98d5b4cf0837629da618098",
+        "pin-see-vs-parent.referee.txt.gz": "6180a35ed655aac20a3f1f757f4a4fd110559f4e0a68a98bd8dc4320f08ca27c"
+      },
+      "archive_sha256": {
+        "eligible.pgn": "92f3da9d4050e1ad3ef646d58420e56a46da80930ee83f4f4b040560ea6e5d63",
+        "eligible.log": "7c770707acaed773a6b42e05b27a8070f64ee169089b93945383b1b3d3a57e04",
+        "continuation.pgn": "690a6b182589c8b31e5d56ff2f096f82141e63827ac0a16ddb4d3be5bb8ab0de",
+        "continuation.log": "f88a75215d119382bab6593a92bd66e8104894d5b7cd7d23db6542bc5aba977c",
+        "result.json": "80c418239d12b8219601f8a82dbde924f7106f1fe84da60911841e58c2e558c0",
+        "terminal-audit.json": "4a60c20581dc85d1da626934f77ac84b4e111b0705e609abbaf538db5e2a88ac",
+        "local-integration.json": "b974defbc6e34f54f824c3da6ae2dbb4e1b84354ec8f86471aedab0d0b39fe07",
+        "manifest.json": "aeb8b4926614b689f0c016dc2f063af96ee250f09b41818880e2e76309cbfd05"
+      }
+    }
+  }
+}
