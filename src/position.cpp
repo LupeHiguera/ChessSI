@@ -170,6 +170,13 @@ const int16_t* Position::accumulator() const {
 void Position::push_accumulator(const NNUE::Delta& delta, bool apply) {
     if (!accGeneration)
         return;
+    if (accGeneration != NNUE::generation()) {
+        // The loaded network may have a different width. Discard every stale
+        // frame, including ancestors that later moves can undo back to.
+        accGeneration = 0;
+        accTop = 0;
+        return;
+    }
     size_t n = 2 * size_t(accHidden);
     if (accTop + n > accStack.size())
         accStack.resize(2 * accStack.size()); // deeper than ever before; rare
