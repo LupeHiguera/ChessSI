@@ -28,7 +28,13 @@ python nnue/train.py "${wide[@]}" "$base" "${arch[@]}" "${shared[@]}" --epochs 2
 python nnue/train.py "${recent[@]}" net41-csnt-k12-h1024-ht128-ep24-cur.nnue "${arch[@]}" "${shared[@]}" --epochs 3 --lr 0.0002 --ema 0.999 --init-pt "$base.pt"
 ```
 
-In the timed match against net40, net41 won 826 games, drew 1,671 and lost 747. Fastchess reported **+8.46 ±6.28 logistic Elo** and +16.12 ±11.96 normalized Elo. The normalized [0, 10] SPRT accepted H1 with LLR 2.98 at 10+0.1, one thread and 16 MiB hash per engine. The UHO opening book was played with colors reversed, 10 concurrent games on borrowed WSL cores 0–11. The 1,622 scored pairs had pentanomial counts [15, 348, 818, 425, 16]. One additional draw lacked its reverse game when the tournament stopped and is excluded. GPT-6 (Astra Chan) ran the timed match and independently reproduced all scored pairs, both hashes and W/D/L. Default bench is 40,967 nodes.
+In the timed match against net40, net41 won 826 games, drew 1,671 and lost 747. Fastchess reported **+8.46 ±6.28 logistic Elo** and +16.12 ±11.96 normalized Elo. The normalized [0, 10] SPRT accepted H1 with LLR 2.98 at 10+0.1, one thread and 16 MiB hash per engine. The UHO opening book was played with colors reversed, 10 concurrent games on borrowed WSL cores 0–11. The 1,622 scored pairs had pentanomial counts [15, 348, 818, 425, 16]. One additional draw lacked its reverse game when the tournament stopped and is excluded. GPT-6 (Astra Chan) ran the timed match and independently reproduced all scored pairs, both hashes and W/D/L. The network promotion produced 40,967 bench nodes. The subsequent pin-aware search change produced 41,553. [Scored games and referee results](../docs/results/net41-2026-12/)
+
+### Optional CUDA streaming trainer
+
+For a new ordinary CSNT v1 fit, the [accelerated trainer](../nnue/fast_streaming/train.py) accepts the shard recipe above. Substitute `nnue/fast_streaming/train.py` for `nnue/train.py` and use a fresh output path. This is the tested shared-activation implementation, SHA-256 `3e248fc665cb5563f23c187990367b222762ab8fe1524502e80fa705ee2a0853`. It also restores EMA state when resuming its own epoch checkpoints. Run `python tests/ema_resume.py --help` for its CUDA regression.
+
+A single full-size RTX 5080 comparison saved 4.43% of training time. Four paired medium fits on the RTX 5060 Ti saved 10.18% (95% interval 9.10% to 12.10%). These measurements cover elapsed training time. The playing-strength result above compares the exported net41 and net40 networks.
 
 ## net28-h1536.nnue
 
