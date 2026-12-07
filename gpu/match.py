@@ -1,4 +1,4 @@
-"""Fixed-node matches between two networks on the GPU (issue #31): ChessSI's exact search (gpu/datagen.cu)
+"""Fixed-node matches between two networks on the GPU (issue #31): ChessSI's CUDA search (gpu/datagen.cu)
 playing both sides of thousands of games at once.
 
     python gpu/match.py <netA.nnue> <netB.nnue> <pairs> [nodes=20000] [seed=1] [book=books/UHO_Lichess_4852_v1.epd]
@@ -27,7 +27,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from datagen import MAX_PLY, GpuDatagen, build_module, compact, feature_rows, load_net, make_params, module_sizes, wait  # noqa: E402
+from datagen import MAX_PLY, GpuDatagen, build_module, compact, feature_rows, load_net_spec, make_params, module_sizes, wait  # noqa: E402
 
 
 
@@ -70,26 +70,28 @@ class Sides:
         self.dg = dg = GpuDatagen(net_a, capacity, kernel="match_step")  # the games, and A's network and tables
         self.n = n = dg.capacity
         self.nodes_a, self.nodes_b = (np.uint64(x) for x in parse_nodes(nodes))
-        hb, mirror_b, ftw, ftb, outw, outb = load_net(net_b)
-        # Still to allocate: B's tables, and B's accumulators if the sides are split. Past free memory the driver
-        # pages GPU memory out to system RAM, and a match crawls instead of failing.
+        layout, threat_b, vocab_b = load_net_spec(net_b)
+        hb, mirror_b, kb_b, pw_b, ob_b, bmap_b, ftw, ftb, outw, outb, mlp_b = layout
         need = n * (dg.tables_bytes + (MAX_PLY + 2) * 2 * hb * 2)
         free = cp.cuda.runtime.memGetInfo()[0]
         if need > 0.95 * free:
             raise SystemExit(f"{n} games need {need / 2**30:.1f} GiB more GPU memory, {free / 2**30:.1f} GiB free: play fewer "
                              f"pairs at once (several seeds), or gpu/sprt.py, which refills a fixed number of slots")
-        self.a = (dg.ftw, dg.ftb, dg.outw, np.int32(dg.outb))
-        self.b = (feature_rows(ftw), cp.asarray(ftb), cp.asarray(outw), np.int32(outb))
-        self.params_b = dg.params  # GPU_PARAMS, read by GpuDatagen
+        self.a = (dg.ftw, dg.ftb, dg.outw, dg.outb)
+        self.b = (feature_rows(ftw), cp.asarray(ftb), cp.asarray(outw), cp.asarray(outb))
+        self.params_b = dg.params
         if "GPU_PARAMS_B" in os.environ:
             self.params_b = cp.asarray(make_params(json.loads(os.environ["GPU_PARAMS_B"])).view(np.uint8))
-        self.tables_b = cp.zeros(n * dg.tables_bytes, cp.uint8)  # B's TTs and histories
+        self.tables_b = cp.zeros(n * dg.tables_bytes, cp.uint8)
         self.k = {name: dg.mod.get_function(name)
                   for name in ("match_init", "match_setup", "match_step", "match_side", "match_results")}
-        same_build = (hb, mirror_b) == (dg.h, dg.mirror)
+        same_mlp = (mlp_b is None and dg.mlp is None) or (
+            mlp_b is not None and dg.mlp is not None and all(np.array_equal(x, y) for x, y in zip(mlp_b, dg.mlp)))
+        same_build = ((hb, mirror_b, kb_b, pw_b, ob_b) == (dg.h, dg.mirror, dg.kb, dg.pairwise, dg.ob)
+                      and np.array_equal(bmap_b, dg.bmap) and same_mlp and (dg.threat_hidden, dg.threat_vocab) == (threat_b, vocab_b))
         self.split = not same_build or self.nodes_a != self.nodes_b or os.environ.get("GPU_MATCH_SPLIT") == "1"
         if self.split:
-            mod_b = dg.mod if same_build else build_module(hb, mirror_b)
+            mod_b = dg.mod if same_build else build_module(hb, mirror_b, kb_b, pw_b, ob_b, bmap_b, mlp_b, threat_b, vocab_b)
             assert module_sizes(mod_b) == module_sizes(dg.mod), "both builds must lay out a game the same way"
             self.side_b = mod_b.get_function("match_side")
             self.accs_b = cp.zeros(n * (MAX_PLY + 2) * 2 * hb, cp.int16)

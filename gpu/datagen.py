@@ -87,9 +87,9 @@ PARAMS = np.dtype([(name, "<i4") for name in ("rfpDepth", "rfpMargin", "nmpDepth
 # gpu/README.md catches it). singBeta is in 1/16: the singular beta is ttScore - singBeta * depth / 16.
 DEFAULTS = dict(rfpDepth=5, rfpMargin=77, nmpDepth=3, nmpBase=3, nmpDiv=4, nmpEvalDiv=200, nmpEvalMax=3, lmpDepth=7, lmpBase=6, futDepth=6, futMargin=127,
                 lmrDepth=3, lmrMoves=4, histMax=1600, aspDepth=4, aspDelta=22, qsSee=0, seeDepth=6, seeQuiet=60, seeCapture=30,
-                iirDepth=4, singDepth=8, singTTMargin=3, singBeta=16, negExt=0, dextMargin=20, dextLimit=0, contHist=1, lmpImproving=0,
-                rfpImproving=0, lmrImproving=0, histPruneDepth=0, histPruneMargin=0, qsDelta=0, histMul=1, histLin=300, histOff=250,
-                lmrBase=0.82, lmrDiv=1.72)
+                iirDepth=4, singDepth=8, singTTMargin=3, singBeta=16, negExt=1, dextMargin=30, dextLimit=10, contHist=1, lmpImproving=1,
+                rfpImproving=1, lmrImproving=1, histPruneDepth=0, histPruneMargin=0, qsDelta=0, histMul=1, histLin=300, histOff=250,
+                lmrBase=0.82, lmrDiv=2.25)
 
 
 def make_params(values=None):
@@ -102,22 +102,93 @@ def make_params(values=None):
     return p
 
 
-def load_net(path):
-    """Hidden size, whether the inputs are mirrored ("CSNM" files; see datagen.cu's flip_of), and the weights."""
+def load_net_spec(path):
+    """Read the network and both compile-time threat dimensions."""
+    ht = vocab = 0
     with open(path, "rb") as f:
         magic = f.read(4)
-        assert magic in (b"CSNN", b"CSNM")
+        if magic not in (b"CSNN", b"CSNM", b"CSNK", b"CSNO", b"CSNL", b"CSNT"):
+            raise ValueError(f"unknown network magic {magic!r}")
         (h,) = struct.unpack("<i", f.read(4))
-        ftw = np.frombuffer(f.read(768 * h * 2), dtype="<i2").copy()
+        mirror = magic in (b"CSNM", b"CSNK", b"CSNO", b"CSNL", b"CSNT")
+        pairwise = magic in (b"CSNO", b"CSNL", b"CSNT")
+        mlp = None
+        if magic == b"CSNK":
+            (kb,) = struct.unpack("<i", f.read(4))
+            ob = 1
+            bmap = np.frombuffer(f.read(32), dtype=np.uint8).copy()
+        elif magic == b"CSNO":
+            kb, ob = struct.unpack("<ii", f.read(8))
+            bmap = np.frombuffer(f.read(32), dtype=np.uint8).copy()
+        elif magic == b"CSNT":
+            kb, ob, ht, vocab = struct.unpack("<iiii", f.read(16))
+            if (h, kb, ob, ht) != (1024, 12, 8, 128) or vocab not in (3072, 6144):
+                raise ValueError(f"unsupported CUDA CSNT layout H={h}, K={kb}, OB={ob}, Ht={ht}, V={vocab}")
+            size = 56 + 2 * (kb * 768 * h + h + vocab * ht + ht + ob * (h + ht)) + 4 * ob
+            if os.fstat(f.fileno()).st_size != size:
+                raise ValueError("incorrect CSNT file length")
+            bmap = np.frombuffer(f.read(32), dtype=np.uint8).copy()
+            if np.any(bmap >= kb):
+                raise ValueError("CSNT has an invalid king bucket")
+        elif magic == b"CSNL":
+            kb, ob, l1, l2 = struct.unpack("<iiii", f.read(16))
+            assert l1 == 16 and l2 == 32, f"unsupported CSNL head {l1}->{l2}"
+            bmap = np.frombuffer(f.read(32), dtype=np.uint8).copy()
+        else:
+            kb, ob, bmap = 1, 1, np.zeros(32, dtype=np.uint8)
+        ftw = np.frombuffer(f.read(kb * 768 * h * 2), dtype="<i2").copy()
         ftb = np.frombuffer(f.read(h * 2), dtype="<i2").copy()
-        outw = np.frombuffer(f.read(2 * h * 2), dtype="<i2").copy()
-        (outb,) = struct.unpack("<i", f.read(4))
-    return h, magic == b"CSNM", ftw, ftb, outw, outb
+        if magic == b"CSNL":
+            assert h % 256 == 0, f"CSNL GPU requires H divisible by 256, got {h}"
+            l1w = np.frombuffer(f.read(ob * h * 16), dtype=np.int8).copy()
+            # Disk layout [OB, H//4, 16, 4] -> view int32 [OB, 2*chunks, 32, 16] -> coalesced [OB, 2*chunks, 16, 32]
+            l1w_i32 = l1w.view(np.int32).reshape(ob, h // 128, 32, 16).transpose(0, 1, 3, 2).copy()
+            l1b = np.frombuffer(f.read(ob * 16 * 4), dtype="<f4").copy()
+            l2w = np.frombuffer(f.read(ob * 32 * 15 * 4), dtype="<f4").reshape(ob, 32, 15).transpose(0, 2, 1).copy()
+            l2b = np.frombuffer(f.read(ob * 32 * 4), dtype="<f4").copy()
+            l3w = np.frombuffer(f.read(ob * 32 * 4), dtype="<f4").copy()
+            l3b = np.frombuffer(f.read(ob * 4), dtype="<f4").copy()
+            outw = l1w_i32.reshape(-1)
+            outb = np.zeros(ob, dtype="<i4")
+            mlp = (l1b, l2w.reshape(-1), l2b, l3w, l3b)
+        else:
+            if ht:
+                threat_w = np.frombuffer(f.read(vocab * ht * 2), dtype="<i2")
+                threat_b = np.frombuffer(f.read(ht * 2), dtype="<i2")
+            out_len = ob * (h + ht) if pairwise else 2 * h
+            outw = np.frombuffer(f.read(out_len * 2), dtype="<i2").copy()
+            outb = np.frombuffer(f.read(ob * 4), dtype="<i4").copy()
+            if ht:
+                if np.any((outw < -128) | (outw > 128)):
+                    raise ValueError("CSNT output weight outside native range")
+                # One device allocation per net. The leaf kernel derives the two
+                # threat pointers from the end of the bucketed output weights.
+                outw = np.concatenate((outw, threat_w, threat_b))
+    return (h, mirror, kb, pairwise, ob, bmap, ftw, ftb, outw, outb, mlp), ht, vocab
+
+
+def load_net_layout(path):
+    """Keep the original width-only interface for existing CSNO and CSNT v1 callers."""
+    layout, ht, vocab = load_net_spec(path)
+    if vocab == 6144:
+        raise ValueError("CSNT v2 requires load_net_spec and the threat_vocab build argument")
+    return layout, ht
+
+
+def load_net(path):
+    """Read a legacy CSNN/CSNM file into the six fields used by the original GPU tools."""
+    layout, _, _ = load_net_spec(path)
+    h, mirror, kb, pairwise, ob, _, ftw, ftb, outw, outb, _ = layout
+    if kb != 1 or pairwise or ob != 1:
+        raise ValueError("bucketed networks require load_net_spec")
+    return h, mirror, ftw, ftb, outw, int(outb[0])
 
 
 def feature_rows(ftw):
-    """The feature weights as the kernel reads them, on the GPU: the 768 rows, then the same rows negated (apply_delta
-    adds a removed feature's negated row; int16 negation wraps as the subtraction it replaces does)."""
+    """The feature weights as the kernel reads them, on the GPU: the rows, and (unless -DNO_NEG_ROWS is set
+    in GPU_DEFINES) the same rows negated so apply_delta can add instead of subtract."""
+    if "-DNO_NEG_ROWS" in os.environ.get("GPU_DEFINES", "").split():
+        return cp.asarray(ftw)
     return cp.asarray(np.concatenate([ftw, -ftw]))
 
 
@@ -214,22 +285,31 @@ def auto_capacity(resident, game_bytes, free_bytes):
     return max(resident, min(AUTO_WAVES * resident, fit))
 
 
-def build_module(h, mirror=False):
-    """datagen.cu compiled for networks of h hidden units, mirrored or not, with its Zobrist keys loaded."""
+def build_module(h, mirror=False, kb=1, pairwise=False, ob=1, bmap=None, mlp=None, threat_hidden=0, threat_vocab=3072):
+    """datagen.cu compiled for CSNN/CSNM/CSNK/CSNO/CSNL/CSNT, with Zobrist keys and king bucket map loaded."""
     src = open(os.path.join(HERE, "datagen.cu")).read()
-    options = ("--std=c++17", f"-DH={h}", f"-DTT_BITS={TT_BITS}") + (("-DMIRROR",) if mirror else ())
-    # Compile-time variants of datagen.cu for measuring, as -D flags (e.g. "-DSPLIT_DELTA -DNO_PREFETCH").
+    options = ("--std=c++17", f"-DH={h}", f"-DTT_BITS={TT_BITS}", f"-DKING_BUCKETS={kb}", f"-DOUT_BUCKETS={ob}")
+    if threat_hidden:
+        options += (f"-DTHREAT_HIDDEN={threat_hidden}", f"-DTHREAT_VOCAB={threat_vocab}")
+    if mirror:
+        options += ("-DMIRROR",)
+    if mlp is not None:
+        options += ("-DMLP_HEAD",)
+    elif pairwise:
+        options += ("-DPAIRWISE",)
     options += tuple(os.environ.get("GPU_DEFINES", "").split())
-    # Registers per thread (GPU_MAXRREG overrides; 0 leaves it to the compiler): 128 fits four 4-warp blocks per SM
-    # (16 warps) where 168 fit three. On the RTX 5060 Ti, despite some spills (164 bytes in datagen_step, 450 in
-    # match_step), searches ran 7-10% faster (gpu/bench.py), cross-size matches 5% faster and same-size ones the same.
     maxrreg = int(os.environ.get("GPU_MAXRREG") or 128)
     if maxrreg:
         options += (f"--maxrregcount={maxrreg}",)
     mod = cp.RawModule(code=src, options=options)
     for name, arr in zip(("Z_PSQ", "Z_CASTLING", "Z_EP", "Z_SIDE"), zobrist()):
         cp.ndarray(arr.shape, arr.dtype, mod.get_global(name))[...] = cp.asarray(arr)
-    mod.get_function("attack_tables_init")((1,), (64,), ())  # single squares' attack sets, from the device's own code
+    if kb > 1 and bmap is not None:
+        cp.ndarray((32,), np.uint8, mod.get_global("BUCKET_MAP"))[...] = cp.asarray(bmap)
+    if mlp is not None:
+        for name, arr in zip(("MLP_L1B", "MLP_L2W", "MLP_L2B", "MLP_L3W", "MLP_L3B"), mlp):
+            cp.ndarray(arr.shape, arr.dtype, mod.get_global(name))[...] = cp.asarray(arr)
+    mod.get_function("attack_tables_init")((1,), (64,), ())
     return mod
 
 
@@ -243,8 +323,10 @@ def module_sizes(mod):
 class GpuDatagen:
     def __init__(self, net_path, capacity, kernel="datagen_step"):
         """capacity: games in flight, or "<k>w" for k full waves of `kernel` (match_step for matches and SPSA)."""
-        self.h, self.mirror, ftw, ftb, outw, self.outb = load_net(net_path)
-        self.mod = build_module(self.h, self.mirror)
+        layout, self.threat_hidden, self.threat_vocab = load_net_spec(net_path)
+        self.h, self.mirror, self.kb, self.pairwise, self.ob, self.bmap, ftw, ftb, outw, outb, self.mlp = layout
+        self.mod = build_module(self.h, self.mirror, self.kb, self.pairwise, self.ob, self.bmap, self.mlp,
+                                self.threat_hidden, self.threat_vocab)
         self.game_bytes, sample_bytes, tt_bytes, params_bytes, self.tables_bytes = module_sizes(self.mod)
         assert sample_bytes == SAMPLE.itemsize and tt_bytes == 16 and params_bytes == PARAMS.itemsize
         # The search's constants: src/search.cpp's, or GPU_PARAMS (JSON, as gpu/spsa.py prints them).
@@ -253,7 +335,7 @@ class GpuDatagen:
         # same result in any number of launches. Unlimited by default: 5,000-node searches are short.
         self.budget = np.uint64(int(os.environ.get("GPU_BUDGET", 1 << 62)))
         cp.cuda.runtime.deviceSetLimit(0, 1024)  # cudaLimitStackSize, the default: the search needs about 200 bytes
-        self.ftw, self.ftb, self.outw = feature_rows(ftw), cp.asarray(ftb), cp.asarray(outw)
+        self.ftw, self.ftb, self.outw, self.outb = feature_rows(ftw), cp.asarray(ftb), cp.asarray(outw), cp.asarray(outb)
         self.resident = resident_warps(self.mod.get_function(kernel))
         kind, value = parse_capacity(capacity)
         # One game: its Game, its Tables (TT, correction and continuation history), its accumulators.
@@ -283,7 +365,7 @@ class GpuDatagen:
         assert n <= self.capacity
         start = cp.asarray(np.stack([compact(f) for f in fens]))
         threads, warps = ((n + 127) // 128,), ((n + 3) // 4,)
-        net = (self.ftw, self.ftb, self.outw, np.int32(self.outb))
+        net = (self.ftw, self.ftb, self.outw, self.outb)
         self.k["datagen_init"](threads, (128,), (self.games, np.int32(n), start))
         self.k["datagen_setup"](warps, (128,), (self.games, np.int32(n)) + net + (self.accs, self.tables))
         done = cp.zeros(n, cp.int32)
@@ -323,7 +405,7 @@ class GpuDatagen:
         """Plays total_games games (openings that end in mate or stalemate are replaced) into out_path."""
         assert random_plies < MAX_PLY, "each random ply takes one of the MAX_PLY + 2 accumulator slots"
         cap = self.capacity
-        net = (self.ftw, self.ftb, self.outw, np.int32(self.outb))
+        net = (self.ftw, self.ftb, self.outw, self.outb)
         start = cp.asarray(compact("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"))
         next_id, started = 0, 0
 
@@ -393,7 +475,7 @@ def rescore(dg, in_path, out_path, nodes, report_lines=1_000_000):
     """Each line of a datagen file searched once from a cold start (an empty table, a fresh Searcher), and
     written back with only the score replaced, in order; as gpu/ref.cpp's score mode."""
     cap = dg.capacity
-    net = (dg.ftw, dg.ftb, dg.outw, np.int32(dg.outb))
+    net = (dg.ftw, dg.ftb, dg.outw, dg.outb)
     done = cp.zeros(cap, cp.int32)
     scores = cp.zeros(cap, cp.int32)
     t0, count = time.perf_counter(), 0

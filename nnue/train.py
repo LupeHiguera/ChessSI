@@ -723,14 +723,30 @@ class SCReLU(torch.autograd.Function):
         return d
 
 
+@functools.cache
+def csnt_backend():
+    if __package__:
+        from . import csnt
+    else:
+        import csnt
+    return csnt
+
+
 class Net(torch.nn.Module):
     def __init__(self, hidden, aux=False, policy=False, teacher=False, dense=True,
-                 king_buckets=0, pairwise=False, out_buckets=1):
+                 king_buckets=0, pairwise=False, out_buckets=1, threat_hidden=0, threat_vocab=3072):
         super().__init__()
         self.dense = dense
         self.king_buckets = king_buckets
         self.pairwise = pairwise
         self.out_buckets = out_buckets
+        self.threat_hidden = threat_hidden
+        self.threat_vocab = threat_vocab
+        if threat_hidden and (not king_buckets or not pairwise or hidden % 64 or not 0 < hidden <= 4096
+                              or threat_hidden % 32 or not 0 < threat_hidden <= 512
+                              or threat_vocab not in (3072, 6144)):
+            raise ValueError("CSNT needs king buckets, pairwise, H=64..4096 in steps of 64, "
+                             "Ht=32..512 in steps of 32 and a 3072- or 6144-feature vocabulary")
         if king_buckets > 0:
             # Factorized king-bucket feature transformer: shared base (768, H) + per-bucket residual
             # (K, 768, H). Summed into (K*768, H) before SparseFT and folded at export, so inference
@@ -747,8 +763,16 @@ class Net(torch.nn.Module):
             with torch.no_grad():
                 self.ft.weight.uniform_(-0.05, 0.05)
                 self.ft.weight[PAD].zero_()
-        out_dim = hidden if pairwise else 2 * hidden
+        out_dim = hidden + threat_hidden if pairwise else 2 * hidden
         self.ft_bias = torch.nn.Parameter(torch.zeros(hidden))
+        if threat_hidden > 0:
+            self.threat_ft = torch.nn.Parameter(torch.empty(threat_vocab, threat_hidden))
+            self.threat_bias = torch.nn.Parameter(torch.zeros(threat_hidden))
+            with torch.no_grad():
+                self.threat_ft.uniform_(-0.05, 0.05)
+        else:
+            self.threat_ft = None
+            self.threat_bias = None
         self.out = torch.nn.Linear(out_dim, out_buckets)
         # Auxiliary head, used only in training and not exported: predicts the outcome a few plies
         # later from the same hidden layer, as extra signal for the shared first layer.
@@ -780,7 +804,20 @@ class Net(torch.nn.Module):
             res.append(v)
         return tuple(res)
 
-    def forward(self, stm, nstm, ob=None):
+    def forward_packed(self, feats_2n, ob, threat_feats_2n):
+        """CSNT board and threat IDs, side-to-move rows first and opposite perspectives second."""
+        transform = csnt_backend().SparseFTPairwise.apply
+        n = feats_2n.shape[0] // 2
+        folded = (self.bucket_ft + self.base_ft.unsqueeze(0)).view(self.king_buckets * PAD, -1)
+        board = transform(feats_2n, folded, self.ft_bias).view(2, n, -1)
+        threats = transform(threat_feats_2n, self.threat_ft, self.threat_bias).view(2, n, -1)
+        return self._heads(torch.cat([board, threats], dim=2), ob)
+
+    def forward(self, stm, nstm, ob=None, threat_feats_2n=None):
+        if self.threat_hidden:
+            if threat_feats_2n is None:
+                raise ValueError("CSNT needs both perspectives' threat features")
+            return self.forward_packed(torch.cat([stm, nstm]), ob, threat_feats_2n)
         if self.king_buckets > 0:
             n = stm.shape[0]
             tot = (self.bucket_ft + self.base_ft.unsqueeze(0)).view(self.king_buckets * PAD, -1)
@@ -815,11 +852,21 @@ class Net(torch.nn.Module):
         # output sum must not overflow (see src/nnue.cpp).
         with torch.no_grad():
             if self.king_buckets > 0:
-                self.base_ft.clamp_(-1.98, 1.98)
-                tot = self.bucket_ft + self.base_ft.unsqueeze(0)
-                self.bucket_ft.copy_(tot.clamp(-1.98, 1.98) - self.base_ft.unsqueeze(0))
+                H = self.base_ft.shape[1]
+                if self.threat_hidden and self.base_ft.is_cuda:
+                    view, _, clip_fn, _, _, _ = csnt_backend().fast_nnue_kernels()
+                    pad_h4 = (PAD * H) // 4
+                    clip_fn(((pad_h4 + 255) // 256,), (256,), (
+                        view(self.base_ft.detach()), view(self.bucket_ft.detach()), self.king_buckets, pad_h4, np.float32(1.98)
+                    ))
+                else:
+                    self.base_ft.clamp_(-1.98, 1.98)
+                    tot = self.bucket_ft + self.base_ft.unsqueeze(0)
+                    self.bucket_ft.copy_(tot.clamp(-1.98, 1.98) - self.base_ft.unsqueeze(0))
             else:
                 self.ft.weight.clamp_(-1.98, 1.98)
+            if self.threat_hidden:
+                self.threat_ft.clamp_(-1.98, 1.98)
             self.out.weight.clamp_(-1.98, 1.98)
 
 
@@ -831,6 +878,24 @@ def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, o
     else:
         ft_w = torch.round(net.ft.weight[:PAD] * QA).to(torch.int16).cpu().numpy()
     ft_b = torch.round(net.ft_bias * QA).to(torch.int16).cpu().numpy()
+    if net.threat_hidden:
+        th_w = torch.round(net.threat_ft * QA).to(torch.int16).cpu().numpy()
+        th_b = torch.round(net.threat_bias * QA).to(torch.int16).cpu().numpy()
+        out_w = torch.round(net.out.weight * QB).to(torch.int16).cpu().numpy()
+        out_b = torch.round(net.out.bias * (QA * QB)).to(torch.int32).cpu().numpy()
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(b"CSNT")
+            f.write(struct.pack("<iiiii", hidden, king_buckets, out_buckets, net.threat_hidden, net.threat_vocab))
+            f.write(bytes(bucket_map))
+            f.write(ft_w.astype("<i2").tobytes())
+            f.write(ft_b.astype("<i2").tobytes())
+            f.write(th_w.astype("<i2").tobytes())
+            f.write(th_b.astype("<i2").tobytes())
+            f.write(out_w.astype("<i2").tobytes())
+            f.write(out_b.astype("<i4").tobytes())
+        os.replace(tmp, path)
+        return
     if pairwise:
         out_w = torch.round(net.out.weight * QB).to(torch.int16).cpu().numpy()  # [out_buckets, hidden]
         out_b = torch.round(net.out.bias * (QA * QB)).to(torch.int32).cpu().numpy()  # [out_buckets]
@@ -931,8 +996,14 @@ def train_streaming(args):
     flip_t = torch.from_numpy(FLIP).to(dev)
     bucket_map = KING_BUCKET_MAPS[args.king_buckets] if args.king_buckets > 0 else None
     bucket_lut_t = torch.tensor(bucket_map, dtype=torch.int64, device=dev) if bucket_map is not None else None
+    if args.threat_hidden:
+        backend = csnt_backend()
+        bucket_lut_i32 = bucket_lut_t.int()
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     net = Net(args.hidden, aux=args.aux_weight > 0, dense=args.ft == "dense",
-              king_buckets=args.king_buckets, pairwise=args.pairwise, out_buckets=args.out_buckets).to(dev)
+              king_buckets=args.king_buckets, pairwise=args.pairwise, out_buckets=args.out_buckets,
+              threat_hidden=args.threat_hidden, threat_vocab=args.threat_vocab).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, fused=(args.king_buckets > 0))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     first_epoch = 1
@@ -945,6 +1016,10 @@ def train_streaming(args):
             raise SystemExit(f"{state_path} was started {'without' if args.mirror else 'with'} --mirror")
         if state["args"].get("king_buckets", 0) != args.king_buckets:
             raise SystemExit(f"{state_path} was started with --king-buckets {state['args'].get('king_buckets', 0)}")
+        if state["args"].get("ema", 0) != args.ema:
+            raise SystemExit(f"{state_path} was started with a different --ema")
+        if args.ema and "ema" not in state:
+            raise SystemExit(f"{state_path} has no saved EMA; use --init-pt to start a fresh schedule")
         net.load_state_dict(state["net"])
         opt.load_state_dict(state["opt"])
         sched.load_state_dict(state["sched"])
@@ -955,22 +1030,31 @@ def train_streaming(args):
         net.load_state_dict(state["net"])
         print(f"warm-started weights from {args.init_pt} (fresh cosine schedule, lr={args.lr})", flush=True)
 
+    ema_params = None
+    if args.ema:
+        ema_params = state["ema"] if args.resume else [p.detach().clone() for p in net.parameters()]
+
     def on_gpu(b):
         """Rows as GPU tensors: occupancy, pieces, side to move, and the main and auxiliary targets."""
-        occ = torch.from_numpy(b["occ"].view(np.int64)).to(dev)
-        pcs = torch.from_numpy(b["pcs"]).to(dev)
-        w = torch.from_numpy(b["white"]).to(dev).bool()
-        score = torch.from_numpy(b["scores"]).to(dev) * (w.float() * 2 - 1)
-        result_w = torch.from_numpy(b["results"]).to(dev)
+        occ = torch.from_numpy(b["occ"].view(np.int64)).to(dev, non_blocking=bool(args.threat_hidden))
+        pcs = torch.from_numpy(b["pcs"]).to(dev, non_blocking=bool(args.threat_hidden))
+        w = torch.from_numpy(b["white"]).to(dev, non_blocking=bool(args.threat_hidden)).bool()
+        score = torch.from_numpy(b["scores"]).to(dev, non_blocking=bool(args.threat_hidden)) * (w.float() * 2 - 1)
+        result_w = torch.from_numpy(b["results"]).to(dev, non_blocking=bool(args.threat_hidden))
         target = args.lam * torch.sigmoid(score / SCALE) + (1 - args.lam) * torch.where(w, result_w, 1 - result_w)
-        future_w = torch.from_numpy(b["future"]).to(dev)
+        future_w = torch.from_numpy(b["future"]).to(dev, non_blocking=bool(args.threat_hidden))
         return occ, pcs, w, target, torch.where(w, future_w, 1 - future_w)
 
     def losses(occ, pcs, w, target, future):
-        fw = decode(occ, pcs)
-        ob = ((fw != PAD).sum(1) - 2).div(4, rounding_mode="floor").clamp(0, args.out_buckets - 1) if args.out_buckets > 1 else None
-        stm, nstm = views(fw, w, flip_t, args.mirror, bucket_lut_t)
-        main, aux, _, _ = net(stm, nstm, ob)
+        if args.threat_hidden:
+            feats, ob = backend.decode_views_cuda(occ, pcs, w, bucket_lut_i32, args.mirror, args.out_buckets)
+            threats = backend.decode_threats_cuda(occ, pcs, w, args.threat_vocab)
+            main, aux, _, _ = net.forward_packed(feats, ob, threats)
+        else:
+            fw = decode(occ, pcs)
+            ob = ((fw != PAD).sum(1) - 2).div(4, rounding_mode="floor").clamp(0, args.out_buckets - 1) if args.out_buckets > 1 else None
+            stm, nstm = views(fw, w, flip_t, args.mirror, bucket_lut_t)
+            main, aux, _, _ = net(stm, nstm, ob)
         main_loss = torch.mean((torch.sigmoid(main) - target) ** 2)
         if aux is None:
             return main_loss, torch.zeros((), device=dev)
@@ -988,56 +1072,84 @@ def train_streaming(args):
         q = queue.Queue(maxsize=1)
 
         def run():
-            for x in gen:
-                q.put(x)
+            try:
+                for x in gen:
+                    q.put(x)
+            except Exception as exc:
+                q.put(exc)
             q.put(None)
         threading.Thread(target=run, daemon=True).start()
         while (x := q.get()) is not None:
+            if isinstance(x, Exception):
+                raise x
             yield x
 
-    # A copy from host memory and a loss read back with .item() both wait for the GPU to finish all
-    # queued work, and with several in every step the Python side of a step could not overlap the GPU
-    # side. So rows go to the GPU 64 batches at a time, and the loss total stays there until the epoch
-    # ends (in float64, the same sum Python made of the .item() values).
-    block = 64 * args.batch
+    @torch.no_grad()
+    def validate():
+        v = va = 0.0
+        nv = len(val["white"])
+        for i in range(0, nv, 65536):
+            b = on_gpu({c: val[c][i:i + 65536] for c in val})
+            main_loss, aux_loss = losses(*b)
+            v += main_loss.item() * len(b[0])
+            va += aux_loss.item() * len(b[0])
+        return v, va
+
+    def blocks(epoch):
+        if args.threat_hidden:
+            yield from backend.training_blocks(items, args, epoch, shard_rows, on_gpu, prefetch, dev)
+        else:
+            block = 64 * args.batch
+            for group in prefetch(groups(epoch)):
+                n = len(group["white"])
+                for start in range(0, n, block):
+                    rows = on_gpu({key: col[start:start + block] for key, col in group.items()})
+                    yield rows, start + block >= n
+
+    v = None
     for epoch in range(first_epoch, args.epochs + 1):
         net.train()
         total, seen, te = torch.zeros((), dtype=torch.float64, device=dev), 0, time.time()
-        for g in prefetch(groups(epoch)):
-            m = len(g["white"])
-            for s in range(0, m, block):
-                rows = on_gpu({c: g[c][s:s + block] for c in g})
-                for i in range(0, len(rows[0]), args.batch):
-                    b = [t[i:i + args.batch] for t in rows]
-                    opt.zero_grad()
-                    main_loss, aux_loss = losses(*b)
-                    (main_loss + args.aux_weight * aux_loss).backward()
-                    opt.step()
-                    net.clip()
-                    total += main_loss.detach().double() * len(b[0])
-            seen += m
-            torch.cuda.synchronize()  # the rate below counts finished steps, not queued ones
-            print(f"  epoch {epoch}: {seen}/{ntrain} positions, {seen / (time.time() - te):,.0f}/s", flush=True)
+        for rows, log_progress in blocks(epoch):
+            for i in range(0, len(rows[0]), args.batch):
+                b = [t[i:i + args.batch] for t in rows]
+                opt.zero_grad()
+                main_loss, aux_loss = losses(*b)
+                (main_loss + args.aux_weight * aux_loss).backward()
+                opt.step()
+                net.clip()
+                if ema_params is not None:
+                    torch._foreach_lerp_(ema_params, [p.detach() for p in net.parameters()], 1 - args.ema)
+                total += main_loss.detach().double() * len(b[0])
+            seen += len(rows[0])
+            if log_progress:
+                torch.cuda.synchronize()
+                print(f"  epoch {epoch}: {seen}/{ntrain} positions, {seen / (time.time() - te):,.0f}/s", flush=True)
         sched.step()
         net.eval()
-        v = va = 0.0
+        v, va = validate()
         nv = len(val["white"])
-        with torch.no_grad():
-            for i in range(0, nv, 65536):
-                b = on_gpu({c: val[c][i:i + 65536] for c in val})
-                main_loss, aux_loss = losses(*b)
-                v += main_loss.item() * len(b[0])
-                va += aux_loss.item() * len(b[0])
         aux_text = f" aux {va / nv:.5f}" if args.aux_weight > 0 else ""
         print(f"epoch {epoch:3d} train {total.item() / seen:.5f} val {v / nv:.5f}{aux_text}  ({time.time() - t0:.0f}s)", flush=True)
         export(net, f"{args.out}.e{epoch:02d}", args.mirror, args.king_buckets, bucket_map, args.pairwise, args.out_buckets)
         torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "epoch": epoch,
-                    "args": vars(args)}, state_path + ".tmp")
+                    **({"ema": ema_params} if args.ema else {}), "args": vars(args)}, state_path + ".tmp")
         os.replace(state_path + ".tmp", state_path)
         if args.stop_after and epoch >= args.stop_after:
             print(f"stopped after epoch {epoch} (--stop-after); continue with --resume", flush=True)
             return
 
+    if ema_params is not None:
+        # A checkpoint contains raw optimizer weights; only the final export selects raw or EMA.
+        raw_loss = (v if v is not None else validate()[0]) / len(val["white"])
+        with torch.no_grad():
+            raw_params = [p.detach().clone() for p in net.parameters()]
+            torch._foreach_copy_(list(net.parameters()), ema_params)
+            net.clip()
+            ema_loss = validate()[0] / len(val["white"])
+            if ema_loss > raw_loss:
+                torch._foreach_copy_(list(net.parameters()), raw_params)
+        print(f"EMA check: ema_val {ema_loss:.7f} vs raw_val {raw_loss:.7f}", flush=True)
     export(net, args.out, args.mirror, args.king_buckets, bucket_map, args.pairwise, args.out_buckets)
     print(f"wrote {args.out}")
 
@@ -1061,6 +1173,12 @@ def main():
                     help="pairwise clipped multiplication clamp(a[i])*clamp(a[i+H/2]) (exports CSNO, requires --king-buckets)")
     ap.add_argument("--out-buckets", type=int, default=1, choices=(1, 4, 8),
                     help="material output buckets (with --pairwise, exports CSNO)")
+    ap.add_argument("--threat-hidden", type=int, default=0,
+                    help="CSNT threat transformer width (with --shards, --king-buckets and --pairwise)")
+    ap.add_argument("--threat-vocab", type=int, choices=(3072, 6144), default=3072,
+                    help="CSNT threat features: 3072 for v1, 6144 for v2")
+    ap.add_argument("--ema", type=float, default=0.0,
+                    help="with --shards: average parameters with this decay and export the better validation model")
     ap.add_argument("--init-pt", default=None,
                     help="with --shards: load net weights from a .pt checkpoint and run a fresh cosine schedule")
     ap.add_argument("--hidden", type=int, default=128)
@@ -1078,7 +1196,18 @@ def main():
     ap.add_argument("--teacher", help="an exported network whose evaluation a training-only head learns")
     ap.add_argument("--teacher-weight", type=float, default=1.0, help="weight of the teacher loss (with --teacher)")
     args = ap.parse_args()
-    if args.ft == "dense":
+    if args.threat_hidden and (not args.shards or not args.king_buckets or not args.pairwise):
+        ap.error("--threat-hidden requires --shards, --king-buckets, and --pairwise")
+    if args.threat_vocab != 3072 and not args.threat_hidden:
+        ap.error("--threat-vocab requires --threat-hidden")
+    if not 0 <= args.ema < 1 or (args.ema and not args.shards):
+        ap.error("--ema needs --shards and decay in [0, 1)")
+    if args.threat_hidden:
+        try:
+            import cupy
+        except ImportError:
+            ap.error("CSNT training requires CuPy (see gpu/README.md)")
+    elif args.ft == "dense":
         try:
             screlu_kernels()
         except ImportError:
