@@ -1,6 +1,7 @@
 #include "search.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -32,6 +33,25 @@ std::atomic<bool> Search::stop{false};
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+
+// Squares strictly past the potential blocker, seen from its king. An empty ray
+// rules out an absolute pin without a sliding attack lookup.
+constexpr auto BehindKingBlocker = [] {
+    std::array<std::array<Bitboard, 64>, 64> rays{};
+    for (Square king = 0; king < 64; ++king)
+        for (Square from = 0; from < 64; ++from) {
+            int df = file_of(from) - file_of(king), dr = rank_of(from) - rank_of(king);
+            if (from == king || (df && dr && std::abs(df) != std::abs(dr)))
+                continue;
+            df = (df > 0) - (df < 0);
+            dr = (dr > 0) - (dr < 0);
+            for (int f = file_of(from) + df, r = rank_of(from) + dr;
+                 unsigned(f) < 8 && unsigned(r) < 8; f += df, r += dr)
+                rays[king][from] |= square_bb(make_square(f, r));
+        }
+    return rays;
+}();
 
 constexpr int PieceValue[7] = {100, 320, 330, 500, 900, 0, 0};
 
@@ -78,7 +98,7 @@ PARAM(HistMul, 300, 100, 600)
 PARAM(HistOff, 250, 0, 600)
 PARAM(HistMax, 1600, 600, 4000)
 PARAM(LmrBase, 82, 20, 160) // hundredths
-PARAM(LmrDiv, 172, 100, 320) // hundredths
+PARAM(LmrDiv, 225, 100, 320) // hundredths
 PARAM(LmrMoves, 4, 1, 10)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
@@ -341,6 +361,20 @@ struct Searcher {
             *p = int16_t(*p + bonus - *p * std::abs(bonus) / CorrHistLimit);
     }
 
+    bool see_pinned(Color side, Square from, Square to, Bitboard occ, Bitboard bishops, Bitboard rooks) const {
+        Square king = pos.king_square(side);
+        Bitboard ray = BehindKingBlocker[king][from];
+        Bitboard enemy = pos.pieces(~side) & occ & ray;
+        if (!(enemy & (bishops | rooks)))
+            return false;
+        // The exchanged piece on 'to' is replaced by the recapturer. It blocks
+        // an along-ray pin and cannot itself be the surviving pinner.
+        Bitboard after = (occ & ~square_bb(from)) | square_bb(to);
+        if (file_of(king) == file_of(from) || rank_of(king) == rank_of(from))
+            return rook_attacks(king, after) & enemy & rooks & ~square_bb(to);
+        return bishop_attacks(king, after) & enemy & bishops & ~square_bb(to);
+    }
+
     // Static exchange evaluation: does capturing on the target square, with
     // both sides then recapturing with their least valuable attacker, gain at
     // least `threshold`? Castling, en passant and promotions count as even.
@@ -375,16 +409,24 @@ struct Searcher {
             Bitboard ours = attackers & pos.pieces(stm);
             if (!ours)
                 break;
-            result = !result;
-
             PieceType pt = PAWN;
-            while (!(ours & pos.pieces(pt)))
-                pt = PieceType(pt + 1);
+            Square fromAttacker;
+            for (;;) {
+                while (!(ours & pos.pieces(pt)))
+                    pt = PieceType(pt + 1);
+                fromAttacker = lsb(ours & pos.pieces(pt));
+                if (pt == KING || !see_pinned(stm, fromAttacker, to, occ, bishops, rooks))
+                    break;
+                ours &= ~square_bb(fromAttacker);
+                if (!ours)
+                    return result;
+            }
+            result = !result;
             if (pt == KING) // the king may only recapture if nothing can take it back
                 return (attackers & pos.pieces(~stm)) ? !result : result;
             if ((swap = SeeValue[pt] - swap) < int(result))
                 break;
-            occ ^= square_bb(lsb(ours & pos.pieces(pt)));
+            occ ^= square_bb(fromAttacker);
             if (pt == PAWN || pt == BISHOP || pt == QUEEN)
                 attackers |= bishop_attacks(to, occ) & bishops;
             if (pt == ROOK || pt == QUEEN)
@@ -617,6 +659,8 @@ struct Searcher {
                     extension = !pvNode && singularScore < singularBeta - DextMargin && doubleExt[ply] < 10 ? 2 : 1;
                 else if (singularBeta >= beta)
                     return singularBeta;
+                else if (ttScore >= beta)
+                    extension = -1;
             }
 
             Piece moved = pos.piece_on(from_sq(m));
@@ -641,6 +685,13 @@ struct Searcher {
                     r = Reductions.r[std::min(depth, 63)][std::min(legalMoves, 63)];
                     if (pvNode)
                         --r;
+                    if (!improving)
+                        ++r;
+                    int qh = history[us][from_sq(m)][to_sq(m)];
+                    for (int back : {1, 2})
+                        if (const int16_t* c = cont_entry(ply, back, m))
+                            qh += *c;
+                    r -= qh / 8192;
                     r = std::clamp(r, 0, depth - 2);
                 }
                 score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
