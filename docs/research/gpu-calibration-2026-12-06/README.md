@@ -40,7 +40,7 @@ Elo of A (the feature as in `main`) over B, ± 95%.
 
 ## Reading
 
-- At 300,000 nodes the GPU has the CPU's sign for nine of the ten, and for seven its interval overlaps the
+- At 300,000 nodes the GPU has the CPU's sign for nine of the ten, and for eight its interval overlaps the
   CPU's value or interval. The one fresh, same-engine pair (quiescence futility) agrees: +65.4 ± 8.6 against
   +47.1 ± 17.9.
 - Reverse futility's improving term is the disagreement: −7.1 ± 7.9 here against +8.6 ± 5.0 on the CPU in
