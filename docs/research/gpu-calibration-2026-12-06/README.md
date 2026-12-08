@@ -46,6 +46,9 @@ Elo of A (the feature as in `main`) over B, ± 95%.
 - Reverse futility's improving term is the disagreement: −7.1 ± 7.9 here against +8.6 ± 5.0 on the CPU in
   November. Either the term stopped paying on the current engine or fixed nodes misjudge it; a CPU SPRT of
   removing it from `main` would say which.
+- Follow-up, 2026-12-08: that CPU SPRT ran to 10,000 games. Removing the term scored −2.36 ± 3.54, so on the
+  current engine the term is worth about +2.4 ± 3.5, which the GPU's −7.1 ± 7.9 overlaps. The disagreement
+  was the old reference, not the GPU.
 - Node count matters. At 20,000 nodes three signs are wrong and quiescence futility reads twice its CPU
   size; 100,000 is in between. Shallow screens are not a substitute.
 - With 2,048 games a match the GPU error is ± 8 Elo, so this says nothing yet about changes worth under
