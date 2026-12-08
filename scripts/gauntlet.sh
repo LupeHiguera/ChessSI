@@ -7,6 +7,7 @@
 #   OPPONENTS=dir    opponent binaries plus ratings.txt, one "<binary> <CCRL Blitz rating>" per line
 #                    (default: ~/gauntlet/bin)
 #   TC=10+0.1        time control
+#   HASH=16          hash per engine in MB (CCRL Blitz uses 128; see scripts/ccrl-gauntlet.sh)
 #   ROUNDS=200       game pairs per opponent
 #   CONCURRENCY=N    games in parallel (default: cores - 2)
 #   CPUS=list        run everything on these cores only, e.g. CPUS=0-13 (see "Sharing the PC" in AGENTS.md)
@@ -25,6 +26,7 @@ cd "$(dirname "$0")/.."
 
 OPPONENTS=${OPPONENTS:-$HOME/gauntlet/bin}
 TC=${TC:-10+0.1}
+HASH=${HASH:-16}
 ROUNDS=${ROUNDS:-200}
 BOOK=${BOOK:-books/8moves_v3.pgn}
 FASTCHESS=${FASTCHESS:-fastchess}
@@ -41,7 +43,7 @@ out=engines/gauntlet-$rev-${TC/+/_}
 mkdir -p "$out"
 make -s
 cp chesssi "$out/chesssi-$rev"
-echo "ChessSI $rev, bench $("$out/chesssi-$rev" bench | tail -1 | cut -d' ' -f1), TC $TC, $ROUNDS pairs per opponent"
+echo "ChessSI $rev, bench $("$out/chesssi-$rev" bench | tail -1 | cut -d' ' -f1), TC $TC, Hash $HASH, $ROUNDS pairs per opponent"
 
 args=(-engine cmd="$out/chesssi-$rev" name="ChessSI-$rev")
 while read -r bin rating; do
@@ -49,7 +51,7 @@ while read -r bin rating; do
 done < "$OPPONENTS/ratings.txt"
 
 "$FASTCHESS" -tournament gauntlet -seeds 1 "${args[@]}" \
-    -each tc="$TC" option.Hash=16 option.Threads=1 \
+    -each tc="$TC" option.Hash="$HASH" option.Threads=1 \
     -openings file="$BOOK" format=pgn order=random \
     -rounds "$ROUNDS" -games 2 -repeat -recover \
     -resign movecount=3 score=600 twosided=true \
