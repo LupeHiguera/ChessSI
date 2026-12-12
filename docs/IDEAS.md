@@ -11,6 +11,7 @@ it next to the full result shows whether the pre-screen can be trusted to drop i
 
 | Date | Model | Kind | Idea | Result | Elo | Games | Pre-screen |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-12 | GPT-6.3 (Astra), qualification of an existing network | Known | [Embed net42 in place of net41](research/stockfish-gap-2026-12-11/native-net42.md) on cc5b7ba2. Same search, architecture and build flags | Passed normalized SPRT [0, 5] at 10+0.1. LLR 2.95 | +10.33 ± 5.57 logistic Elo (95%) | 4,240 games (4 concurrent on borrowed WSL CPUs 6, 8, 12 and 13). 1,109 wins, 2,148 draws and 983 losses | 2,048 fixed-node games at 300k per move, 51.46%. Bench 44,343 |
 | 2026-12-03 | GPT-6 (Codex), Astra | Known | Pin-aware static exchange evaluation on net41 skips recaptures that expose the king during an exchange. | Passed normalized SPRT [0, 5] against 573d82b9 at 10+0.1, LLR 2.97. | +6.38 ± 4.14 logistic Elo (95%) | 7,404 (4 concurrent on borrowed WSL CPUs 0–3, one thread each), 1,762 wins, 4,016 draws and 1,626 losses. An unpaired win is excluded. | 600 games at 2+0.02, 52.58%. Perft and RFP tests passed. Bench 41,553. |
 | 2026-10-21 | Claude Opus 5.5 | Known | Killer moves | Passed | +43.5 ± 14.2 | 1,332 (18 concurrent, no adjudication) | Passed, 364 games, +76.6 ± 27.5 |
 | 2026-10-21 | Claude Opus 5.5 | Known | History heuristic (gravity, bonus min(d², 1200), malus on earlier quiets) | Failed | −2.7 ± 4.7 | 11,690 (13 concurrent) | Inconclusive at 600-game cap, −23.8 ± 20.5 |
