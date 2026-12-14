@@ -103,6 +103,43 @@ PARAM(LmrMoves, 4, 1, 10)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
+constexpr int QsFutMargin = 500;
+constexpr int DeeperMargin = 45;
+
+// Candidate ideas, each behind a switch. A normal build compiles every one out. `make MUX=1` turns
+// each into a UCI check option, off by default, so one test engine plays any combination; the
+// `features` command lists them.
+#ifdef MUX
+struct Feature {
+    const char* name;
+    bool* value;
+};
+std::vector<Feature>& features() {
+    static std::vector<Feature> list;
+    return list;
+}
+struct FeatureRegistration {
+    FeatureRegistration(const char* name, bool* value) { features().push_back({name, value}); }
+};
+#define FEATURE(name)  \
+    bool name = false; \
+    const FeatureRegistration featureRegistration##name(#name, &name);
+#else
+#define FEATURE(name) constexpr bool name = false;
+#endif
+
+FEATURE(ContFix)         // claude/lmr-contfix: LMR reads continuation history for the piece that moved
+FEATURE(NodeTm)          // claude/node-tm3: soft time limit scaled by the best move's share of nodes
+FEATURE(QsEvasions)      // claude/qs-evasions3: quiescence searches every evasion when in check
+FEATURE(EvalDiffHist)    // claude/evaldiff-hist: static-eval difference moves the previous quiet's history
+FEATURE(FailLowBonus)    // claude/faillow-bonus: a fail low rewards the previous quiet move
+FEATURE(QsFut)           // claude/qsfut-units: quiescence futility
+FEATURE(DeeperShallower) // e7ef640f: LMR re-search a ply deeper or shallower by the reduced score
+FEATURE(Rfp8)            // 304b34fd: reverse futility pruning to depth 8
+FEATURE(HorizonDraw)     // a draw completed at the horizon scores 0, not the stand-pat score
+FEATURE(FutLift)         // a futility-pruned quiet lifts the node's score to the futility value
+FEATURE(NoCorrPiece)     // control: no minor-piece or major-piece correction history
+FEATURE(NoLmpImp)        // control: late move pruning ignores improving
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -208,6 +245,7 @@ struct Searcher {
     Piece pieceStack[MAX_PLY + 1] = {}; // piece that played it
     int evalStack[MAX_PLY + 1] = {};    // static eval at each ply of the current line; -VALUE_INF in check
     int16_t (*contHist)[ContHistStride] = nullptr; // the main thread's points to mainContHist
+    uint64_t rootNodes[64][64] = {}; // [from][to]: nodes spent under each root move, this whole search
 
     Searcher(Position& p, const SearchLimits& l) : pos(p), limits(l) {}
 
@@ -293,7 +331,7 @@ struct Searcher {
             else if (ply >= 0) {
                 scores[i] = history[pos.side_to_move()][from_sq(m)][to_sq(m)];
                 for (int back = 1; back <= 2; ++back)
-                    if (const int16_t* c = cont_entry(ply, back, m))
+                    if (const int16_t* c = cont_entry(ply, back, pos.piece_on(from_sq(m)), to_sq(m)))
                         scores[i] += *c;
             } else
                 scores[i] = 0;
@@ -305,13 +343,12 @@ struct Searcher {
     // score_moves fills this many INT_MIN scores past the list; score arrays hold MaxMoves + ScorePad.
     static constexpr int ScorePad = 8;
 
-    // The continuation-history entry for quiet move m after the move `back`
-    // plies earlier, or null at the root, after a null move, or in a helper.
-    int16_t* cont_entry(int ply, int back, Move m) {
+    // The continuation-history entry for a quiet move of piece pc to square to, after the move
+    // `back` plies earlier, or null at the root, after a null move, or in a helper.
+    int16_t* cont_entry(int ply, int back, Piece pc, Square to) {
         if (!contHist || ply < back || moveStack[ply - back] == MOVE_NONE)
             return nullptr;
-        return &contHist[pieceStack[ply - back] * 64 + to_sq(moveStack[ply - back])]
-                        [pos.piece_on(from_sq(m)) * 64 + to_sq(m)];
+        return &contHist[pieceStack[ply - back] * 64 + to_sq(moveStack[ply - back])][pc * 64 + to];
     }
 
     // Moves an entry toward +/-MaxHistory so the history and both continuation
@@ -328,7 +365,7 @@ struct Searcher {
         gravity(h, bonus);
         e = int16_t(h);
         for (int back = 1; back <= 2; ++back)
-            if (int16_t* c = cont_entry(ply, back, m)) {
+            if (int16_t* c = cont_entry(ply, back, pos.piece_on(from_sq(m)), to_sq(m))) {
                 int h = *c;
                 gravity(h, bonus);
                 *c = int16_t(h);
@@ -340,8 +377,9 @@ struct Searcher {
         Color us = pos.side_to_move();
         int nonPawn = nonPawnCorrHist[us][WHITE][nonpawn_index(pos, WHITE)]
                     + nonPawnCorrHist[us][BLACK][nonpawn_index(pos, BLACK)];
-        int pieces = pieceCorrHist[us][0][piece_index(pos, KNIGHT, BISHOP)] * CorrMinor
-                   + pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)] * CorrMajor;
+        int pieces = NoCorrPiece ? 0
+                                 : pieceCorrHist[us][0][piece_index(pos, KNIGHT, BISHOP)] * CorrMinor
+                                       + pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)] * CorrMajor;
         int correction = (corrHist[us][pawn_index(pos)] + nonPawn / 2 + pieces / 64) / 16;
         return std::clamp(evaluate(pos) + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
     }
@@ -472,25 +510,40 @@ struct Searcher {
         if (stopped)
             return 0;
 
-        int standPat = corrected_eval();
-        if (ply >= MAX_PLY - 1 || standPat >= beta)
-            return standPat;
-        alpha = std::max(alpha, standPat);
+        // QsEvasions: in check there is no stand pat: every evasion is searched, and none means mate.
+        bool inCheck = QsEvasions && pos.in_check();
+        int standPat = -VALUE_INF, best = -VALUE_INF;
+        if (inCheck) {
+            if (ply >= MAX_PLY - 1)
+                return corrected_eval();
+        } else {
+            standPat = corrected_eval();
+            if (ply >= MAX_PLY - 1 || standPat >= beta)
+                return standPat;
+            alpha = std::max(alpha, standPat);
+            best = standPat;
+        }
 
         MoveList list;
-        generate(pos, list, NOISY_MOVES);
+        generate(pos, list, inCheck ? ALL_MOVES : NOISY_MOVES);
         int scores[256 + ScorePad];
         score_moves(list, scores, MOVE_NONE, -1);
 
-        int best = standPat;
+        int legalMoves = 0;
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
-            if (!see_ge(m, 0)) // losing captures cannot raise the stand-pat score
+            if (!inCheck && !see_ge(m, 0)) // losing captures cannot raise the stand-pat score
+                continue;
+            // QsFut: even winning the captured piece outright, plus a margin, stays below alpha.
+            // PieceValue is in centipawns; the evaluation counts NormalizeScore units per 100.
+            if (QsFut && !inCheck && move_type(m) == NORMAL
+                && standPat + QsFutMargin + PieceValue[type_of(pos.piece_on(to_sq(m)))] * NormalizeScore / 100 <= alpha)
                 continue;
             if (!pos.do_move(m)) {
                 pos.undo_move(m);
                 continue;
             }
+            ++legalMoves;
             int score = -qsearch(-beta, -alpha, ply + 1);
             pos.undo_move(m);
             if (stopped)
@@ -505,6 +558,8 @@ struct Searcher {
                 }
             }
         }
+        if (inCheck && legalMoves == 0)
+            return -VALUE_MATE + ply;
         return best;
     }
 
@@ -513,8 +568,12 @@ struct Searcher {
         bool inCheck = pos.in_check();
         if (inCheck)
             ++depth;
-        if (depth <= 0)
+        if (depth <= 0) {
+            // HorizonDraw: a repetition or fifty-move draw completed here is not left to stand pat.
+            if (HorizonDraw && ply > 0 && pos.is_draw())
+                return 0;
             return qsearch(alpha, beta, ply);
+        }
 
         ++nodes;
         check_limits();
@@ -556,6 +615,18 @@ struct Searcher {
             improving = prev == -VALUE_INF || staticEval > prev;
         }
 
+        // EvalDiffHist: static eval difference (Stockfish). The opponent's quiet move that lowered our
+        // eval gains butterfly history, one that raised it loses some.
+        if (EvalDiffHist && !inCheck && !root && !excludedMove && moveStack[ply - 1] != MOVE_NONE
+            && evalStack[ply - 1] != -VALUE_INF && pos.captured_piece() == NO_PIECE
+            && move_type(moveStack[ply - 1]) != PROMOTION) {
+            Move prev = moveStack[ply - 1];
+            int16_t& e = history[~pos.side_to_move()][from_sq(prev)][to_sq(prev)];
+            int h = e;
+            gravity(h, std::clamp(-23 * (evalStack[ply - 1] + staticEval), -4300, 3200) + 1400);
+            e = int16_t(h);
+        }
+
         // The TT score, where its bound allows, is a sharper estimate than the static eval: an exact
         // score, a lower bound above it or an upper bound below it replaces it for reverse futility and
         // null-move pruning (as in Stockfish and most engines). Improving still uses the static eval.
@@ -568,7 +639,7 @@ struct Searcher {
         // Reverse futility pruning: at shallow null-window nodes, a large
         // static advantage may make the remaining search unnecessary. The
         // margin is a ply smaller when the eval is improving.
-        if (!root && !pvNode && !inCheck && !excludedMove && depth <= RfpDepth
+        if (!root && !pvNode && !inCheck && !excludedMove && depth <= (Rfp8 ? 8 : RfpDepth)
             && pos.rule50() + depth < 100
             && std::abs(beta) < VALUE_MATE_IN_MAX_PLY
             && (pos.pieces(pos.side_to_move()) & ~(pos.pieces(PAWN) | pos.pieces(KING)))) {
@@ -626,14 +697,19 @@ struct Searcher {
             // kept us out of a mate score. Half as many when the eval is not improving.
             // Moves that give check are kept.
             if (!pvNode && !inCheck && quiet && depth <= LmpDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2) && !quiet_gives_check(m))
+                && quietCount >= (LmpBase + depth * depth) / (improving || NoLmpImp ? 1 : 2) && !quiet_gives_check(m))
                 continue;
 
             // Futility pruning: if even a generous margin over the static
             // eval cannot reach alpha, a quiet move will not either, unless it gives check.
             if (!pvNode && !inCheck && quiet && depth <= FutDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m))
+                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m)) {
+                // FutLift: the pruned quiets could have reached the futility value, so the node's
+                // upper bound is no lower than that (as Stockfish lifts bestValue to futilityValue).
+                if (FutLift && std::abs(staticEval + FutMargin * depth) < VALUE_MATE_IN_MAX_PLY)
+                    best = std::max(best, staticEval + FutMargin * depth);
                 continue;
+            }
 
             // SEE pruning: near the leaves, skip a move that loses more material in the exchange
             // on its target square than a depth-scaled margin (wider for captures).
@@ -671,6 +747,7 @@ struct Searcher {
             ++legalMoves;
             moveStack[ply] = m;
             pieceStack[ply] = moved;
+            uint64_t nodesBefore = nodes;
 
             int newDepth = depth - 1 + extension;
             doubleExt[ply + 1] = doubleExt[ply] + (extension == 2);
@@ -688,19 +765,32 @@ struct Searcher {
                     if (!improving)
                         ++r;
                     int qh = history[us][from_sq(m)][to_sq(m)];
+                    // Without ContFix the piece is looked up after do_move, on the square it left:
+                    // always NO_PIECE, so the entry read belongs to no move.
+                    Piece histPiece = ContFix ? moved : pos.piece_on(from_sq(m));
                     for (int back : {1, 2})
-                        if (const int16_t* c = cont_entry(ply, back, m))
+                        if (const int16_t* c = cont_entry(ply, back, histPiece, to_sq(m)))
                             qh += *c;
                     r -= qh / 8192;
                     r = std::clamp(r, 0, depth - 2);
                 }
                 score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
-                if (score > alpha && r > 0)
-                    score = -search(-alpha - 1, -alpha, newDepth, ply + 1);
+                // The reduced search beat alpha: re-search at full depth. DeeperShallower: a ply deeper
+                // when it beat the best score by a wide margin, a ply shallower when it barely did
+                // (Stockfish).
+                if (score > alpha && r > 0) {
+                    int reDepth = newDepth;
+                    if (DeeperShallower)
+                        reDepth += (score > best + DeeperMargin + 2 * newDepth) - (score < best + newDepth);
+                    if (reDepth > newDepth - r)
+                        score = -search(-alpha - 1, -alpha, reDepth, ply + 1);
+                }
                 if (score > alpha && score < beta)
                     score = -search(-beta, -alpha, newDepth, ply + 1);
             }
             pos.undo_move(m);
+            if (root)
+                rootNodes[from_sq(m)][to_sq(m)] += nodes - nodesBefore;
             if (stopped)
                 return 0;
 
@@ -747,6 +837,22 @@ struct Searcher {
             if (!inCheck && (bestMove == MOVE_NONE || is_quiet(bestMove)) && std::abs(best) < VALUE_MATE_IN_MAX_PLY
                 && !(bound == BOUND_LOWER && best <= staticEval) && !(bound == BOUND_UPPER && best >= staticEval))
                 update_corrhist(best - staticEval, depth);
+            // FailLowBonus: the opponent's quiet move into this node refuted every move here, so it
+            // gets the bonus of a quiet beta cutoff (Stockfish, Obsidian).
+            if (FailLowBonus && bound == BOUND_UPPER && !root && moveStack[ply - 1] != MOVE_NONE
+                && pos.captured_piece() == NO_PIECE && move_type(moveStack[ply - 1]) != PROMOTION) {
+                Move prev = moveStack[ply - 1];
+                int bonus = std::min(HistMul * depth - HistOff, HistMax);
+                int16_t* entries[3] = {&history[~us][from_sq(prev)][to_sq(prev)],
+                                       cont_entry(ply - 1, 1, pieceStack[ply - 1], to_sq(prev)),
+                                       cont_entry(ply - 1, 2, pieceStack[ply - 1], to_sq(prev))};
+                for (int16_t* e : entries)
+                    if (e) {
+                        int h = *e;
+                        gravity(h, bonus);
+                        *e = int16_t(h);
+                    }
+            }
             TT.store(pos.key(), bestMove, score_to_tt(best, ply), depth, bound);
         }
         return best;
@@ -840,6 +946,24 @@ struct Searcher {
 };
 
 } // namespace
+
+#ifdef MUX
+std::string Search::feature_list(bool uci) {
+    std::ostringstream out;
+    for (const Feature& f : features())
+        out << (uci ? "option name " : "") << f.name << (uci ? " type check default false" : "") << "\n";
+    return out.str();
+}
+
+bool Search::feature_set(const std::string& name, bool value) {
+    for (const Feature& f : features())
+        if (name == f.name) {
+            *f.value = value;
+            return true;
+        }
+    return false;
+}
+#endif
 
 #ifdef TUNE
 std::string Search::tune_list(bool uci) {
@@ -944,6 +1068,11 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
             double scale = StabilityScale[stability];
             if (depth > 1) // a 100 cp drop doubles the time, a 100 cp rise halves it
                 scale *= std::exp2(std::clamp(prevScore - score, -100, 100) / 100.0);
+            // Node-based (after Alexandria and Ethereal): the share of this search's nodes spent under
+            // the best move. A clear choice takes most of them and stops sooner, a close one takes
+            // longer. 1.0 at a share of 0.7, so the average time stays about the same.
+            if (NodeTm && depth > 7 && s.nodes && result.best != MOVE_NONE)
+                scale *= (1.5 - double(s.rootNodes[from_sq(result.best)][to_sq(result.best)]) / double(s.nodes)) * 1.25;
             s.softLimit = std::max<int64_t>(1, std::min(s.hardLimit, int64_t(double(s.baseSoft) * scale)));
         }
 
