@@ -1,6 +1,8 @@
 # Around the pruning: ordering, histories, TT, quiescence, draws, eval scaling, time, SMP
 
-Claude Fable 5.2, 2026-12-09. ChessSI at `main` `cc5b7ba`; reference engines at their December 2026 heads in
+Claude Fable 5.2, 2026-12-09; measurements completed and the text checked against them on 2026-12-14
+(section 11; twenty of the cited commits and ten of the cited source lines were re-read that day and all
+matched). ChessSI at `main` `cc5b7ba`; reference engines at their December 2026 heads in
 the prepared clones (Stockfish `feb944e2`, PlentyChess `6e2cfc7`, Obsidian `720614a`, Stormphrax `788fcf7`,
 Reckless `8d7d1dd`, Alexandria `bae8079`, Berserk `4dc442f`, Viridithas `976673b`). Companion to
 `chesssi_search.md` ("search map"), `chesssi_profile.md` ("profile map") and `chesssi_history.md` ("history
@@ -33,9 +35,10 @@ PlentyChess and Stormphrax keep their results only there, so for those two this 
    reduction rules of the strong engines are built on, and three of ChessSI's "near zero" pruning tests
    depended on tables that were close to empty.
 2. **The 79 points between 10+0.1 and CCRL-style are not a time-control weakness.** The history map already
-   shows it is the pool (against the one opponent of equal strength the performance moved by -4). Measured
-   here: the hash table is not under pressure in either setup, and (section 9) ChessSI's clock use wastes
-   little. No search feature in this note explains a deficit at long time control. What long games do show is
+   shows it is mostly the pool (against the one opponent of equal strength the performance moved by -4;
+   against Stash 36 it moved by -52, so a real effect of up to a few tens of points is not excluded by two
+   opponents). Measured here: the hash table is not under pressure in either setup, and (section 11.2)
+   ChessSI's clock use wastes little at the long control. No search feature in this note explains a deficit at long time control. What long games do show is
    the missing *upside*: peers gain 4 to 7 Elo at 40+0.4 from each of three time-management steps ChessSI
    has not taken.
 3. **Largest single items, both retries of tests that were stopped before they could say anything**: node-based
@@ -47,12 +50,18 @@ PlentyChess and Stormphrax keep their results only there, so for those two this 
    no mate score, no futility, bishop-takes-defended-knight never searched. All five engines read do all six.
    The check extension at every node, which no peer has any more, is what hides the missing evasions.
 5. **Keeping the butterfly history between moves is not an ordering gain; it is an LMR change.** Measured here
-   on 300 game positions at depth 14: keeping the table cuts nodes by 7.3%, but with the history term taken out
-   of LMR the same change cuts 0.8%, inside the noise. The three failed tries (all before the LMR term existed)
-   were testing a 1% effect. It should be retested, as a reduction change, after the LMR lookup bug is fixed.
+   on 1,500 game positions at depth 13: keeping the table cuts nodes by 5.5% (± 1.0), but with the history term
+   taken out of LMR the same change is +0.2% (± 1.4), nothing. Keeping it halved, the form of two of the three
+   failed tries, is also nothing (+0.7% ± 1.3). The three tries (all before the LMR term existed) were testing
+   an effect of zero. It should be retested, as a reduction change, after the LMR lookup bug is fixed.
 6. **Killers and counter moves**: Stockfish, Reckless and Stormphrax removed killers as non-regressions;
-   PlentyChess, Obsidian and Alexandria keep one killer and a counter move. Nobody keeps two killers. With
-   ChessSI's thin histories they should stay for now.
+   PlentyChess, Obsidian and Alexandria keep one killer and a counter move. Nobody keeps two killers.
+   Measured here: ChessSI's trees are no larger with one killer (-1.5% ± 1.1) or with none (-0.9% ± 1.2), so
+   "one killer" is a ready `[-5, 0]` simplification test today.
+6b. **Tree size is a weak instrument for the rest.** On the same 1,500 positions a minimal capture history
+   (-1.1% ± 1.3) and continuation history at ply 4 (+0.3% ± 1.2) did not move the node count; a 300-position
+   run had suggested -4.5% and -3.2%, which was noise. Their case rests on the peers' game results, not on
+   anything measured here.
 7. **Histories are thin compared with every peer**: one butterfly table and two continuation plies, bonus equal
    to malus, updates only when a quiet move cuts. Peers add capture history, pawn history, threat-indexed
    butterfly, continuation plies 4 and 6, updates from the static-eval difference, after LMR re-searches and
@@ -75,7 +84,7 @@ size. "Tests" counts SPRTs at `[0, 10]`, 10+0.1.
 | 2 | Static eval in the TT, then TT probe and store in quiescence (retry) | +5 to +12 | +2 to +6 | 120 lines | 2 | 5.1, 6.1 |
 | 3 | Material scaling of the evaluation | +2 to +8 | +1 to +4 | 8 lines | 1 | 8.1 |
 | 4 | Quiescence in check: no stand pat, evasions, mate score; then remove the check extension | +3 to +8 | +1 to +4 | 40 lines | 2 | 6.2 |
-| 5 | Capture history in the form the peers use (retry) | +3 to +8 | +1 to +4 | 40 lines | 1 | 3.2 |
+| 5 | Capture history in the form the peers use (retry) | +2 to +7 | +1 to +3 | 40 lines | 1 | 3.2 |
 | 6 | Quiescence futility in the SEE form (retry), SEE margin -30, good-capture threshold | +2 to +6 | +1 to +3 | 15 lines | 2 | 6.3, 3.6 |
 | 7 | Hard limit as a share of the clock, calmer stability and score factors, partial iteration kept | +2 to +6 | +1 to +4 | 30 lines | 2 | 9.2 |
 | 8 | Staged move picker with quiets skipped once late-move pruning starts | +4 to +8 | +1 to +3 | 200 lines | 1 | 3.1 |
@@ -86,7 +95,8 @@ size. "Tests" counts SPRTs at `[0, 10]`, 10+0.1.
 | 13 | Continuation correction history in the Stockfish form (retry); correction size in margins | +1 to +4 | +0.5 to +2 | 40 lines | 1-2 | 4 |
 | 14 | Butterfly history kept between moves (retry, as an LMR change) | -3 to +5 | -1 to +2 | 6 lines | 1 | 3.7 |
 | 15 | Mate distance pruning, insufficient material, draw test before quiescence | 0 to +1 | 0 to +0.5 | 15 lines | 0-1 | 7.2 |
-| 16 | Lazy SMP: shared correction and continuation history, thread voting, helper depth offsets | 0 at one thread | 0 | 80 lines | n/a | 10 |
+| 16 | One killer instead of two (simplification, `[-5, 0]`) | -1 to +3 | 0 to +1 | 1 line | 1 | 3.8 |
+| 17 | Lazy SMP: shared correction and continuation history, thread voting, helper depth offsets | 0 at one thread | 0 | 80 lines | n/a | 10 |
 
 Sum of the midpoints, items 1 to 15: about +60 self-play, about +30 CCRL. Items 9, 11, 12, 13 and 15 are each
 under the owner's 3 Elo line and belong on the GPU fixed-node queue or behind larger work.
@@ -105,7 +115,7 @@ Each is either a possible mistake or a simplification the peers measured.
 | SEE threshold 0 with knight 320, bishop 330: bishop takes defended knight is a losing capture (4.3) | Negative thresholds: quiescence -74 at pawn 208 (`Stockfish/src/search.cpp:1882`), -62 (PlentyChess `search.cpp:59`), -32 (Obsidian `search.cpp:60`); ordering `see_ge(m, -score/18)` (`Stockfish/src/movepick.cpp:305`), `-score/32` (`Obsidian/src/movepick.cpp:158`) | Alexandria `6f389ec` "Add a fixed component to the SEE threshold" +2.89 ± 2.02 (40+0.4, 26,960); Obsidian `32af574` +3.91 ± 4.53 |
 | Soft limit doubles on a 30 cp drop between two iterations and halves on a 30 cp rise; 2.5 times after any best-move change (1.14) | Factors between about 0.7 and 1.7 each: Obsidian score factor clamped to 0.81-1.50, stability 1.07-1.71 (`search.cpp:1459-1470`, `:1265-1276`); Reckless score 0.72-1.40, PV stability 0.72-1.29 (`search.rs:245-262`) | Berserk `411e4b8` removed the effect of rising scores at -0.16 ± 1.62 (10+0.1) and -0.17 ± 2.49 (60+0.6) |
 | Hard limit = 3 times the base soft limit, about 14% of the clock at move 1 (1.14) | 73 to 81% of the remaining clock: `Obsidian/src/timeman.cpp:33` (0.8), `Reckless/src/time.rs:31-33` (0.7281), `Stockfish/src/timeman.cpp:160-162` (0.8097, or 3.1 to 6.9 times the optimum), `Stormphrax/src/limit.cpp:42` | Alexandria `fcbc8c9` "use maxtime bound as the hardtime bound" +4.26 ± 2.62 (8+0.08), +5.84 ± 3.06 (40+0.4) |
-| A stopped iteration is discarded even when a new best root move was completed in it (1.2) | The best fully searched root move of the stopped iteration is played (Stockfish root-move list) | none found |
+| A stopped iteration is discarded even when a new best root move was completed in it (1.2) | The best fully searched root move of the stopped iteration is played (Stockfish root-move list) | none found; measured here (11.2) it concerns 1 to 2.5% of the time, so it is worth under 1 Elo |
 | Drops into quiescence before the draw test; quiescence detects no draws (1.11, 1.12) | Draw and upcoming-repetition tests in quiescence too: `Obsidian/src/search.cpp:487`, `Stockfish/src/search.cpp:1730` | Obsidian `60f24b8` "Use cuckoo in qsearch" +1.90 ± 2.41 |
 | A same-key TT store always overwrites (1.3) | Keeps the deeper entry unless the new one is exact, 4 plies shallower at most, or the old one is aged: `Stockfish/src/tt.cpp:127-128`; PlentyChess `tt.cpp:5-6` offsets | Obsidian `a134514` "Improve TT strategy" +8.93 ± 7.51 (2023, weak engine) |
 | Helper threads have no continuation history; nothing but the TT is shared (1.15) | Section 10 | Section 10 |
@@ -162,9 +172,12 @@ eval for pruning, five correction tables (Reckless later removed minor and major
   `39f824f` "Replace LVA with noisy history" +5.97 ± 4.29; Berserk `f6b2606` +6.66 ± 4.99 STC and
   +2.48 ± 2.42 at 40+0.4; `2a59dac` defended dimension +3.72 ± 2.73 STC and +2.15 ± 1.73 at 30+0.3 (70,920).
 - **Measured here.** A minimal version (table `[piece][to][captured]`, same bonus formula as quiets, score
-  `MVV-LVA * 10 + entry / 8`, kept for the game) cut nodes to depth 14 on 300 game positions by 4.5%, the
-  largest single ordering effect of those tried (section 11).
-- **Expected.** +3 to +8 self-play, +1 to +4 CCRL for ordering alone. It also unlocks capture LMR and the
+  `MVV-LVA * 10 + entry / 8`, kept for the game) changed nodes to depth 13 on 1,500 game positions by
+  -1.1% ± 1.3 (section 11): no measurable effect on tree size. (A first run on 300 positions showed -4.5% ± 3.4,
+  which the larger run did not confirm.) With an entry capped at 16,384 / 8 = 2,048 against victim steps of
+  1,000 to 4,000 this version, like the two tested in games, can barely reorder; that is the argument for the
+  larger weight below, not evidence that it works.
+- **Expected.** +2 to +7 self-play, +1 to +3 CCRL for ordering alone. It also unlocks capture LMR and the
   capture-history SEE margins, which belong to the pruning note.
 - **Size.** 40 lines.
 - **First experiment.** `int16 capHist[12][64][6]`, cleared on `ucinewgame` only; ordering
@@ -183,8 +196,10 @@ eval for pruning, five correction tables (Reckless later removed minor and major
 | Pawn history `[pawn key][piece][to]` | Stockfish 8,192 entries (`history.h:38`, `:154`); PlentyChess 8,192 (`history.h:15`, `:59`); Reckless 512 (`history.rs:108-117`) | Alexandria `09e38cc` +3.50 ± 2.35 STC, +1.86 ± 1.76 LTC (35,314); Reckless `901ad7a` +4.43 ± 2.75 STC, +2.13 ± 1.65 LTC; Obsidian `06d7965` +3.69 ± 2.06 (10+0.1) | absent |
 | Butterfly indexed by "from attacked" and "to attacked" | PlentyChess `quietHistory[2][64][2][64][2]` (`history.h:66`, `history.cpp:230-233`); Reckless `[2][2][2]` by 64 by 64 (`history.rs:82-84`); Stormphrax `02a0d29`; Viridithas `c8a3abc` | Berserk `6df0179` +8.82 ± 5.94 STC, +4.72 ± 3.44 at 40+0.4 (16,784), `716b009` +3.34 STC, +2.62 ± 2.11 LTC (46,216); Reckless `065f473` +2.99 ± 3.76 STC, +8.81 ± 5.60 at 20+0.2 | `[side][from][to]` |
 
-- **Measured here.** Adding ply 4 at full weight to ordering and updates cut nodes to depth by 3.2% on the
-  300 game positions; the noise floor of that measurement is in section 11.
+- **Measured here.** Adding ply 4 at full weight to ordering and updates changed nodes to depth 13 by
+  +0.3% ± 1.2 on 1,500 game positions (section 11): nothing. (The first 300-position run showed -3.2% ± 3.7.)
+  Peers read plies 4 and 6 at half weight and write them at half; a full-weight term may simply add as much
+  noise as signal.
 - **Expected.** Each +1.5 to +4 self-play. Threat indexing needs the enemy attack map once per node; ChessSI
   already computes threats for its network at each evaluation, but not as a bitboard the search can read
   (about 1 to 2% of time to build one; `quiet_gives_check` from per-node data, profile map E2, pays for it).
@@ -235,8 +250,9 @@ knight goes after every quiet move and is never searched in quiescence: 6.3% of 
 (search map 3). Peers accept it everywhere (section 2 table).
 
 - **Measured here.** Setting the SEE value of a knight to 330 (so the exchange is even) changed nodes to depth
-  14 by -2.2% on the game positions and +6.3% on `bench 13`; both are inside the noise of such a count (section
-  11). The measurement neither supports nor contradicts a gain.
+  13 by +2.6% ± 1.5 on 1,500 game positions (and -2.2% ± 2.5 on the first 300, +6.3% on `bench 13`). The tree
+  grows a little, as it must when quiescence searches more captures; whether the extra captures pay is a
+  question only games answer. The measurement neither supports nor contradicts a gain.
 - **First experiment.** `see_ge(m, -30)` in quiescence (so bishop for knight is searched and a lost pawn is
   not); in ordering `see_ge(m, -30)` as the good-capture test; later, with capture history,
   `see_ge(m, -score / 18)`. Expected +0 to +4 self-play. Tiny; run it together with nothing else, as a
@@ -250,20 +266,22 @@ knight goes after every quiet move and is never searched in quiescence: 6.3% of 
 - **ChessSI.** Butterfly zeroed, continuation halved, at every `go`. Kept-table tests: -9.9 ± 18.5 (600 games),
   +0.7 ± 2.7 (19,978, at a time when the bonus was near zero), -3.27 ± 5.85 (3,616, stopped). All three ran
   before 2026-11-30, when LMR had no history term.
-- **Measured here** (section 11, 300 consecutive game positions, depth 14, TT kept as in a game):
+- **Measured here** (section 11; consecutive game positions, TT kept as in a game; the second pair of columns
+  is the larger and decisive run, with the standard error over its 50 games):
 
-  | Build (all with the LMR lookup read before the move) | Nodes | Against its reference |
-  | --- | ---: | ---: |
-  | Reference | 59,996,837 | |
-  | Butterfly kept | 55,607,368 | -7.3% |
-  | Butterfly kept and halved | 58,325,926 | -2.8% |
-  | Reference without the history term in LMR | 58,592,466 | |
-  | Butterfly kept, without the history term in LMR | 58,133,671 | -0.8% |
+  | Build (all with the LMR lookup read before the move) | 300 positions, depth 14 | vs its reference | 1,500 positions, depth 13 | vs its reference |
+  | --- | ---: | ---: | ---: | ---: |
+  | Reference | 59,996,837 | | 174,034,493 | |
+  | Butterfly kept | 55,607,368 | -7.3% | 164,470,229 | -5.5% ± 1.0 |
+  | Butterfly kept and halved | 58,325,926 | -2.8% | 175,193,037 | +0.7% ± 1.3 |
+  | Reference without the history term in LMR | 58,592,466 | | 175,317,235 | |
+  | Butterfly kept, without the history term in LMR | 58,133,671 | -0.8% | 175,681,208 | +0.2% ± 1.4 |
 
-  So as *ordering*, a kept table is worth under 1% of nodes at this depth, which is why three tests found
-  nothing: the search refills a 16 KB table within the first few thousand nodes. Nearly all of the 7.3% comes
+  So as *ordering*, a kept table does not change the tree at this depth, which is why three tests found
+  nothing: the search refills a 16 KB table within the first few thousand nodes. All of the 5.5% comes
   through `r -= qh / 8192`: with a warm table the term acts from the first iteration, and (search map 4.2) 96%
-  of its non-zero cases raise the reduction.
+  of its non-zero cases raise the reduction. A halved table loses the effect because the term needs a combined
+  8,192 and a halved entry starts at 8,192 at most.
 - **What follows.** Keeping the table is today a way of reducing more, with the sign of the Elo unknown. It
   should not be retested before the out-of-bounds LMR lookup is fixed, and then as "kept table and LMR divisor
   retuned together" in an SPSA run, not as an ordering patch. Expected -3 to +5 self-play.
@@ -276,10 +294,15 @@ knight goes after every quiet move and is never searched in quiescence: 6.3% of 
 Evidence is in the section 2 table. The engines that removed killers did so after their history stack had
 pawn history, four to five continuation plies and threat indexing; the removals were non-regressions, not
 gains. PlentyChess, the strongest of the non-Stockfish engines here, still has one killer and a counter move
-(`search.cpp:1239-1244`, `move.cpp:230-231`). For ChessSI: keep both killers now; after the history set of
-3.3 to 3.5 is in, test "one killer" as a `[-5, 0]` simplification (Obsidian gained +3.05 ± 2.99 from it), and a
-counter move only if someone wants a cheap try (Obsidian +11.63 ± 9.51 in 2023, Alexandria `9f9fa6f`
-+3.71 ± 2.74; both on much weaker engines).
+(`search.cpp:1239-1244`, `move.cpp:230-231`).
+
+**Measured here** (section 11, 1,500 game positions, depth 13): with only the first killer kept the tree is
+-1.5% ± 1.1 the size, with no killers at all -0.9% ± 1.2. Killers passed at +43.5 on 2026-10-21, before any
+history table existed; today the continuation history does their work. Tree size is not Elo, but nothing
+here says the second killer earns its place. For ChessSI: test "one killer" now as a `[-5, 0]` simplification
+(a one-line change; Obsidian gained +3.05 ± 2.99 from it), "no killers" after the history set of 3.3 to 3.5
+is in, and a counter move only if someone wants a cheap try (Obsidian +11.63 ± 9.51 in 2023, Alexandria
+`9f9fa6f` +3.71 ± 2.74; both on much weaker engines).
 
 ## 4. Correction history
 
@@ -557,9 +580,13 @@ LTC; `49bd790` SPSA of TM +4.93 ± 3.89, +6.82 ± 4.81 LTC; Obsidian `93c6e3c` p
 +6.15 ± 4.12, `f07b341` PV stability +3.75 ± 2.93. In Alexandria's and Reckless's records the long-time-control
 figure is equal to or larger than the short one in seven of eight pairs.
 
-**Measured here: how ChessSI uses its clock** (section 11 has the method): see the table in section 11.2.
+**Measured here: how ChessSI uses its clock** (table and method in section 11.2). In short: the hard limit
+stops 1 to 2% of moves and 1 to 2.5% of all time is spent on an iteration that is discarded, so neither is a
+real loss; what stands out is how narrow the spread is, 80% of moves between 0.77 and about 2 times the base
+and none below half of it.
 
-- **Expected.** +2 to +6 self-play, +1 to +4 CCRL, over two tests.
+- **Expected.** +2 to +6 self-play, +1 to +4 CCRL, over two tests; by the measurement the gain is in (b) and
+  in the wider range that (a) allows, not in the partial iteration.
 - **First experiments.** (a) `hard = min(0.5 * available, 6 * baseSoft)`, soft cap `4 * baseSoft`; when the
   hard limit stops an iteration in which a root move other than the first has been fully searched above alpha,
   play that move. (b) Stability scale `{1.70, 1.40, 1.15, 1.00, 0.90}` and score factor
@@ -576,7 +603,7 @@ CCRL-style; net19b against net14 kept 87% of its gain at 60+0.6). What was check
 | Suspect | Finding |
 | --- | --- |
 | Hash 16 in tests, 128 in the gauntlet | Not under pressure in either (5.1, estimate from measured counts). Not a cause |
-| Hard limit and discarded iterations | Section 11.2 (measured) |
+| Hard limit and discarded iterations | Measured (11.2): 0.8% of moves hard-stopped and 1.2% of time discarded at 60+0.673; 2.3% and 2.5% at 8+0.1. Not a cause |
 | Histories zeroed every move | Costs relatively more at short time controls (the table refills within a search), so it cannot explain a long-time-control deficit |
 | Constants tuned at 50,000 nodes a move in October | Plausible but unmeasured: CCRL-style moves are about 4M nodes, 80 times deeper trees than the tune. Obsidian `f6d73f0` "Tune at LTC with 40K games" +7.54 ± 3.43; Alexandria `df3c6c8` LTC-tuned TM +2.97, +1.72. A retune belongs to the pruning note; the point here is that it should be run at 300,000 nodes or more, the node count at which the GPU agreed with the CPU |
 | Time management tuned for 10+0.1 only | True by construction: no time-management test has run at another time control. The three largest peer gains at 40+0.4 (hard bound +5.8, SPSA +6.8, node scaling +4.5 to +4.6) are all untested here |
@@ -607,11 +634,80 @@ at depth 10. Every variant then replays the same 300 positions in order, `ucinew
 nodes. Node counts are deterministic; they measure tree size, not strength, and reductions that depend on
 history change the tree as well as the ordering.
 
-RESULTS_NTD
+Two runs. Run A: the 10 x 30 positions at depth 14. Run B: 50 openings x 30 plies = 1,500 positions at depth
+13 (`lines_50x30.json`), which is the one to read. "± " is the standard error of the mean log ratio over the
+games (10 or 50). "Same move" counts positions where the build chose the reference's move.
+
+Noise floor: the reference build itself with a different hash size (so only replacement changes).
+
+| Reference build with | Run A, vs Hash 16 | Run B, vs Hash 16 |
+| --- | ---: | ---: |
+| Hash 15 MB | -1.9% ± 3.3 | +0.2% ± 1.0 |
+| Hash 17 MB | +0.0% ± 3.3 | +1.6% ± 0.8 |
+| Hash 20 MB (B), 64 MB (A) | +1.7% ± 2.7 | +0.3% ± 0.9 |
+
+So in run B a difference under about 2% is not a finding, and in run A under about 5%.
+
+| Build (all contain the LMR lookup fix; reference = fix only) | Run A nodes | Run A | Run B nodes | Run B | Same move (B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reference | 59,996,837 | | 174,034,493 | | |
+| Butterfly history kept between moves | 55,607,368 | -7.3% ± 4.8 | 164,470,229 | -5.5% ± 1.0 | 1,128 |
+| Kept and halved at each `go` | 58,325,926 | -2.8% ± 3.7 | 175,193,037 | +0.7% ± 1.3 | 1,154 |
+| No history term in LMR | 58,592,466 | -2.3% ± 3.8 | 175,317,235 | +0.7% ± 1.2 | 1,134 |
+| Kept, no history term in LMR (against the row above) | 58,133,671 | -0.8% ± 2.9 | 175,681,208 | +0.2% ± 1.4 | 1,155 |
+| Capture history, `entry / 8` added to MVV-LVA | 57,272,662 | -4.5% ± 3.4 | 172,096,310 | -1.1% ± 1.3 | 1,139 |
+| Continuation history at ply 4, full weight | 58,085,012 | -3.2% ± 3.7 | 174,543,302 | +0.3% ± 1.2 | 1,141 |
+| Knight = 330 in SEE (bishop takes knight is even) | 58,682,181 | -2.2% ± 2.5 | 178,560,938 | +2.6% ± 1.5 | 1,121 |
+| All four (kept, capture history, ply 4, knight 330) | 55,531,842 | -7.4% ± 4.3 | 162,673,420 | -6.5% ± 1.2 | 1,163 |
+| One killer | | | 171,401,783 | -1.5% ± 1.1 | 1,129 |
+| No killers | | | 172,413,283 | -0.9% ± 1.2 | 1,126 |
+
+What the table supports: (1) keeping the butterfly table shrinks the tree by about 5%, and only through the
+LMR history term; (2) removing the LMR history term altogether does not change the tree at this depth, in
+line with the search map's finding that it is nearly inert in short searches; (3) killers do not shrink the
+tree; (4) nothing else in the table is distinguishable from noise. Run A alone would have misled on capture
+history and ply 4. None of this is a strength measurement.
+
+About 1,100 to 1,160 of 1,500 best moves agree between any two builds, the reference with another hash size
+included (1,275 to 1,300), so move choice at depth 13 is sensitive to any change in the tree.
 
 ### 11.2 How ChessSI spends its clock
 
-RESULTS_TM
+Method: the unpatched build replays game positions (the first 30 plies after the opening of 10 or 4 of the
+lines above, `ucinewgame` per game) with `go wtime T btime T winc I binc I`, the full clock at every move, so
+every move is allocated like a first move. Wall time is taken by the driver; "last iteration" is the `time`
+of the last info line. A move counts as hard-stopped when its wall time is within 15 ms of the hard limit.
+One pinned core that no other process used; rerun on 2026-12-14 with more positions than the first run
+(60 each), which it agrees with.
+
+| Quantity | 8+0.1, Hash 16 (300 moves) | 60+0.673, Hash 128 (120 moves) |
+| --- | ---: | ---: |
+| Base soft / hard limit | 393 ms / 1,179 ms | 2,903 ms / 8,708 ms |
+| Mean time used | 495 ms = 1.26 x base | 3,288 ms = 1.13 x base |
+| Median / 10th / 90th percentile, in units of base | 1.10 / 0.77 / 2.11 | 1.05 / 0.77 / 1.63 |
+| Moves using under 0.5 / 0.5-1 / 1-2 / over 2 x base | 0% / 41% / 48% / 11% | 0% / 45% / 52% / 3% |
+| Moves stopped by the hard limit | 7 (2.3%) | 1 (0.8%) |
+| Time spent after the last completed iteration (discarded) | 2.5% of all time | 1.2% of all time |
+| Mean depth, mean nodes (this machine) | 15.5, 388,000 | 20.3, 2,618,000 |
+
+Reading:
+
+- **Discarded work is small**: 2.5% of the time at the short control and 1.2% at the long one, nearly all of
+  it in the few hard-stopped moves. The estimate "the hard limit throws away iterations" is not where Elo is
+  lost; keeping a partial iteration can gain at most about what 1 to 2% more time gains (under 1 Elo), plus
+  the rare case where the unfinished iteration had already found a better move.
+- **The spread is narrow.** 80% of moves use between 0.77 and 1.6 to 2.1 times the base, and no move ever uses
+  less than half. The stability scale's 0.75 floor and the 3 x cap bound it. Peers' factors multiply to a range
+  of roughly 0.3 to 6 (9.2). Whatever node-fraction scaling gains, it gains by widening this spread: little
+  time on forced moves, much on unclear ones. That is the measured gap in ChessSI's time management.
+- **The mean is above the base** (1.13 to 1.26), so over a game ChessSI spends its clock faster than
+  `time / 25` suggests. Not a defect, but any new factor must be centred so that the mean does not rise
+  further.
+- **Nothing differs between the two controls** except that the long one is calmer (fewer best-move changes
+  at depth 20), so its mean is lower. No sign of a long-time-control defect in the clock use.
+
+Limits of this measurement: openings and early middlegames only; a fixed full clock at every move rather than
+a running one; 0.8M nodes/s here against 1.1M on the 265K; it measures how the clock is spent, not strength.
 
 ## 12. The "tested near zero" techniques in this area: retry or not
 
@@ -622,7 +718,7 @@ RESULTS_TM
 | Capture history | Yes | 3.2 | One version had a bug and was a tiebreak; the other was stopped at 3,598 games; MVV-LVA dominated both |
 | Check evasions in quiescence | Yes | 6.2 | PeSTO evaluation, a day before the first network; the retest was never logged |
 | Quiescence futility | Yes | 6.3 | Piece values and margin on different scales |
-| Butterfly history kept between moves | Later, as a reduction change | 3.7 | Measured here: under 1% of nodes as ordering; the three tests predate the LMR term that now reads the table |
+| Butterfly history kept between moves | Later, as a reduction change | 3.7 | Measured here: no effect on the tree as ordering (+0.2% ± 1.4), and none when halved; the three tests predate the LMR term that now reads the table |
 | Continuation correction history | Once more, Stockfish's form, 10,000 games | 4 | 4,294 games, interval reaching +3.6; one form |
 | Deeper/shallower re-search, LMR at cut nodes, ProbCut, history pruning, futility on reduced depth | Pruning note | | History pruning and the LMR history term read tables that were nearly empty (search map 4.2: the term was non-zero in 1.5% of reductions at bench depth); retry them after 3.2 to 3.5 |
 

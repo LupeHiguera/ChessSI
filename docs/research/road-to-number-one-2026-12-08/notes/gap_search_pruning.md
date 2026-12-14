@@ -1,6 +1,6 @@
 # Gap analysis: pruning, reductions, extensions and the structure they need
 
-Written 2026-12-09 by Claude Fable 5.2. ChessSI at `cc5b7ba` against Stockfish (`feb944e2`), PlentyChess
+Written 2026-12-09 by Claude Fable 5.2; match result and cross-references completed 2026-12-14. ChessSI at `cc5b7ba` against Stockfish (`feb944e2`), PlentyChess
 (`6e2cfc7`), Obsidian (`720614a`), Stormphrax (`788fcf7`), Reckless (`8d7d1dd`), Berserk (`4dc442f`),
 Alexandria (`bae8079`) and Viridithas (`976673b`). The first four were read line by line in the main search;
 Reckless and Berserk in the pruning and reduction code; Alexandria and Viridithas through their commit
@@ -24,7 +24,8 @@ How to read it:
    Berserk kept it only in front of quiescence for +2.84 ± 2.28 (`89a5766`); Alexandria, Stockfish,
    PlentyChess, Stormphrax, Reckless, Integral and Halogen all removed theirs. Measured here: keeping the
    extension only where the search would otherwise enter quiescence in check cuts `bench 13` from 1,971,785
-   to 1,322,613 nodes (−33%) at the same nominal depth. A fixed-node match is in section 9.
+   to 1,322,613 nodes (−33%) at the same nominal depth, and in a fixed-node match at 40,000 nodes a move
+   the variant scored **+12.6 ± 8.3 Elo** over 2,400 games (section 9). That is a hint, not an SPRT.
 2. **ChessSI's margins are not far out of line; its depth limits, return values and missing node types are.**
    Converted to raw units, `RfpMargin 77` sits inside the peers' range at depths 1 to 5, and `DextMargin 30`
    is *more* conservative than every peer (9 to 18 raw, or always-double in Stockfish and Reckless). Double
@@ -160,7 +161,7 @@ to alpha on a fail low, growth × 1.38.
 | 6 | LMR starts at move 5 and never touches captures | move 2 or 3, captures included | Part of gaps 5 and 11; leave `LmrMoves` to the tune |
 | 7 | Negative extension applies at PV nodes too (`:662`) | Obsidian exempts PV nodes (`−3 + IsPV`), Berserk too (`−2 + isPV`) | Part of gap 4 |
 | 8 | IIR at all-nodes and in check | PV and cut nodes only in Stockfish, Obsidian, Stormphrax; Alexandria gained +1.51 ± 1.23 LTC for skipping it in check (`16095a8`) | Small; goes into the tune |
-| 9 | No fifty-move guard on TT cutoffs, no mate distance pruning | all have both | Correctness; gap 14 |
+| 9 | No fifty-move guard on TT cutoffs, no mate distance pruning | all have both | Correctness; gaps 12 and 16 |
 | 10 | `has_legal_move()` on every reverse-futility cutoff (`:577`) | none | Harmless: 0.4% of time (profile map line 101). Keep |
 | 11 | After an aspiration fail high the same depth is searched again, and after a fail low beta stays where it was | all five read reduce the depth after a fail high and pull beta down after a fail low | Gap 9 |
 
@@ -190,17 +191,17 @@ to alpha on a fail low, growth × 1.38.
 
 | Structural addition | Size | Own gain | Test cost | Unlocks (gap numbers) |
 | --- | --- | --- | --- | --- |
-| S1. `cutNode` parameter in `search()`. Children: first move of a PV node false; null-window searches true; the full-depth re-search `!cutNode`; null move and ProbCut `!cutNode`; singular search unchanged | about 15 lines | 0 | none: bench identical | LMR cut-node term, cut-node negative extension, TT-cutoff condition, IIR and null-move gating, ProbCut gating (5, 4c, 13, 7) |
+| S1. `cutNode` parameter in `search()`. Children: first move of a PV node false; null-window searches true; the full-depth re-search `!cutNode`; null move and ProbCut `!cutNode`; singular search unchanged | about 15 lines | 0 | none: bench identical | LMR cut-node term, cut-node negative extension, TT-cutoff condition, IIR and null-move gating, ProbCut gating (5, 4c, 12, 7) |
 | S2. ttPv bit: one bit of the TT entry's padding byte (`tt.h:17`); `ttPv = pvNode or the entry's bit`; a singular search keeps its parent's value | about 12 lines | 0 | none: bench identical | LMR ttPv term, singular margin and depth on former PV nodes, reverse-futility and ProbCut exemptions (5, 4, 2, 7) |
-| S3. Reductions in 1/1024 ply, with the present terms at exactly 1024 per ply and the history term keeping its truncation | about 20 lines | 0 | none: bench identical | every fractional term, and SPSA gets a gradient for them (5, 18) |
-| S4. Search stack struct with per-ply static eval, move, piece, excluded move, reduction applied to reach the node, cutoff count | about 80 lines, mechanical | 0 | none: bench identical | hindsight reductions, cutoff-count LMR term, eval-difference history update, parent move-count terms (17, 5) |
+| S3. Reductions in 1/1024 ply, with the present terms at exactly 1024 per ply and the history term keeping its truncation | about 20 lines | 0 | none: bench identical | every fractional term, and SPSA gets a gradient for them (5, 14) |
+| S4. Search stack struct with per-ply static eval, move, piece, excluded move, reduction applied to reach the node, cutoff count | about 80 lines, mechanical | 0 | none: bench identical | hindsight reductions, cutoff-count LMR term, eval-difference history update, parent move-count terms (13, 5) |
 | S5. Quiescence that does not stand pat in check and searches evasions (known defect) | about 40 lines | unknown; Alexandria +3.07 ± 2.37 (`191f9f5`) | one test | dropping the horizon check extension as well, quiescence TT, quiet checks |
 | S6. Capture history (other notes) | about 60 lines | Alexandria +8.71 ± 4.67 (`b83a0eb`); ChessSI two inconclusive tries | one test | capture LMR, history in SEE margins, capture futility, ProbCut ordering (11, 7) |
 | S7. Static eval in the TT entry (other notes; fits in 16 bytes if bound, ttPv and generation share a byte) | about 30 lines | Alexandria +3.92 ± 3.16 | one test | quiescence TT, razoring and ProbCut without re-evaluating |
 
 Order: gaps 1 to 4 need nothing and go first. S1 to S4 can be written and merged while those tests run,
 each checked by `bench` and `bench 13` being unchanged. Then gap 5 (one tune, one test). Gaps 6 to 10 are
-independent of the structure and can interleave. Gaps 11 and 12 wait for capture history and persistent
+independent of the structure and can interleave. Gaps 11 and 17 wait for capture history and persistent
 history.
 
 ## 6. The gaps, ranked by expected Elo per unit of test compute
@@ -226,9 +227,10 @@ dependencies, (6) first experiment, (7) main risk.
    - Reckless `bf3bfb0` added a narrow form (+2.33 ± 1.89) and `87abfeb` removed it a month later
      (−0.26 ± 1.49, 58,032 games). PlentyChess `5c4371c`, Stormphrax `423fff1`, Integral `d3189f19`,
      Halogen `8fd5973` removed theirs (no figures in the commit messages).
-   - Here (section 9): `bench 13` 1,971,785 → 1,322,613 nodes; fixed-node match result in section 9.
-4. Expected: self-play +3 to +12, **CCRL-style +2 to +8** (estimate). The Obsidian figure is for the same
-   line in an engine then near 3400. ChessSI's quiescence cannot handle checks, which makes some of the
+   - Here (section 9): `bench 13` 1,971,785 → 1,322,613 nodes; fixed-node match at 40,000 nodes a move,
+     2,400 games: **+12.6 ± 8.3** for the variant.
+4. Expected: self-play +4 to +14, **CCRL-style +2 to +9** (estimate). The Obsidian figure is for the same
+   line in an engine then near 3400, and the match here agrees in sign and size but at about depth 11 only. ChessSI's quiescence cannot handle checks, which makes some of the
    extension's work real here; that is the reason for the wide range.
 5. Size: one line. No dependencies.
 6. First experiment: replace the two lines by `if (inCheck && depth <= 0) depth = 1;`. Bench becomes 37297
@@ -586,10 +588,13 @@ All on a 4-core cloud Xeon, builds with `make ARCH=alderlake`, scratch copies of
 | Share of main-search nodes in check | counter build, `bench 13` (node count unchanged at 1,971,785) | 82,358 of 1,331,560 (6.2%) |
 | Reverse-futility returns | same | 708,606 cutoffs (53% of main-search nodes); mean `eval − beta` 687 raw; 2.0% used a TT score as eval |
 | Null move by `staticEval − beta` | same | below −200: 4,241 tries, 6.3% succeed; −200 to 0: 6,763, 5.8%; 0 to 200: 53,368, 25.5%; 200 and above: 48,292, 73.0%. Nodes inside null-move subtrees: 309,000 (15.7%) |
-| Fixed-node match, variant against baseline | fastchess, 40,000 nodes a move, Hash 16, UHO_Lichess_4852_v1, pairs, 3 concurrent | MATCH_RESULT_PLACEHOLDER |
+| Fixed-node match, variant against baseline | fastchess, 40,000 nodes a move, Hash 16, UHO_Lichess_4852_v1, pairs, 3 concurrent | variant **+12.6 ± 8.3 Elo** (normalized +21.1 ± 13.9), 2,400 games: 636 wins, 549 losses, 1,215 draws; pairs [26, 264, 552, 313, 45] from the baseline's side; likelihood of superiority 99.85%. No time losses or crashes. Run in two parts (1,000 games on 2026-12-09, interrupted by a machine restart, resumed from the saved state on 2026-12-14: +7.0 ± 13.0 at the break) |
 
 The match is a hint, not a test: 40,000 nodes is about depth 11, far below a 10+0.1 game, and fixed nodes
-cannot show time effects.
+cannot show time effects (the two binaries ran at the same nodes per second in `bench 13`, so none is
+expected). Adjudication: resign at 700 cp of UCI output for 4 moves, draw at 8 cp for 8 moves after move
+40. Logs: `scratchpad/work/pruning/match_v1.log` and `match_v1_resume.log`. The bench figures were re-run
+on 2026-12-14 and came out the same (41,553 / 1,971,785 and 37,297 / 1,322,613).
 
 ## 10. Reproduction
 
