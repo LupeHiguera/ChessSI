@@ -264,6 +264,31 @@ thread_local struct {
     CacheEntry entries[2][2][MaxKingBuckets]; // [perspective][files flipped][king bucket]
 } cache;
 
+#if defined(__AVX2__)
+template<int Registers>
+void rebuild_tile(int16_t* cached, int16_t* output, int lane,
+                  const int16_t* const* removed, int removedCount,
+                  const int16_t* const* added, int addedCount) {
+    __m256i sums[Registers];
+    for (int j = 0; j < Registers; ++j)
+        sums[j] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cached + lane + 16 * j));
+    for (int k = 0; k < removedCount; ++k)
+        for (int j = 0; j < Registers; ++j) {
+            const auto row = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(removed[k] + lane + 16 * j));
+            sums[j] = _mm256_sub_epi16(sums[j], row);
+        }
+    for (int k = 0; k < addedCount; ++k)
+        for (int j = 0; j < Registers; ++j) {
+            const auto row = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(added[k] + lane + 16 * j));
+            sums[j] = _mm256_add_epi16(sums[j], row);
+        }
+    for (int j = 0; j < Registers; ++j) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(cached + lane + 16 * j), sums[j]);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + lane + 16 * j), sums[j]);
+    }
+}
+#endif
+
 void rebuild_half(const Position& pos, Color persp, int16_t* half) {
     if (cache.generation != loadedGeneration) {
         for (int s = 0; s < 2; ++s)
@@ -276,6 +301,30 @@ void rebuild_half(const Position& pos, Color persp, int16_t* half) {
     const int o = orientation(pos, persp, true);
     const int kb = king_bucket(pos, persp, true);
     CacheEntry& e = cache.entries[persp][o & 7 ? 1 : 0][kb];
+#if defined(__AVX2__)
+    // Each board contributes at most one row per occupied square in either list.
+    const int16_t* removed[64];
+    const int16_t* added[64];
+    int removedCount = 0, addedCount = 0;
+    for (Piece p = 0; p < 12; ++p) {
+        const Bitboard now = pos.pieces(color_of(p), type_of(p));
+        for (Bitboard b = e.pieces[p] & ~now; b;) {
+            const int index = feature(persp, p, pop_lsb(b), o, kb);
+            removed[removedCount++] = &net.ftWeights[size_t(index) * h];
+        }
+        for (Bitboard b = now & ~e.pieces[p]; b;) {
+            const int index = feature(persp, p, pop_lsb(b), o, kb);
+            added[addedCount++] = &net.ftWeights[size_t(index) * h];
+        }
+        e.pieces[p] = now;
+    }
+    int lane = 0;
+    for (; lane + 64 <= h; lane += 64)
+        rebuild_tile<4>(e.half.data(), half, lane, removed, removedCount, added, addedCount);
+    // Loaded hidden widths are multiples of 32.
+    if (lane < h)
+        rebuild_tile<2>(e.half.data(), half, lane, removed, removedCount, added, addedCount);
+#else
     for (Piece p = 0; p < 12; ++p) {
         const Bitboard now = pos.pieces(color_of(p), type_of(p));
         for (Bitboard b = e.pieces[p] & ~now; b;) {
@@ -291,6 +340,7 @@ void rebuild_half(const Position& pos, Color persp, int16_t* half) {
         e.pieces[p] = now;
     }
     std::copy(e.half.begin(), e.half.end(), half);
+#endif
 }
 
 // Whether the move d that led to pos changed how `persp` sees the board: when that side's king crossed
