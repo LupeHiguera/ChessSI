@@ -555,6 +555,17 @@ struct Searcher {
             improving = prev == -VALUE_INF || staticEval > prev;
         }
 
+        // Static eval difference (Stockfish): the opponent's quiet move that lowered our eval gains
+        // butterfly history, one that raised it loses some.
+        if (!inCheck && !root && !excludedMove && moveStack[ply - 1] != MOVE_NONE && evalStack[ply - 1] != -VALUE_INF
+            && pos.captured_piece() == NO_PIECE && move_type(moveStack[ply - 1]) != PROMOTION) {
+            Move prev = moveStack[ply - 1];
+            int16_t& e = history[~pos.side_to_move()][from_sq(prev)][to_sq(prev)];
+            int h = e;
+            gravity(h, std::clamp(-23 * (evalStack[ply - 1] + staticEval), -4300, 3200) + 1400);
+            e = int16_t(h);
+        }
+
         // The TT score, where its bound allows, is a sharper estimate than the static eval: an exact
         // score, a lower bound above it or an upper bound below it replaces it for reverse futility and
         // null-move pruning (as in Stockfish and most engines). Improving still uses the static eval.
