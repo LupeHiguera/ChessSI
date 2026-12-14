@@ -1,0 +1,82 @@
+{
+  "inputs": {
+    "card": "NVIDIA GeForce RTX 5060 Ti",
+    "concurrency": 288,
+    "controller": "b5b0bdb07bb6c684e3bea29654a1a0f87144b3a37ee9623a816eebb0cc924f8e",
+    "deck": "b4d64de5a417b476a85004d091ec9f8dbbe9a7b1c428db32adc329df82d94dfa",
+    "games": 2048,
+    "hash_mib": 16,
+    "net41": "3571bc4c215b6a88e686e6b2550e0349c5f3f5ed5fd346edc0a9ec06e8de714a",
+    "net42": "dc0818877f335b1581c34e8578be0c0a824533132ed0c58bb5a1d59308c8d9a5",
+    "nodes": 300000,
+    "qualification": "945d9ea3ad6b46de6678fa6203a17b5c264c44cc8a96ea48657d0686ec73b3b7"
+  },
+  "games": 2048,
+  "searches": 245489,
+  "nodes": 73596750427,
+  "plies": 243926,
+  "net42_WDL": [
+    529,
+    1050,
+    469
+  ],
+  "net42_pentanomial": [
+    13,
+    232,
+    479,
+    282,
+    18
+  ],
+  "score": 0.5146484375,
+  "paired95": [
+    0.5025892304839202,
+    0.5267076445160798
+  ],
+  "termination_net42_WDL": {
+    "sixteen draw scores": [
+      0,
+      565,
+      0
+    ],
+    "six winning scores": [
+      529,
+      0,
+      469
+    ],
+    "threefold": [
+      0,
+      322,
+      0
+    ],
+    "rule50": [
+      0,
+      72,
+      0
+    ],
+    "insufficient": [
+      0,
+      86,
+      0
+    ],
+    "ply limit": [
+      0,
+      2,
+      0
+    ],
+    "stalemate": [
+      0,
+      3,
+      0
+    ]
+  },
+  "ledger": "8160ea6d89ae8b414fcfa8ec937fbfe14e3a500528f02b92948ae907c0a60754",
+  "sensitivity": {
+    "leading_network": 42,
+    "half_points_to_tie": 60,
+    "adjudicated_wins_for_leader": 529,
+    "adjudicated_draws": 565,
+    "fraction_to_tie_if_adverse_half_point_changes": 0.054844606946983544
+  },
+  "source_ref": "cc5b7ba2384ce965c920e5bed5102f6e49952b15",
+  "development_manifest": "079411e28f02c910da4b94ff0659bbeffbd3199fe7184dbdb14315c40c29c06f"
+}

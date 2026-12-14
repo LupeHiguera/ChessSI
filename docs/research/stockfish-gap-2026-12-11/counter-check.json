@@ -1,0 +1,28 @@
+{
+  "source_ledger": "8160ea6d89ae8b414fcfa8ec937fbfe14e3a500528f02b92948ae907c0a60754",
+  "reader": "df27aa2ab5d3000233cef2a0704a82d866dcd9ee190f893d23cc9cc8ab206e36",
+  "counter_sources": {
+    "upstream/match.hpp": "f81bc5e662b82024a41454bbca679c13105d8b030d7dc29f100b09fd97eb8fca",
+    "upstream/match.cpp": "aecb6ca2d1901795359a1c85d27ac6220d7ab6631b306166b4bf699c76e6e5e8",
+    "future-trackers.inc": "f461897dcafec003d5a779659899fd15f645836df2504203a7a153dd16170f87"
+  },
+  "known_stops": {
+    "same search count": 1409,
+    "earlier": 57
+  },
+  "known_awards": {
+    "equal": 1466
+  },
+  "observed_points_before": 772.5,
+  "observed_points_after": 772.5,
+  "missing_by_original_WDL": [
+    87,
+    389,
+    106
+  ],
+  "missing": 582,
+  "score_range": [
+    0.377197265625,
+    0.661376953125
+  ]
+}
