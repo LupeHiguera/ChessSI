@@ -746,6 +746,22 @@ struct Searcher {
             if (!inCheck && (bestMove == MOVE_NONE || is_quiet(bestMove)) && std::abs(best) < VALUE_MATE_IN_MAX_PLY
                 && !(bound == BOUND_LOWER && best <= staticEval) && !(bound == BOUND_UPPER && best >= staticEval))
                 update_corrhist(best - staticEval, depth);
+            // Fail low: the opponent's quiet move into this node refuted every move here, so it gets
+            // the bonus of a quiet beta cutoff (Stockfish, Obsidian).
+            if (bound == BOUND_UPPER && !root && moveStack[ply - 1] != MOVE_NONE && pos.captured_piece() == NO_PIECE
+                && move_type(moveStack[ply - 1]) != PROMOTION) {
+                Move prev = moveStack[ply - 1];
+                int bonus = std::min(HistMul * depth - HistOff, HistMax);
+                int16_t* entries[3] = {&history[~us][from_sq(prev)][to_sq(prev)],
+                                       cont_entry(ply - 1, 1, pieceStack[ply - 1], to_sq(prev)),
+                                       cont_entry(ply - 1, 2, pieceStack[ply - 1], to_sq(prev))};
+                for (int16_t* e : entries)
+                    if (e) {
+                        int h = *e;
+                        gravity(h, bonus);
+                        *e = int16_t(h);
+                    }
+            }
             TT.store(pos.key(), bestMove, score_to_tt(best, ply), depth, bound);
         }
         return best;
