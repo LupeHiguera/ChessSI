@@ -1,0 +1,217 @@
+{
+  "recount": {
+    "archive_sha": "628ce70eb3fffd3030d0cd51489cc3040836292c7424f4b62c5f0ce80b470d9d",
+    "colors": [
+      [
+        667,
+        1051,
+        402
+      ],
+      [
+        442,
+        1097,
+        581
+      ]
+    ],
+    "excluded_result": "1/2-1/2",
+    "excluded_round": 2120,
+    "first": "2026-12-11T23:06:03-07:00",
+    "games": 4240,
+    "gpu_deck_sha": "b4d64de5a417b476a85004d091ec9f8dbbe9a7b1c428db32adc329df82d94dfa",
+    "last": "2026-12-12T08:56:38-07:00",
+    "max_ledger_gap_seconds": 0,
+    "openings_distinct": 2119,
+    "overlap_gpu": 3,
+    "overlap_timed": 0,
+    "pairs": 2120,
+    "penta": [
+      17,
+      471,
+      1021,
+      591,
+      20
+    ],
+    "plies": 552707,
+    "points": 2183,
+    "raw_records": 4241,
+    "raw_sha": "bee05e3c88d7607ce1e2cd035cab8f382ae83a7a81a04a5f1ede878a1ce58c15",
+    "score": 0.5148584905660377,
+    "source": "7907d17e974ca84dab84338d419303f5312b7008eb4432689c509f6132ceecfe",
+    "terminations": {
+      "adjudication": 2670,
+      "normal": 1570
+    },
+    "wdl": [
+      1109,
+      2148,
+      983
+    ]
+  },
+  "files": {
+    "audit": "65eca963abff73278f8a5ec6c047bb3cce65d4933aaad9fdfc98ad9e79a590f4",
+    "candidate_makefile": "1bce08300cd1fbfaba260b2cd1ab93525cd8d650",
+    "networks": [
+      "3571bc4c215b6a88e686e6b2550e0349c5f3f5ed5fd346edc0a9ec06e8de714a",
+      "dc0818877f335b1581c34e8578be0c0a824533132ed0c58bb5a1d59308c8d9a5"
+    ],
+    "shared_files": 26,
+    "sources": "c078844bda59d596487fc55f228d8cbe3d26174df34c5af34f9c9276906c070c",
+    "training": "53a4b880864320603fc3e337b5836335b9681ce6465e716779a2fe35f20916c4",
+    "training_supporting_files": 20
+  },
+  "terminal": {
+    "auto_stats": {
+      "draws": 2148,
+      "losses": 983,
+      "penta_DD": 543,
+      "penta_LD": 471,
+      "penta_LL": 17,
+      "penta_WD": 591,
+      "penta_WL": 478,
+      "penta_WW": 20,
+      "wins": 1109
+    },
+    "complete_pairs": 2120,
+    "decision": "H1",
+    "games": 4240,
+    "hashes": {
+      "autosave.json": "b80cf76cf8208b333c69faf8026091cc4241b70e7de54540058155003e85a792",
+      "fastchess.log": "241ff0849f2e2a4d9f697fce6fe95ffd9a5efccdf8d92da4b13e114a16677197",
+      "games.pgn": "bee05e3c88d7607ce1e2cd035cab8f382ae83a7a81a04a5f1ede878a1ce58c15",
+      "result.json": "3caabd1cb6b5b59363c932f7724be9f9153ac20f8b84d277fd124bff06fe1251"
+    },
+    "manager_exited": true,
+    "native_terminal_report": [
+      "Results of ChessSI-net42 vs ChessSI-net41 (10+0.1, 1t, 16MB, UHO_Lichess_4852_v1.epd):",
+      "Elo: 10.33 +/- 5.57, nElo: 19.39 +/- 10.46",
+      "Games: 4240, Wins: 1109, Losses: 983, Draws: 2148, Points: 2183.0 (51.49 %)",
+      "Ptnml(0-2): [17, 471, 1021, 591, 20], WL/DD Ratio: 0.88",
+      "LLR: 2.95 (100.3%) (-2.94, 2.94) [0.00, 5.00]",
+      "SPRT ([0.00, 5.00]) completed - H1 was accepted"
+    ],
+    "pentanomial": [
+      17,
+      471,
+      1021,
+      591,
+      20
+    ],
+    "wdl": [
+      1109,
+      2148,
+      983
+    ],
+    "worker_exited": true,
+    "worker_process_group_empty": true
+  },
+  "builds": {
+    "source_pair": "c078844bda59d596487fc55f228d8cbe3d26174df34c5af34f9c9276906c070c",
+    "source_revision": "cc5b7ba2384ce965c920e5bed5102f6e49952b15",
+    "build_script": "8bdcde95994cc0a2fd33c3be4d6beb026761b232d0f597093642da82b26f4677",
+    "owner": "9ce0c3e71c2900ccfb2c706e2b1da1358620a68be607daa4e2039c770c5db5ab",
+    "cpus": [
+      14,
+      15,
+      16,
+      17,
+      18
+    ],
+    "stamp": 1797054549.5043588,
+    "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0\nCopyright (C) 2023 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n\n",
+    "toolchain": {
+      "g++": "1353e9bdd29a7295c7226bf6c63abccce056d8cac31f112e5cdbecc3f28c2769",
+      "make": "d78b8f1d099fbcfb6f2f49ab87223b9b68fb3956642f92d6ec6de812e8afa965",
+      "ld": "53573e462af34c7f18048f8f497cc1c8ce586ce398148f40e222d33b58459abb",
+      "as": "bdf8b7e09a08c8923151a2faacb93c489f712bad4d523978b357342f2bfb193c"
+    },
+    "parent": {
+      "make": "961e4e6b743713dd2dd20bb9e8cc9942b0894b99",
+      "weight": "3571bc4c215b6a88e686e6b2550e0349c5f3f5ed5fd346edc0a9ec06e8de714a",
+      "sha": "d269a4fc0d99de8b15d6a0a988a1bdeee5ee8ef05bb8087fa4fa6a0c0b1c88d2",
+      "bench_nodes": 41553,
+      "perft": [
+        [
+          "35",
+          "0"
+        ],
+        [
+          "17",
+          "0"
+        ]
+      ],
+      "test_hash": "f2f3eefebb80904d94c1259915b5e020ceb5b33b36a8ef6c79d36806950f14cf",
+      "bench_hash": "8431a2d690e33de36afde1d0fc3932e6dd81c31e770793370a5fa901416d5603"
+    },
+    "candidate": {
+      "make": "1bce08300cd1fbfaba260b2cd1ab93525cd8d650",
+      "weight": "dc0818877f335b1581c34e8578be0c0a824533132ed0c58bb5a1d59308c8d9a5",
+      "sha": "cf5a7a5e13c33fa191af65aadc30ec35a28663fb0a1b1395a878c4c0fe7b574f",
+      "bench_nodes": 44343,
+      "perft": [
+        [
+          "35",
+          "0"
+        ],
+        [
+          "17",
+          "0"
+        ]
+      ],
+      "test_hash": "2014d1c91203a4e8758af8a850806f1bb2159c90740d290f3eb4856a3058945e",
+      "bench_hash": "cc8c27e09f98abd7710c906a083557b78c56fd123cb0f1afb8b09c58aee9d98b"
+    },
+    "end": 1797054727.7864943
+  },
+  "decision": {
+    "auto_promote": false,
+    "continuation_log_sha": "241ff0849f2e2a4d9f697fce6fe95ffd9a5efccdf8d92da4b13e114a16677197",
+    "continuation_pgn_sha": "bee05e3c88d7607ce1e2cd035cab8f382ae83a7a81a04a5f1ede878a1ce58c15",
+    "decision": "H1",
+    "final_llr": [
+      "LLR: 2.95 (100.3%) (-2.94, 2.94) [0.00, 5.00]"
+    ],
+    "games": 4240,
+    "last_ratings": [
+      "Elo: 10.33 +/- 5.57, nElo: 19.39 +/- 10.46"
+    ],
+    "pairs": 2120,
+    "pentanomial": [
+      17,
+      471,
+      1021,
+      591,
+      20
+    ],
+    "prior_pgn_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "retained_game_count": 0,
+    "sprt": {
+      "alpha": 0.05,
+      "beta": 0.05,
+      "elo0": 0,
+      "elo1": 5,
+      "enabled": true,
+      "model": "normalized"
+    },
+    "state": "complete",
+    "stats": {
+      "draws": 2148,
+      "losses": 983,
+      "penta_DD": 543,
+      "penta_LD": 471,
+      "penta_LL": 17,
+      "penta_WD": 591,
+      "penta_WL": 478,
+      "penta_WW": 20,
+      "wins": 1109
+    },
+    "wdl": [
+      1109,
+      2148,
+      983
+    ]
+  },
+  "book": "7a7f6470615a69c6cf23d565417701d38732876f480af90d67b42abade35644a",
+  "seed": 2075910121,
+  "manifest": "079411e28f02c910da4b94ff0659bbeffbd3199fe7184dbdb14315c40c29c06f",
+  "seal": "099f819d3db4e74a16e604aea9201891daa7c66a74abb891a5b8e69b3bc4d778"
+}

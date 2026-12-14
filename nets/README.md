@@ -7,9 +7,23 @@ here can also be loaded with `setoption name EvalFile value <path>`.
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
 
+## net42-csnt-k12-h1024-ht128-ep24-cur.nnue
+
+Net42 retains the net41 architecture. The December 8 training run appended ChessSI self-play shards g23s and g28s and changed the seed to 42. The wide stage used 4,736,363,338 training positions and the recent stage used 1,989,081,047. The final EMA validation loss was 0.00731. The SHA-256 of the export is `dc0818877f335b1581c34e8578be0c0a824533132ed0c58bb5a1d59308c8d9a5`.
+
+Use the net41 training commands below with g23s and g28s appended to the end of the generations array, `--seed 42`, and the net42 prefix on both output paths. The recent list starts with g17s. The first stage used 24 epochs at 0.0014 and the three-epoch warm start used 0.0002 with EMA 0.999.
+
+The original launcher used the local trainer at `3ac37278`, with the default 3,072-feature CSNT v1 threat vocabulary. The [source audit](../docs/research/stockfish-gap-2026-12-11/training-provenance.md) reconciles both stages and the retained inputs. G23 came from ChessSI net37. G28 started with net41 and switched to net40. All 11,868,395 repeated position keys identified in the two converted restart segments had their keep flags cleared before scattering.
+
+The archived native 10+0.1 test compared the net42 EvalFile with embedded net41 in the same release binary, one thread and 16 MiB per side, 13 concurrent games. Across 662 color-reversed UHO pairs, net42 scored 339 wins, 711 draws and 274 losses. Logistic Elo was +17.07 ± 9.87 (95%). The normalized [0, 10] SPRT accepted H1 at LLR 2.98. The five pair counts were [3, 138, 319, 195, 7]. The launcher recorded no opening seed. These results measure the combined effect of the exported weights. The independent GPU study is logged in [Ideas](../docs/IDEAS.md).
+
+The [independent fixed-node replication](../docs/research/stockfish-gap-2026-12-11/replication.md) scored 51.46% for net42 (paired 95% interval 50.26% to 52.67%) in 2,048 games against net41 on 1,024 fresh openings. The 300k-node comparison qualified the candidate for a separate timed [0,5] test. Native builds based on cc5b7ba2 passed perft, RFP and the reload regression. Bench nodes were 41,553 for net41 and 44,343 for net42.
+
+The [embedded 10+0.1 qualification](../docs/research/stockfish-gap-2026-12-11/native-net42.md) on cc5b7ba2 passed normalized SPRT [0, 5] at LLR 2.95. Over 2,120 complete opening pairs, net42 scored 1,109 wins, 2,148 draws and 983 losses against net41, **+10.33 ± 5.57 logistic Elo** (95%). Both engines used one thread and 16 MiB hash. The earlier result and this comparison measure the same network substitution. Their gains cannot be added.
+
 ## net41-csnt-k12-h1024-ht128-ep24-cur.nnue
 
-Net41 is Gemini 4 Neon's CSNT v1 network. Relative to net40, it adds a separate 128-unit threat branch at leaf evaluation. Its positional transformer uses 12 king buckets, 1,024 hidden units, pairwise activation and eight output buckets. The SHA-256 of the default export is `3571bc4c215b6a88e686e6b2550e0349c5f3f5ed5fd346edc0a9ec06e8de714a`. The tested net40 control was `567cba91a8befdee1e1275cd475e5875956983648c6c13c18e0a1b7d1e89f961`.
+Net41 is Gemini 4 Neon's CSNT v1 network. Relative to net40, it adds a separate 128-unit threat branch at leaf evaluation. Its positional transformer uses 12 king buckets, 1,024 hidden units, pairwise activation and eight output buckets. The SHA-256 of the net41 export is `3571bc4c215b6a88e686e6b2550e0349c5f3f5ed5fd346edc0a9ec06e8de714a`. The tested net40 control was `567cba91a8befdee1e1275cd475e5875956983648c6c13c18e0a1b7d1e89f961`.
 
 The 5080 trained the first stage on 3,974,817,875 ChessSI positions. The scatter directories were g10s, g11s, g12s, g13s, g14s, g15s, g16s, g17s, g172s, g18s, g19s, g19bs, g20s, g20bs, g21s, g21bs and g22s. The final stage used the same list beginning at g17s, containing 1,227,535,584 positions. Each stage evaluated 20,000,000 held rows. Final validation loss was 0.00736 with EMA.
 
