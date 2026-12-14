@@ -631,8 +631,13 @@ struct Searcher {
             // Futility pruning: if even a generous margin over the static
             // eval cannot reach alpha, a quiet move will not either, unless it gives check.
             if (!pvNode && !inCheck && quiet && depth <= FutDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m))
+                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m)) {
+                // The pruned quiets could have reached the futility value, so the node's upper bound
+                // is no lower than that (as Stockfish lifts bestValue to futilityValue).
+                if (std::abs(staticEval + FutMargin * depth) < VALUE_MATE_IN_MAX_PLY)
+                    best = std::max(best, staticEval + FutMargin * depth);
                 continue;
+            }
 
             // SEE pruning: near the leaves, skip a move that loses more material in the exchange
             // on its target square than a depth-scaled margin (wider for captures).
