@@ -293,7 +293,7 @@ struct Searcher {
             else if (ply >= 0) {
                 scores[i] = history[pos.side_to_move()][from_sq(m)][to_sq(m)];
                 for (int back = 1; back <= 2; ++back)
-                    if (const int16_t* c = cont_entry(ply, back, m))
+                    if (const int16_t* c = cont_entry(ply, back, pos.piece_on(from_sq(m)), to_sq(m)))
                         scores[i] += *c;
             } else
                 scores[i] = 0;
@@ -305,13 +305,12 @@ struct Searcher {
     // score_moves fills this many INT_MIN scores past the list; score arrays hold MaxMoves + ScorePad.
     static constexpr int ScorePad = 8;
 
-    // The continuation-history entry for quiet move m after the move `back`
-    // plies earlier, or null at the root, after a null move, or in a helper.
-    int16_t* cont_entry(int ply, int back, Move m) {
+    // The continuation-history entry for a quiet move of piece pc to square to, after the move
+    // `back` plies earlier, or null at the root, after a null move, or in a helper.
+    int16_t* cont_entry(int ply, int back, Piece pc, Square to) {
         if (!contHist || ply < back || moveStack[ply - back] == MOVE_NONE)
             return nullptr;
-        return &contHist[pieceStack[ply - back] * 64 + to_sq(moveStack[ply - back])]
-                        [pos.piece_on(from_sq(m)) * 64 + to_sq(m)];
+        return &contHist[pieceStack[ply - back] * 64 + to_sq(moveStack[ply - back])][pc * 64 + to];
     }
 
     // Moves an entry toward +/-MaxHistory so the history and both continuation
@@ -328,7 +327,7 @@ struct Searcher {
         gravity(h, bonus);
         e = int16_t(h);
         for (int back = 1; back <= 2; ++back)
-            if (int16_t* c = cont_entry(ply, back, m)) {
+            if (int16_t* c = cont_entry(ply, back, pos.piece_on(from_sq(m)), to_sq(m))) {
                 int h = *c;
                 gravity(h, bonus);
                 *c = int16_t(h);
@@ -689,7 +688,7 @@ struct Searcher {
                         ++r;
                     int qh = history[us][from_sq(m)][to_sq(m)];
                     for (int back : {1, 2})
-                        if (const int16_t* c = cont_entry(ply, back, m))
+                        if (const int16_t* c = cont_entry(ply, back, moved, to_sq(m)))
                             qh += *c;
                     r -= qh / 8192;
                     r = std::clamp(r, 0, depth - 2);
