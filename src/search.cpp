@@ -464,6 +464,33 @@ struct Searcher {
         return list.moves[i];
     }
 
+    // All remaining nonchecking quiets will be skipped. A swap involving
+    // one can change the relative order of equal scores, so keep the
+    // original list on any tie among the survivors or a crowded tail.
+    void trim_quiets(MoveList& list, int* scores, int first, Move excludedMove) const {
+        Move keep[8];
+        int rank[8];
+        int n = 0;
+        for (int j = first; j < list.size; ++j) {
+            Move m = list.moves[j];
+            if (m == excludedMove || (is_quiet(m) && !quiet_gives_check(m)))
+                continue;
+            if (n == 8)
+                return;
+            for (int k = 0; k < n; ++k)
+                if (rank[k] == scores[j])
+                    return;
+            keep[n] = m;
+            rank[n++] = scores[j];
+        }
+        for (int k = 0; k < n; ++k) {
+            list.moves[first + k] = keep[k];
+            scores[first + k] = rank[k];
+        }
+        list.size = first + n;
+        std::fill_n(scores + list.size, ScorePad, INT_MIN);
+    }
+
     int qsearch(int alpha, int beta, int ply) {
         pvLength[ply] = 0;
         ++nodes;
@@ -613,6 +640,7 @@ struct Searcher {
         int legalMoves = 0;
         Move quietsTried[256];
         int quietCount = 0;
+        int trimBefore = list.size - 8;
 
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
@@ -620,19 +648,18 @@ struct Searcher {
                 continue;
             bool quiet = is_quiet(m);
 
-            // Late move pruning: near the leaves, quiet moves this far down
-            // the ordering almost never matter, so skip them once a move has
-            // kept us out of a mate score. Half as many when the eval is not improving.
-            // Moves that give check are kept.
-            if (!pvNode && !inCheck && quiet && depth <= LmpDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2) && !quiet_gives_check(m))
+            // Late move and futility pruning preserve quiet checks. After
+            // the first skip, quietCount, best and alpha can only increase.
+            if (!pvNode && !inCheck && quiet && best > -VALUE_MATE_IN_MAX_PLY
+                && ((depth <= LmpDepth && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2))
+                    || (depth <= FutDepth && staticEval + FutMargin * depth <= alpha))
+                && !quiet_gives_check(m)) {
+                if (i < trimBefore) {
+                    trimBefore = 0;
+                    trim_quiets(list, scores, i + 1, excludedMove);
+                }
                 continue;
-
-            // Futility pruning: if even a generous margin over the static
-            // eval cannot reach alpha, a quiet move will not either, unless it gives check.
-            if (!pvNode && !inCheck && quiet && depth <= FutDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m))
-                continue;
+            }
 
             // SEE pruning: near the leaves, skip a move that loses more material in the exchange
             // on its target square than a depth-scaled margin (wider for captures).
