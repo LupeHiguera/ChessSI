@@ -100,6 +100,7 @@ PARAM(HistMax, 1600, 600, 4000)
 PARAM(LmrBase, 82, 20, 160) // hundredths
 PARAM(LmrDiv, 225, 100, 320) // hundredths
 PARAM(LmrMoves, 4, 1, 10)
+PARAM(QsFutMargin, 500, 100, 1200)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
@@ -485,6 +486,11 @@ struct Searcher {
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
             if (!see_ge(m, 0)) // losing captures cannot raise the stand-pat score
+                continue;
+            // Futility: even winning the captured piece outright, plus a margin, stays below alpha.
+            // PieceValue is in centipawns; the evaluation counts NormalizeScore units per 100.
+            if (move_type(m) == NORMAL
+                && standPat + QsFutMargin + PieceValue[type_of(pos.piece_on(to_sq(m)))] * NormalizeScore / 100 <= alpha)
                 continue;
             if (!pos.do_move(m)) {
                 pos.undo_move(m);
