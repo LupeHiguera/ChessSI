@@ -20,6 +20,7 @@ code matters, but so does the record: **every idea is measured and logged, inclu
 | `scripts/datagen.sh <gen> "<cores>"` | Self-play training data, one process per core, from `REF`; `scripts/datagen.sh stop` stops it |
 | `scripts/idea-queue.sh <queue-file>` | `run-idea.sh` for each `<branch> [base-ref]` line in turn, rebased onto the base in its own worktree, and `nnue-sprt.sh` for each `nnue <name> <new> <base>` line; re-reads the file between tests; summaries in `engines/queue.log` |
 | `scripts/gauntlet.sh` | Rate `HEAD` against engines with known CCRL ratings |
+| `scripts/ccrl-gauntlet.sh` | The same under CCRL Blitz-style conditions: 2'+1" scaled by a Stockfish 10 bench, Hash 128, the pool in `~/gauntlet/ccrl/pool` |
 
 The engine speaks UCI on stdin. Extra commands: `perft <depth>`, `d` (show board), `eval`, `bench [depth]`.
 
