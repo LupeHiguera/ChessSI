@@ -588,7 +588,7 @@ struct Searcher {
         bool root = ply == 0;
         bool pvNode = beta - alpha > 1;
         if (!root) {
-            if (pos.is_draw())
+            if (pos.is_draw(ply))
                 return 0;
             if (ply >= MAX_PLY - 1)
                 return evaluate(pos);
