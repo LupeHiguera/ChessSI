@@ -7,6 +7,16 @@ here can also be loaded with `setoption name EvalFile value <path>`.
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
 
+## net43-csnt-k12-h1024-ht128-ep24-cur.nnue
+
+Net43 keeps net42's architecture and two-stage recipe and adds one batch of data, g28bs: 1,074,382,521 positions of generation 28, played on the GPUs from 2026-12-08 to 2026-12-14 with net40 as the teacher at 5,000 nodes a move (files `gpu0-2858` to `gpu0-2868` and `gpu1-2815` to `gpu1-2820`). The wide stage used 5,810,745,859 training positions and the recent stage, from g17s on, 3,063,463,568. The seed is 43. The final validation loss was 0.00729 with EMA weights (0.00735 without). The SHA-256 of the export is `94752f9254ccfc9667c83e664289bc825b34bd86a18c49eb067d234d5f941d24`.
+
+Use the net42 training commands with g28bs appended to both shard lists, `--seed 43` and the net43 prefix on both output paths.
+
+Against net42 in the same binary (`653f4317`, main before the search changes of 2026-12-15), at 10+0.1 with one thread and 16 MB hash, 13 games at once: **+4.41 ± 3.44 Elo** over 11,656 games, normalized SPRT [0, 10] accepted at LLR 2.99, pentanomial [79, 1352, 2806, 1524, 67]. Bench with main's current search: 49,108.
+
+This is less than net42 gained from a similar amount of new data. All of the new data is labelled by net40, an older network than the one being trained. From 2026-12-15 the GPUs label new games with the default network instead.
+
 ## net42-csnt-k12-h1024-ht128-ep24-cur.nnue
 
 Net42 retains the net41 architecture. The December 8 training run appended ChessSI self-play shards g23s and g28s and changed the seed to 42. The wide stage used 4,736,363,338 training positions and the recent stage used 1,989,081,047. The final EMA validation loss was 0.00731. The SHA-256 of the export is `dc0818877f335b1581c34e8578be0c0a824533132ed0c58bb5a1d59308c8d9a5`.
