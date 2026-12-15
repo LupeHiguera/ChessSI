@@ -1,10 +1,15 @@
 """Check that ChessSI's C++ inference matches the exported network.
 
-    python check_inference.py <net.nnue> <chesssi binary> <data.txt> [positions=200]
+    python check_inference.py <net.nnue> <chesssi binary> <data.txt> [positions=200] [stride=997]
 
-Recomputes each position's eval from the quantised file in exact integer arithmetic (the same
-steps as src/nnue.cpp) and compares it with the engine's "eval" command after loading the network
+Recomputes the eval of every stride-th position from the quantised file in exact integer arithmetic (the
+same steps as src/nnue.cpp) and compares it with the engine's "eval" command after loading the network
 with "setoption name EvalFile". Any difference is a bug in one of the two.
+
+The CSNL and CSNH heads are exact through their int8 layer; after it the engine works in float32 and truncates
+out * 400 to an integer, while the reference works in float64. So such a position also passes when the
+reference lies within 0.001 of an integer and the engine is within 1 of it: rounding, not a bug.
+CSNH feeds the threat stream's products into the head after the board's, per perspective.
 """
 import struct
 import subprocess
@@ -18,9 +23,10 @@ from train import QA, QB, SCALE, features
 def load(path):
     with open(path, "rb") as f:
         magic = f.read(4)
-        assert magic in (b"CSNN", b"CSNM", b"CSNK", b"CSNO", b"CSNT")
+        assert magic in (b"CSNN", b"CSNM", b"CSNK", b"CSNO", b"CSNT", b"CSNL", b"CSNH")
         (h,) = struct.unpack("<i", f.read(4))
-        pairwise = magic in (b"CSNO", b"CSNT")
+        pairwise = magic in (b"CSNO", b"CSNT", b"CSNL", b"CSNH")
+        ht = 0
         if magic == b"CSNK":
             (kb,) = struct.unpack("<i", f.read(4))
             ob = 1
@@ -32,6 +38,12 @@ def load(path):
             kb, ob, ht, tvocab = struct.unpack("<iiii", f.read(16))
             assert tvocab in (3072, 6144)
             bmap = list(f.read(32))
+        elif magic in (b"CSNL", b"CSNH"):
+            kb, ob, l1n, l2n = struct.unpack("<iiii", f.read(16))
+            assert (l1n, l2n) == (16, 32)
+            if magic == b"CSNH":
+                ht, tvocab = struct.unpack("<ii", f.read(8))
+            bmap = list(f.read(32))
         else:
             kb, ob, bmap = 1, 1, None
         ft_w = np.frombuffer(f.read(kb * 768 * h * 2), dtype="<i2").reshape(kb * 768, h).astype(np.int64)
@@ -42,6 +54,21 @@ def load(path):
             out_w = np.frombuffer(f.read(ob * (h + ht) * 2), dtype="<i2").reshape(ob, h + ht).astype(np.int64)
             out_b = np.frombuffer(f.read(ob * 4), dtype="<i4").astype(np.int64)
             return ft_w, ft_b, (out_w, th_w, th_b, tvocab), out_b, True, bmap, True, ob
+        if magic in (b"CSNL", b"CSNH"):
+            def f32(*shape):
+                return np.frombuffer(f.read(4 * int(np.prod(shape))), dtype="<f4").astype(np.float64).reshape(shape)
+            head = {}
+            if ht:
+                head["th_w"] = np.frombuffer(f.read(tvocab * ht * 2), dtype="<i2").reshape(tvocab, ht).astype(np.int64)
+                head["th_b"] = np.frombuffer(f.read(ht * 2), dtype="<i2").astype(np.int64)
+                head["tvocab"] = tvocab
+            n_in = h + ht
+            # Stored [OB][inputs/4][16][4] so each 4-byte input block's 16 outputs are adjacent (see src/nnue.cpp).
+            l1 = np.frombuffer(f.read(ob * n_in * 16), dtype=np.int8).reshape(ob, n_in // 4, 16, 4)
+            head |= {"l1": l1.transpose(0, 2, 1, 3).reshape(ob, 16, n_in).astype(np.int64), "l1_b": f32(ob, 16),
+                     "l2": f32(ob, 32, 15), "l2_b": f32(ob, 32), "l3": f32(ob, 32), "l3_b": f32(ob)}
+            assert not f.read(), f"bytes left after the {magic.decode()} head"
+            return ft_w, ft_b, head, None, True, bmap, True, ob
         if pairwise:
             out_w = np.frombuffer(f.read(ob * h * 2), dtype="<i2").reshape(ob, h).astype(np.int64)
             out_b = np.frombuffer(f.read(ob * 4), dtype="<i4").astype(np.int64)
@@ -183,6 +210,19 @@ def reference(net, fen):
     us, them = (w, b) if parts[1] == "w" else (b, w)
     a0 = np.clip(ft_b + ft_w[us].sum(0), 0, QA)
     a1 = np.clip(ft_b + ft_w[them].sum(0), 0, QA)
+    if isinstance(out_w, dict):
+        ob = min(max((len(w) - 2) // 4, 0), ob_n - 1)
+        parts_us, parts_them = [a0], [a1]
+        if "th_w" in out_w:
+            tw, tb = threat_features_py(parts[0], out_w["tvocab"])
+            tus, tthem = (tw, tb) if parts[1] == "w" else (tb, tw)
+            parts_us.append(np.clip(out_w["th_b"] + out_w["th_w"][tus].sum(0), 0, QA))
+            parts_them.append(np.clip(out_w["th_b"] + out_w["th_w"][tthem].sum(0), 0, QA))
+        x = np.concatenate([(a[:len(a) // 2] * a[len(a) // 2:]) >> 9 for a in parts_us + parts_them])
+        y1 = (out_w["l1"][ob] @ x) * float(np.float32(1 / (127 * 64))) + out_w["l1_b"][ob]
+        h1 = np.clip(y1[:15], 0, 1) ** 2
+        h2 = np.clip(out_w["l2"][ob] @ h1 + out_w["l2_b"][ob], 0, 1) ** 2
+        return float((y1[15] + out_w["l3_b"][ob] + h2 @ out_w["l3"][ob]) * SCALE)
     if isinstance(out_w, tuple):
         out_w_mat, th_w, th_b, tvocab = out_w
         half = len(ft_b) // 2
@@ -213,19 +253,16 @@ def reference(net, fen):
     return tdiv(total * SCALE, QA * QB)
 
 
-def main():
-    net_path, engine, data = sys.argv[1:4]
-    count = int(sys.argv[4]) if len(sys.argv) > 4 else 200
-    fens = []
-    with open(data) as f:
-        for i, line in enumerate(f):
-            if i % 997 == 0:
-                fens.append(line.split("|")[0].strip())
-            if len(fens) >= count:
-                break
-    if not fens or count < 1:
-        raise ValueError("provide at least one position to check")
-    net = load(net_path)
+def agrees(engine, ref):
+    """An integer reference must match exactly; a float one (CSNL, CSNH) must truncate to the engine's value,
+    or lie within 0.001 of an integer that the engine's float32 arithmetic may have reached instead."""
+    if isinstance(ref, int):
+        return engine == ref
+    return engine == int(ref) or (abs(ref - round(ref)) < 1e-3 and abs(engine - ref) < 1)
+
+
+def engine_evals(engine, net_path, fens):
+    """The engine's "eval" of each FEN with the network loaded, or None after printing why not."""
     script = f"setoption name EvalFile value {net_path}\n"
     script += "".join(f"position fen {fen}\neval\n" for fen in fens) + "quit\n"
     out = subprocess.run([engine], input=script, capture_output=True, text=True, check=True).stdout.splitlines()
@@ -233,13 +270,44 @@ def main():
     evals = [int(l.split()[1]) for l in out if l.startswith("eval ")]
     if f"info string loaded network {net_path}" not in loaded:
         print(f"engine did not confirm loading {net_path}: {loaded}")
-        return 1
+        return None
     print(f"loaded {net_path}")
     if len(evals) != len(fens):
         print(f"expected {len(fens)} evals, parsed {len(evals)}; engine output starts: {out[:5]}")
+        return None
+    return evals
+
+
+def read_fens(data, count, stride):
+    fens = []
+    with open(data) as f:
+        for i, line in enumerate(f):
+            if i % stride == 0:
+                fens.append(line.split("|")[0].strip())
+            if len(fens) >= count:
+                break
+    return fens
+
+
+def main():
+    net_path, engine, data = sys.argv[1:4]
+    count = int(sys.argv[4]) if len(sys.argv) > 4 else 200
+    stride = int(sys.argv[5]) if len(sys.argv) > 5 else 997
+    fens = read_fens(data, count, stride)
+    if not fens or count < 1:
+        raise ValueError("provide at least one position to check")
+    net = load(net_path)
+    evals = engine_evals(engine, net_path, fens)
+    if evals is None:
         return 1
-    bad = [(fen, e, r) for fen, e in zip(fens, evals) if e != (r := reference(net, fen))]
+    refs = [reference(net, fen) for fen in fens]
+    bad = [(fen, e, r) for fen, e, r in zip(fens, evals, refs) if not agrees(e, r)]
     print(f"{len(fens) - len(bad)}/{len(fens)} positions match")
+    if isinstance(refs[0], float):
+        edge = [(fen, e, r) for fen, e, r in zip(fens, evals, refs) if e != int(r) and agrees(e, r)]
+        print(f"  {len(fens) - len(bad) - len(edge)} equal to the truncated reference, {len(edge)} at a rounding boundary")
+        for fen, e, r in edge[:3]:
+            print(f"  boundary: {fen}: engine {e}, reference {r:.6f}")
     for fen, e, r in bad[:5]:
         print(f"  {fen}: engine {e}, reference {r}")
     return 1 if bad else 0

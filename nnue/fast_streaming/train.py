@@ -1196,7 +1196,7 @@ class Net(torch.nn.Module):
         out_dim = (hidden + threat_hidden) if pairwise else 2 * hidden
         self.ft_bias = torch.nn.Parameter(torch.zeros(hidden))
         if threat_hidden > 0:
-            assert king_buckets > 0 and pairwise and not mlp, "--threat-hidden requires --king-buckets --pairwise (non-mlp)"
+            assert king_buckets > 0 and pairwise, "--threat-hidden requires --king-buckets --pairwise"
             self.threat_ft = torch.nn.Parameter(torch.empty(threat_vocab, threat_hidden))
             self.threat_bias = torch.nn.Parameter(torch.zeros(threat_hidden))
             with torch.no_grad():
@@ -1339,16 +1339,23 @@ def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, o
         ft_w = torch.round(net.ft.weight[:PAD] * QA).to(torch.int16).cpu().numpy()
     ft_b = torch.round(net.ft_bias * QA).to(torch.int16).cpu().numpy()
     if mlp:
+        # CSNH when the threat stream feeds the head: its products follow the board's in each perspective's input.
         assert king_buckets > 0 and pairwise and bucket_map is not None
         l1_q = torch.round(net.l1_w * 64.0).clamp(-127, 127).to(torch.int8).cpu().numpy()
-        l1_t = np.ascontiguousarray(l1_q.reshape(out_buckets, 16, hidden // 4, 4).transpose(0, 2, 1, 3))
+        n_in = l1_q.shape[2]
+        l1_t = np.ascontiguousarray(l1_q.reshape(out_buckets, 16, n_in // 4, 4).transpose(0, 2, 1, 3))
         tmp = path + ".tmp"
         with open(tmp, "wb") as f:
-            f.write(b"CSNL")
+            f.write(b"CSNH" if threat_hidden > 0 else b"CSNL")
             f.write(struct.pack("<iiiii", hidden, king_buckets, out_buckets, 16, 32))
+            if threat_hidden > 0:
+                f.write(struct.pack("<ii", threat_hidden, threat_vocab))
             f.write(bytes(bucket_map))
             f.write(ft_w.astype("<i2").tobytes())
             f.write(ft_b.astype("<i2").tobytes())
+            if threat_hidden > 0:
+                f.write(torch.round(net.threat_ft * QA).to(torch.int16).cpu().numpy().astype("<i2").tobytes())
+                f.write(torch.round(net.threat_bias * QA).to(torch.int16).cpu().numpy().astype("<i2").tobytes())
             f.write(l1_t.tobytes())
             f.write(net.l1_b.detach().cpu().numpy().astype("<f4").tobytes())
             f.write(net.l2_w.detach().cpu().numpy().astype("<f4").tobytes())
@@ -1725,7 +1732,8 @@ def main():
     ap.add_argument("--pairwise", action="store_true",
                     help="pairwise clipped multiplication clamp(a[i])*clamp(a[i+H/2]) (exports CSNO, requires --king-buckets)")
     ap.add_argument("--ema", type=float, default=0.0, help="EMA weight decay (e.g. 0.999) for lower-variance export")
-    ap.add_argument("--mlp", action="store_true", help="CSNL multi-layer head: pairwise uint8 -> L1(16) -> L2(32) -> 1 + skip")
+    ap.add_argument("--mlp", action="store_true", help="CSNL multi-layer head: pairwise uint8 -> L1(16) -> L2(32) -> 1 + skip; "
+                    "with --threat-hidden, CSNH: the threat stream's products feed the head too")
     ap.add_argument("--threat-hidden", type=int, default=0, help="CSNT decoupled leaf-only attack/threat stream width (e.g. 128)")
     ap.add_argument("--threat-vocab", type=int, default=3072, help="CSNT threat vocab: 3072 (v1, 4ch) or 6144 (v2, 8ch)")
     ap.add_argument("--out-buckets", type=int, default=1, choices=(1, 4, 8),

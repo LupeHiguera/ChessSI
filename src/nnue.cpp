@@ -40,30 +40,32 @@ namespace {
 constexpr int Inputs = 768;
 constexpr int MaxKingBuckets = 32;
 constexpr int MaxOutBuckets = 16;
+constexpr int MaxHidden = 4096, MaxThreatHidden = 512;
 constexpr int Scale = 400;
 constexpr int QA = 255, QB = 64;
 
 // File layout written by nnue/train.py, all little-endian.
 struct Network {
     int hidden = 0;
-    bool mirrored = false;            // magic "CSNM", "CSNK", "CSNO", or "CSNL"
-    bool pairwise = false;            // magic "CSNO" or "CSNL": pairwise clamp(a[i]) * clamp(a[i + H/2])
-    bool mlp = false;                 // magic "CSNL": pairwise uint8 -> L1(16, int8) -> L2(32) -> L3(1) + skip
-    int numBuckets = 1;               // 1 for CSNN/CSNM, 1..MaxKingBuckets for CSNK/CSNO/CSNL
-    int outBuckets = 1;               // 1 for CSNN/CSNM/CSNK, 1..MaxOutBuckets for CSNO/CSNL
-    int l1Size = 0;                   // 16 for CSNL (15 nonlinear + 1 direct skip)
-    int l2Size = 0;                   // 32 for CSNL
-    int threatHidden = 0;             // 128 for CSNT (leaf-only decoupled threat stream)
-    int threatVocab = 0;              // 3072 for CSNT
+    bool mirrored = false;            // every magic but "CSNN"
+    bool pairwise = false;            // magic "CSNO", "CSNT", "CSNL" or "CSNH": pairwise clamp(a[i]) * clamp(a[i + H/2])
+    bool mlp = false;                 // magic "CSNL" or "CSNH": pairwise uint8 -> L1(16, int8) -> L2(32) -> L3(1) + skip
+    int numBuckets = 1;               // 1 for CSNN/CSNM, 1..MaxKingBuckets for the others
+    int outBuckets = 1;               // 1 for CSNN/CSNM/CSNK, 1..MaxOutBuckets for the others
+    int l1Size = 0;                   // 16 for CSNL/CSNH (15 nonlinear + 1 direct skip)
+    int l2Size = 0;                   // 32 for CSNL/CSNH
+    int threatHidden = 0;             // CSNT/CSNH: width of the leaf-only threat stream (128)
+    int threatVocab = 0;              // CSNT/CSNH: 3072 or 6144
     uint8_t bucketMap[32] = {};       // mirrored king square (rank * 4 + file_0..3) -> bucket
     std::vector<int16_t> ftWeights;   // [numBuckets * Inputs][hidden]
     std::vector<int16_t> ftBias;      // [hidden]
-    std::vector<int16_t> threatWeights; // [threatVocab * threatHidden] (CSNT)
-    std::vector<int16_t> threatBias;    // [threatHidden] (CSNT)
+    std::vector<int16_t> threatWeights; // [threatVocab * threatHidden] (CSNT, CSNH)
+    std::vector<int16_t> threatBias;    // [threatHidden] (CSNT, CSNH)
     std::vector<int16_t> outWeights;  // [outBuckets * (pairwise ? hidden + threatHidden : 2 * hidden)] (non-MLP)
     std::vector<int32_t> outBias;     // [outBuckets] (non-MLP)
-    // CSNL MLP head weights (aligned & transposed [OB][H/4][16][4] for vpdpbusd + NNZ skip)
-    std::vector<int8_t> l1Weights;    // [outBuckets * hidden * 16]
+    // MLP head weights. The head's input per perspective is the H/2 board products, then (CSNH) the threatHidden/2
+    // threat products; side to move first. L1 is stored [OB][inputs/4][16][4] for vpdpbusd and the NNZ skip.
+    std::vector<int8_t> l1Weights;    // [outBuckets * (hidden + threatHidden) * 16]
     std::vector<float> l1Bias;        // [outBuckets * 16]
     std::vector<float> l2Weights;     // [outBuckets * 15 * 32] (transposed at load for AVX2 FMA)
     std::vector<float> l2Bias;        // [outBuckets * 32]
@@ -120,27 +122,31 @@ bool parse(const char* data, size_t size) {
     bool isPairOut = std::memcmp(magic, "CSNO", 4) == 0;
     bool isMlp = std::memcmp(magic, "CSNL", 4) == 0;
     bool isThreat = std::memcmp(magic, "CSNT", 4) == 0;
-    if ((!isPlain && !isMirrored && !isKing && !isPairOut && !isMlp && !isThreat) || !read(data, size, pos, &n.hidden, 1) || n.hidden <= 0
-        || n.hidden > 4096 || n.hidden % 32 != 0)
+    bool isHead = std::memcmp(magic, "CSNH", 4) == 0; // CSNL's head with CSNT's threat stream in its input
+    const bool mlp = isMlp || isHead, threats = isThreat || isHead;
+    if ((!isPlain && !isMirrored && !isKing && !isPairOut && !mlp && !isThreat) || !read(data, size, pos, &n.hidden, 1) || n.hidden <= 0
+        || n.hidden > MaxHidden || n.hidden % 32 != 0)
         return false;
-    if ((isPairOut || isMlp || isThreat) && n.hidden % 64 != 0)
+    if ((isPairOut || mlp || isThreat) && n.hidden % 64 != 0)
         return false;
-    n.mirrored = isMirrored || isKing || isPairOut || isMlp || isThreat;
-    n.pairwise = isPairOut || isMlp || isThreat;
-    n.mlp = isMlp;
-    if (isKing || isPairOut || isMlp || isThreat) {
+    n.mirrored = !isPlain;
+    n.pairwise = isPairOut || mlp || isThreat;
+    n.mlp = mlp;
+    if (!isPlain && !isMirrored) {
         if (!read(data, size, pos, &n.numBuckets, 1) || n.numBuckets <= 0 || n.numBuckets > MaxKingBuckets)
             return false;
-        if ((isPairOut || isMlp || isThreat) && (!read(data, size, pos, &n.outBuckets, 1) || n.outBuckets <= 0 || n.outBuckets > MaxOutBuckets))
+        if (n.pairwise && (!read(data, size, pos, &n.outBuckets, 1) || n.outBuckets <= 0 || n.outBuckets > MaxOutBuckets))
             return false;
-        if (isMlp) {
+        if (mlp) {
             if (!read(data, size, pos, &n.l1Size, 1) || !read(data, size, pos, &n.l2Size, 1)
                 || n.l1Size != 16 || n.l2Size != 32)
                 return false;
         }
-        if (isThreat) {
+        if (threats) {
+            // The head packs its input 32 bytes at a time, so a CSNH stream's half must be a multiple of 32.
             if (!read(data, size, pos, &n.threatHidden, 1) || !read(data, size, pos, &n.threatVocab, 1)
-                || n.threatHidden <= 0 || n.threatHidden > 512 || n.threatHidden % 32 != 0 || (n.threatVocab != 3072 && n.threatVocab != 6144))
+                || n.threatHidden <= 0 || n.threatHidden > MaxThreatHidden || n.threatHidden % (isHead ? 64 : 32) != 0
+                || (n.threatVocab != 3072 && n.threatVocab != 6144))
                 return false;
         }
         if (!read(data, size, pos, n.bucketMap, 32))
@@ -154,8 +160,15 @@ bool parse(const char* data, size_t size) {
     if (!read(data, size, pos, n.ftWeights.data(), n.ftWeights.size())
         || !read(data, size, pos, n.ftBias.data(), n.ftBias.size()))
         return false;
-    if (isMlp) {
-        n.l1Weights.resize(size_t(n.outBuckets) * size_t(n.hidden) * 16);
+    if (threats) {
+        n.threatWeights.resize(size_t(n.threatVocab) * n.threatHidden);
+        n.threatBias.resize(n.threatHidden);
+        if (!read(data, size, pos, n.threatWeights.data(), n.threatWeights.size())
+            || !read(data, size, pos, n.threatBias.data(), n.threatBias.size()))
+            return false;
+    }
+    if (mlp) {
+        n.l1Weights.resize(size_t(n.outBuckets) * size_t(n.hidden + n.threatHidden) * 16);
         n.l1Bias.resize(size_t(n.outBuckets) * 16);
         n.l2Weights.resize(size_t(n.outBuckets) * 32 * 15);
         n.l2Bias.resize(size_t(n.outBuckets) * 32);
@@ -175,13 +188,6 @@ bool parse(const char* data, size_t size) {
                 for (int o = 0; o < 15; ++o)
                     n.l2Weights[size_t(ob) * 15 * 32 + size_t(o) * 32 + j] = l2Raw[size_t(ob) * 32 * 15 + size_t(j) * 15 + o];
     } else {
-        if (isThreat) {
-            n.threatWeights.resize(size_t(n.threatVocab) * n.threatHidden);
-            n.threatBias.resize(n.threatHidden);
-            if (!read(data, size, pos, n.threatWeights.data(), n.threatWeights.size())
-                || !read(data, size, pos, n.threatBias.data(), n.threatBias.size()))
-                return false;
-        }
         size_t outStride = n.pairwise ? size_t(n.hidden + n.threatHidden) : 2 * size_t(n.hidden);
         n.outWeights.resize(size_t(n.outBuckets) * outStride);
         n.outBias.resize(size_t(n.outBuckets));
@@ -382,6 +388,152 @@ void check(const int16_t* acc, const NNUE::Delta& d, const Position& pos) {
 }
 #endif
 
+// The threat stream's two halves from scratch (CSNT, CSNH): [0] from White's side, [1] from Black's. Each is the
+// bias plus the rows of at most 32 threat features, with the same priority order as the trainer's decoder.
+void threat_accumulate(const Position& pos, int16_t (&threatBuf)[2][MaxThreatHidden]) {
+    const int ht = net.threatHidden;
+    const Bitboard occ = pos.pieces();
+    const Bitboard wp = pos.pieces(WHITE, PAWN), bp = pos.pieces(BLACK, PAWN);
+    Bitboard pawnAtt[2] = {
+        ((wp & ~FILE_A) << 7) | ((wp & ~FILE_H) << 9),
+        ((bp & ~FILE_A) >> 9) | ((bp & ~FILE_H) >> 7)
+    };
+    Bitboard minorAtt[2] = {0, 0}, rookAtt[2] = {0, 0}, majorAtt[2] = {0, 0}, kingAtt[2];
+    for (int c = 0; c < 2; ++c) {
+        Color col = Color(c);
+        for (Bitboard b = pos.pieces(col, KNIGHT); b;) minorAtt[c] |= KnightAttacks[pop_lsb(b)];
+        for (Bitboard b = pos.pieces(col, BISHOP); b;) minorAtt[c] |= bishop_attacks(pop_lsb(b), occ);
+        for (Bitboard b = pos.pieces(col, ROOK); b;)   rookAtt[c]  |= rook_attacks(pop_lsb(b), occ);
+        majorAtt[c] = rookAtt[c];
+        for (Bitboard b = pos.pieces(col, QUEEN); b;) {
+            Square sq = pop_lsb(b);
+            majorAtt[c] |= rook_attacks(sq, occ) | bishop_attacks(sq, occ);
+        }
+        kingAtt[c] = KingAttacks[pos.king_square(col)];
+    }
+    Bitboard anyAtt[2] = {
+        pawnAtt[0] | minorAtt[0] | majorAtt[0] | kingAtt[0],
+        pawnAtt[1] | minorAtt[1] | majorAtt[1] | kingAtt[1]
+    };
+    const int orientW = orientation(pos, WHITE, true);
+    const int orientB = orientation(pos, BLACK, true);
+    const Bitboard pcs[2] = {pos.pieces(WHITE), pos.pieces(BLACK)};
+    const int nChan = (net.threatVocab == 6144) ? 8 : 4;
+    Bitboard masks[8][2];
+    int tType[8];
+    if (nChan == 4) {
+        masks[0][0] = pcs[0] & anyAtt[1] & ~anyAtt[0]; masks[0][1] = pcs[1] & anyAtt[0] & ~anyAtt[1]; tType[0] = 3;
+        masks[1][0] = pcs[0] & pawnAtt[1];             masks[1][1] = pcs[1] & pawnAtt[0];             tType[1] = 0;
+        masks[2][0] = pcs[0] & minorAtt[1];            masks[2][1] = pcs[1] & minorAtt[0];            tType[2] = 1;
+        masks[3][0] = pcs[0] & majorAtt[1];            masks[3][1] = pcs[1] & majorAtt[0];            tType[3] = 2;
+    } else {
+        Bitboard wr = pos.pieces(WHITE, ROOK), br = pos.pieces(BLACK, ROOK);
+        Bitboard wq = pos.pieces(WHITE, QUEEN), bq = pos.pieces(BLACK, QUEEN);
+        Bitboard wk = pos.pieces(WHITE, KING), bk = pos.pieces(BLACK, KING);
+        Bitboard bAhead = bp >> 8; bAhead |= bAhead >> 8; bAhead |= bAhead >> 16; bAhead |= bAhead >> 32;
+        Bitboard blkW = bAhead | ((bAhead & ~FILE_A) >> 1) | ((bAhead & ~FILE_H) << 1);
+        Bitboard wAhead = wp << 8; wAhead |= wAhead << 8; wAhead |= wAhead << 16; wAhead |= wAhead << 32;
+        Bitboard blkB = wAhead | ((wAhead & ~FILE_A) >> 1) | ((wAhead & ~FILE_H) << 1);
+        masks[0][0] = pcs[0] & anyAtt[1] & ~anyAtt[0]; masks[0][1] = pcs[1] & anyAtt[0] & ~anyAtt[1]; tType[0] = 3; // hanging
+        masks[1][0] = ((pcs[0] & ~wp & ~wk) & pawnAtt[1]) | ((wr | wq) & minorAtt[1]) | (wq & rookAtt[1]);
+        masks[1][1] = ((pcs[1] & ~bp & ~bk) & pawnAtt[0]) | ((br | bq) & minorAtt[0]) | (bq & rookAtt[0]);
+        tType[1] = 4; // attacked by strictly lower-value piece
+        masks[2][0] = wp & ~blkW;                      masks[2][1] = bp & ~blkB;                      tType[2] = 7; // passed pawn
+        masks[3][0] = pcs[0] & pawnAtt[1];             masks[3][1] = pcs[1] & pawnAtt[0];             tType[3] = 0; // pawn att
+        masks[4][0] = pcs[0] & minorAtt[1];            masks[4][1] = pcs[1] & minorAtt[0];            tType[4] = 1; // minor att
+        masks[5][0] = pcs[0] & majorAtt[1];            masks[5][1] = pcs[1] & majorAtt[0];            tType[5] = 2; // major att
+        masks[6][0] = pcs[0] & anyAtt[1] & (minorAtt[0] | majorAtt[0]);
+        masks[6][1] = pcs[1] & anyAtt[0] & (minorAtt[1] | majorAtt[1]);
+        tType[6] = 6; // contested (under attack + piece-defended)
+        masks[7][0] = pcs[0] & pawnAtt[0];             masks[7][1] = pcs[1] & pawnAtt[1];             tType[7] = 5; // pawn-defended outpost
+    }
+#if defined(__AVX2__)
+    if (ht == 128) {
+        const __m256i* bp = reinterpret_cast<const __m256i*>(net.threatBias.data());
+        __m256i w0 = _mm256_loadu_si256(bp + 0), w1 = _mm256_loadu_si256(bp + 1);
+        __m256i w2 = _mm256_loadu_si256(bp + 2), w3 = _mm256_loadu_si256(bp + 3);
+        __m256i w4 = _mm256_loadu_si256(bp + 4), w5 = _mm256_loadu_si256(bp + 5);
+        __m256i w6 = _mm256_loadu_si256(bp + 6), w7 = _mm256_loadu_si256(bp + 7);
+        __m256i b0 = w0, b1 = w1, b2 = w2, b3 = w3, b4 = w4, b5 = w5, b6 = w6, b7 = w7;
+        int tCnt = 0;
+        for (int pIdx = 0; pIdx < nChan && tCnt < 32; ++pIdx) {
+            int tt = tType[pIdx];
+            for (int c = 0; c < 2 && tCnt < 32; ++c) {
+                for (Bitboard b = masks[pIdx][c]; b && tCnt < 32;) {
+                    Square sq = pop_lsb(b);
+                    int pt = int(type_of(pos.piece_on(sq)));
+                    int fW = ((tt * 2 + (c == 0 ? 0 : 1)) * 6 + pt) * 64 + (sq ^ orientW);
+                    int fB = ((tt * 2 + (c == 1 ? 0 : 1)) * 6 + pt) * 64 + (sq ^ orientB);
+                    const __m256i* pw = reinterpret_cast<const __m256i*>(&net.threatWeights[size_t(fW) * 128]);
+                    const __m256i* pb = reinterpret_cast<const __m256i*>(&net.threatWeights[size_t(fB) * 128]);
+                    w0 = _mm256_add_epi16(w0, _mm256_loadu_si256(pw + 0));
+                    w1 = _mm256_add_epi16(w1, _mm256_loadu_si256(pw + 1));
+                    w2 = _mm256_add_epi16(w2, _mm256_loadu_si256(pw + 2));
+                    w3 = _mm256_add_epi16(w3, _mm256_loadu_si256(pw + 3));
+                    w4 = _mm256_add_epi16(w4, _mm256_loadu_si256(pw + 4));
+                    w5 = _mm256_add_epi16(w5, _mm256_loadu_si256(pw + 5));
+                    w6 = _mm256_add_epi16(w6, _mm256_loadu_si256(pw + 6));
+                    w7 = _mm256_add_epi16(w7, _mm256_loadu_si256(pw + 7));
+                    b0 = _mm256_add_epi16(b0, _mm256_loadu_si256(pb + 0));
+                    b1 = _mm256_add_epi16(b1, _mm256_loadu_si256(pb + 1));
+                    b2 = _mm256_add_epi16(b2, _mm256_loadu_si256(pb + 2));
+                    b3 = _mm256_add_epi16(b3, _mm256_loadu_si256(pb + 3));
+                    b4 = _mm256_add_epi16(b4, _mm256_loadu_si256(pb + 4));
+                    b5 = _mm256_add_epi16(b5, _mm256_loadu_si256(pb + 5));
+                    b6 = _mm256_add_epi16(b6, _mm256_loadu_si256(pb + 6));
+                    b7 = _mm256_add_epi16(b7, _mm256_loadu_si256(pb + 7));
+                    ++tCnt;
+                }
+            }
+        }
+        __m256i* dw = reinterpret_cast<__m256i*>(threatBuf[0]);
+        __m256i* db = reinterpret_cast<__m256i*>(threatBuf[1]);
+        _mm256_store_si256(dw + 0, w0); _mm256_store_si256(dw + 1, w1);
+        _mm256_store_si256(dw + 2, w2); _mm256_store_si256(dw + 3, w3);
+        _mm256_store_si256(dw + 4, w4); _mm256_store_si256(dw + 5, w5);
+        _mm256_store_si256(dw + 6, w6); _mm256_store_si256(dw + 7, w7);
+        _mm256_store_si256(db + 0, b0); _mm256_store_si256(db + 1, b1);
+        _mm256_store_si256(db + 2, b2); _mm256_store_si256(db + 3, b3);
+        _mm256_store_si256(db + 4, b4); _mm256_store_si256(db + 5, b5);
+        _mm256_store_si256(db + 6, b6); _mm256_store_si256(db + 7, b7);
+    } else
+#endif
+    {
+        std::memcpy(threatBuf[0], net.threatBias.data(), size_t(ht) * sizeof(int16_t));
+        std::memcpy(threatBuf[1], net.threatBias.data(), size_t(ht) * sizeof(int16_t));
+        int tCnt = 0;
+        for (int pIdx = 0; pIdx < nChan && tCnt < 32; ++pIdx) {
+            int tt = tType[pIdx];
+            for (int c = 0; c < 2 && tCnt < 32; ++c) {
+                for (Bitboard b = masks[pIdx][c]; b && tCnt < 32;) {
+                    Square sq = pop_lsb(b);
+                    int pt = int(type_of(pos.piece_on(sq)));
+                    int fW = ((tt * 2 + (c == 0 ? 0 : 1)) * 6 + pt) * 64 + (sq ^ orientW);
+                    int fB = ((tt * 2 + (c == 1 ? 0 : 1)) * 6 + pt) * 64 + (sq ^ orientB);
+                    const int16_t* wW = &net.threatWeights[size_t(fW) * ht];
+                    const int16_t* wB = &net.threatWeights[size_t(fB) * ht];
+                    int i = 0;
+#if defined(__AVX2__)
+                    for (; i + 16 <= ht; i += 16) {
+                        __m256i aW = _mm256_load_si256(reinterpret_cast<const __m256i*>(threatBuf[0] + i));
+                        __m256i aB = _mm256_load_si256(reinterpret_cast<const __m256i*>(threatBuf[1] + i));
+                        aW = _mm256_add_epi16(aW, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wW + i)));
+                        aB = _mm256_add_epi16(aB, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wB + i)));
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(threatBuf[0] + i), aW);
+                        _mm256_store_si256(reinterpret_cast<__m256i*>(threatBuf[1] + i), aB);
+                    }
+#endif
+                    for (; i < ht; ++i) {
+                        threatBuf[0][i] = int16_t(threatBuf[0][i] + wW[i]);
+                        threatBuf[1][i] = int16_t(threatBuf[1][i] + wB[i]);
+                    }
+                    ++tCnt;
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 void NNUE::refresh(const Position& pos, int16_t* acc) {
@@ -415,10 +567,18 @@ int NNUE::evaluate(const Position& pos) {
     // load), so x * (x * w) can be summed in int32 over chunks of 32 and then widened: the int16
     // products vectorize to twice the lanes of the plain x * x * w form, with the same result.
     if (net.mlp) {
-        const int halfH = h / 2;
+        const int halfH = h / 2, halfHt = net.threatHidden / 2;
+        const int halfIn = halfH + halfHt; // one perspective's share of the head's input
         const int pc = popcount(pos.pieces());
         const int ob = net.outBuckets > 1 ? std::clamp((pc - 2) / 4, 0, net.outBuckets - 1) : 0;
-        alignas(32) uint8_t x[4096];
+        alignas(32) int16_t threatBuf[2][MaxThreatHidden];
+        const int16_t* tHalves[2] = {nullptr, nullptr};
+        if (halfHt) {
+            threat_accumulate(pos, threatBuf);
+            tHalves[0] = threatBuf[pos.side_to_move() == WHITE ? 0 : 1];
+            tHalves[1] = threatBuf[pos.side_to_move() == WHITE ? 1 : 0];
+        }
+        alignas(32) uint8_t x[MaxHidden + MaxThreatHidden];
 #if defined(__AVX2__)
         // Stockfish-style branchless NNZ index table: maps 8-bit non-zero mask to packed uint16 offsets.
         static const struct NnzTable {
@@ -436,15 +596,14 @@ int NNUE::evaluate(const Position& pos) {
                 }
             }
         } nnzTab;
-        alignas(32) uint16_t nnzIdx[1024 + 8];
+        alignas(32) uint16_t nnzIdx[(MaxHidden + MaxThreatHidden) / 4 + 8];
         int nnzCount = 0;
         const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(QA);
-        int chunkBase = 0;
-        for (int half = 0; half < 2; ++half) {
-            const int16_t* a0 = halves[half];
-            const int16_t* a1 = a0 + halfH;
-            uint8_t* dst = x + size_t(half) * halfH;
-            for (int i = 0; i < halfH; i += 32) {
+        // dst[i] = clamp(a0[i]) * clamp(a0[n + i]) >> 9 for i < n (a multiple of 32), and the indices of dst's
+        // non-zero 4-byte blocks within x appended to nnzIdx.
+        auto pack = [&](const int16_t* a0, int n, uint8_t* dst) {
+            const int16_t* a1 = a0 + n;
+            for (int i = 0; i < n; i += 32) {
                 __m256i v00 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i)), lo), hi);
                 __m256i v10 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + i)), lo), hi);
                 __m256i v01 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i + 16)), lo), hi);
@@ -456,16 +615,20 @@ int NNUE::evaluate(const Position& pos) {
                 int zmask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(packed, lo)));
                 int nz = (~zmask) & 0xFF;
                 __m128i offs = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(nnzTab.idx[nz])),
-                                             _mm_set1_epi16(int16_t(chunkBase)));
+                                             _mm_set1_epi16(int16_t((dst + i - x) / 4)));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(nnzIdx + nnzCount), offs);
                 nnzCount += nnzTab.cnt[nz];
-                chunkBase += 8;
             }
+        };
+        for (int half = 0; half < 2; ++half) {
+            pack(halves[half], halfH, x + size_t(half) * halfIn);
+            if (halfHt)
+                pack(tHalves[half], halfHt, x + size_t(half) * halfIn + halfH);
         }
         // 2x unrolled independent accumulator pairs eliminate vpdpbusd 5-cycle latency stall!
         __m256i acc0a = _mm256_setzero_si256(), acc1a = _mm256_setzero_si256();
         __m256i acc0b = _mm256_setzero_si256(), acc1b = _mm256_setzero_si256();
-        const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(h) * 16];
+        const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(2 * halfIn) * 16];
         const int32_t* x4 = reinterpret_cast<const int32_t*>(x);
 #if !defined(__AVXVNNI__)
         const __m256i ones = _mm256_set1_epi16(1);
@@ -551,19 +714,18 @@ int NNUE::evaluate(const Position& pos) {
         float out = skip + net.l3Bias[ob] + _mm_cvtss_f32(sum4);
         return int(out * float(Scale));
 #else
+        auto pack = [&](const int16_t* a0, int n, uint8_t* dst) {
+            for (int i = 0; i < n; ++i)
+                dst[i] = uint8_t((std::clamp<int>(a0[i], 0, QA) * std::clamp<int>(a0[n + i], 0, QA)) >> 9);
+        };
         for (int half = 0; half < 2; ++half) {
-            const int16_t* a0 = halves[half];
-            const int16_t* a1 = a0 + halfH;
-            uint8_t* dst = x + size_t(half) * halfH;
-            for (int i = 0; i < halfH; ++i) {
-                int v0 = std::clamp<int>(a0[i], 0, QA);
-                int v1 = std::clamp<int>(a1[i], 0, QA);
-                dst[i] = uint8_t((v0 * v1) >> 9);
-            }
+            pack(halves[half], halfH, x + size_t(half) * halfIn);
+            if (halfHt)
+                pack(tHalves[half], halfHt, x + size_t(half) * halfIn + halfH);
         }
         int32_t l1i[16] = {};
-        const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(h) * 16];
-        for (int c = 0; c < h / 4; ++c) {
+        const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(2 * halfIn) * 16];
+        for (int c = 0; c < 2 * halfIn / 4; ++c) {
             const uint8_t* xc = x + c * 4;
             if ((xc[0] | xc[1] | xc[2] | xc[3]) == 0)
                 continue;
@@ -605,149 +767,10 @@ int NNUE::evaluate(const Position& pos) {
         const int16_t* owBase = &net.outWeights[size_t(ob) * size_t(h + ht)];
 
         // Optional decoupled leaf-only Threat Stream (CSNT): ~35 ns, zero do_move overhead!
-        alignas(32) int16_t threatBuf[2][512];
+        alignas(32) int16_t threatBuf[2][MaxThreatHidden];
         const int16_t* tHalves[2] = {nullptr, nullptr};
         if (ht > 0) {
-            const Bitboard occ = pos.pieces();
-            const Bitboard wp = pos.pieces(WHITE, PAWN), bp = pos.pieces(BLACK, PAWN);
-            Bitboard pawnAtt[2] = {
-                ((wp & ~FILE_A) << 7) | ((wp & ~FILE_H) << 9),
-                ((bp & ~FILE_A) >> 9) | ((bp & ~FILE_H) >> 7)
-            };
-            Bitboard minorAtt[2] = {0, 0}, rookAtt[2] = {0, 0}, majorAtt[2] = {0, 0}, kingAtt[2];
-            for (int c = 0; c < 2; ++c) {
-                Color col = Color(c);
-                for (Bitboard b = pos.pieces(col, KNIGHT); b;) minorAtt[c] |= KnightAttacks[pop_lsb(b)];
-                for (Bitboard b = pos.pieces(col, BISHOP); b;) minorAtt[c] |= bishop_attacks(pop_lsb(b), occ);
-                for (Bitboard b = pos.pieces(col, ROOK); b;)   rookAtt[c]  |= rook_attacks(pop_lsb(b), occ);
-                majorAtt[c] = rookAtt[c];
-                for (Bitboard b = pos.pieces(col, QUEEN); b;) {
-                    Square sq = pop_lsb(b);
-                    majorAtt[c] |= rook_attacks(sq, occ) | bishop_attacks(sq, occ);
-                }
-                kingAtt[c] = KingAttacks[pos.king_square(col)];
-            }
-            Bitboard anyAtt[2] = {
-                pawnAtt[0] | minorAtt[0] | majorAtt[0] | kingAtt[0],
-                pawnAtt[1] | minorAtt[1] | majorAtt[1] | kingAtt[1]
-            };
-            const int orientW = orientation(pos, WHITE, true);
-            const int orientB = orientation(pos, BLACK, true);
-            const Bitboard pcs[2] = {pos.pieces(WHITE), pos.pieces(BLACK)};
-            const int nChan = (net.threatVocab == 6144) ? 8 : 4;
-            Bitboard masks[8][2];
-            int tType[8];
-            if (nChan == 4) {
-                masks[0][0] = pcs[0] & anyAtt[1] & ~anyAtt[0]; masks[0][1] = pcs[1] & anyAtt[0] & ~anyAtt[1]; tType[0] = 3;
-                masks[1][0] = pcs[0] & pawnAtt[1];             masks[1][1] = pcs[1] & pawnAtt[0];             tType[1] = 0;
-                masks[2][0] = pcs[0] & minorAtt[1];            masks[2][1] = pcs[1] & minorAtt[0];            tType[2] = 1;
-                masks[3][0] = pcs[0] & majorAtt[1];            masks[3][1] = pcs[1] & majorAtt[0];            tType[3] = 2;
-            } else {
-                Bitboard wr = pos.pieces(WHITE, ROOK), br = pos.pieces(BLACK, ROOK);
-                Bitboard wq = pos.pieces(WHITE, QUEEN), bq = pos.pieces(BLACK, QUEEN);
-                Bitboard wk = pos.pieces(WHITE, KING), bk = pos.pieces(BLACK, KING);
-                Bitboard bAhead = bp >> 8; bAhead |= bAhead >> 8; bAhead |= bAhead >> 16; bAhead |= bAhead >> 32;
-                Bitboard blkW = bAhead | ((bAhead & ~FILE_A) >> 1) | ((bAhead & ~FILE_H) << 1);
-                Bitboard wAhead = wp << 8; wAhead |= wAhead << 8; wAhead |= wAhead << 16; wAhead |= wAhead << 32;
-                Bitboard blkB = wAhead | ((wAhead & ~FILE_A) >> 1) | ((wAhead & ~FILE_H) << 1);
-                masks[0][0] = pcs[0] & anyAtt[1] & ~anyAtt[0]; masks[0][1] = pcs[1] & anyAtt[0] & ~anyAtt[1]; tType[0] = 3; // hanging
-                masks[1][0] = ((pcs[0] & ~wp & ~wk) & pawnAtt[1]) | ((wr | wq) & minorAtt[1]) | (wq & rookAtt[1]);
-                masks[1][1] = ((pcs[1] & ~bp & ~bk) & pawnAtt[0]) | ((br | bq) & minorAtt[0]) | (bq & rookAtt[0]);
-                tType[1] = 4; // attacked by strictly lower-value piece
-                masks[2][0] = wp & ~blkW;                      masks[2][1] = bp & ~blkB;                      tType[2] = 7; // passed pawn
-                masks[3][0] = pcs[0] & pawnAtt[1];             masks[3][1] = pcs[1] & pawnAtt[0];             tType[3] = 0; // pawn att
-                masks[4][0] = pcs[0] & minorAtt[1];            masks[4][1] = pcs[1] & minorAtt[0];            tType[4] = 1; // minor att
-                masks[5][0] = pcs[0] & majorAtt[1];            masks[5][1] = pcs[1] & majorAtt[0];            tType[5] = 2; // major att
-                masks[6][0] = pcs[0] & anyAtt[1] & (minorAtt[0] | majorAtt[0]);
-                masks[6][1] = pcs[1] & anyAtt[0] & (minorAtt[1] | majorAtt[1]);
-                tType[6] = 6; // contested (under attack + piece-defended)
-                masks[7][0] = pcs[0] & pawnAtt[0];             masks[7][1] = pcs[1] & pawnAtt[1];             tType[7] = 5; // pawn-defended outpost
-            }
-#if defined(__AVX2__)
-            if (ht == 128) {
-                const __m256i* bp = reinterpret_cast<const __m256i*>(net.threatBias.data());
-                __m256i w0 = _mm256_loadu_si256(bp + 0), w1 = _mm256_loadu_si256(bp + 1);
-                __m256i w2 = _mm256_loadu_si256(bp + 2), w3 = _mm256_loadu_si256(bp + 3);
-                __m256i w4 = _mm256_loadu_si256(bp + 4), w5 = _mm256_loadu_si256(bp + 5);
-                __m256i w6 = _mm256_loadu_si256(bp + 6), w7 = _mm256_loadu_si256(bp + 7);
-                __m256i b0 = w0, b1 = w1, b2 = w2, b3 = w3, b4 = w4, b5 = w5, b6 = w6, b7 = w7;
-                int tCnt = 0;
-                for (int pIdx = 0; pIdx < nChan && tCnt < 32; ++pIdx) {
-                    int tt = tType[pIdx];
-                    for (int c = 0; c < 2 && tCnt < 32; ++c) {
-                        for (Bitboard b = masks[pIdx][c]; b && tCnt < 32;) {
-                            Square sq = pop_lsb(b);
-                            int pt = int(type_of(pos.piece_on(sq)));
-                            int fW = ((tt * 2 + (c == 0 ? 0 : 1)) * 6 + pt) * 64 + (sq ^ orientW);
-                            int fB = ((tt * 2 + (c == 1 ? 0 : 1)) * 6 + pt) * 64 + (sq ^ orientB);
-                            const __m256i* pw = reinterpret_cast<const __m256i*>(&net.threatWeights[size_t(fW) * 128]);
-                            const __m256i* pb = reinterpret_cast<const __m256i*>(&net.threatWeights[size_t(fB) * 128]);
-                            w0 = _mm256_add_epi16(w0, _mm256_loadu_si256(pw + 0));
-                            w1 = _mm256_add_epi16(w1, _mm256_loadu_si256(pw + 1));
-                            w2 = _mm256_add_epi16(w2, _mm256_loadu_si256(pw + 2));
-                            w3 = _mm256_add_epi16(w3, _mm256_loadu_si256(pw + 3));
-                            w4 = _mm256_add_epi16(w4, _mm256_loadu_si256(pw + 4));
-                            w5 = _mm256_add_epi16(w5, _mm256_loadu_si256(pw + 5));
-                            w6 = _mm256_add_epi16(w6, _mm256_loadu_si256(pw + 6));
-                            w7 = _mm256_add_epi16(w7, _mm256_loadu_si256(pw + 7));
-                            b0 = _mm256_add_epi16(b0, _mm256_loadu_si256(pb + 0));
-                            b1 = _mm256_add_epi16(b1, _mm256_loadu_si256(pb + 1));
-                            b2 = _mm256_add_epi16(b2, _mm256_loadu_si256(pb + 2));
-                            b3 = _mm256_add_epi16(b3, _mm256_loadu_si256(pb + 3));
-                            b4 = _mm256_add_epi16(b4, _mm256_loadu_si256(pb + 4));
-                            b5 = _mm256_add_epi16(b5, _mm256_loadu_si256(pb + 5));
-                            b6 = _mm256_add_epi16(b6, _mm256_loadu_si256(pb + 6));
-                            b7 = _mm256_add_epi16(b7, _mm256_loadu_si256(pb + 7));
-                            ++tCnt;
-                        }
-                    }
-                }
-                __m256i* dw = reinterpret_cast<__m256i*>(threatBuf[0]);
-                __m256i* db = reinterpret_cast<__m256i*>(threatBuf[1]);
-                _mm256_store_si256(dw + 0, w0); _mm256_store_si256(dw + 1, w1);
-                _mm256_store_si256(dw + 2, w2); _mm256_store_si256(dw + 3, w3);
-                _mm256_store_si256(dw + 4, w4); _mm256_store_si256(dw + 5, w5);
-                _mm256_store_si256(dw + 6, w6); _mm256_store_si256(dw + 7, w7);
-                _mm256_store_si256(db + 0, b0); _mm256_store_si256(db + 1, b1);
-                _mm256_store_si256(db + 2, b2); _mm256_store_si256(db + 3, b3);
-                _mm256_store_si256(db + 4, b4); _mm256_store_si256(db + 5, b5);
-                _mm256_store_si256(db + 6, b6); _mm256_store_si256(db + 7, b7);
-            } else
-#endif
-            {
-                std::memcpy(threatBuf[0], net.threatBias.data(), size_t(ht) * sizeof(int16_t));
-                std::memcpy(threatBuf[1], net.threatBias.data(), size_t(ht) * sizeof(int16_t));
-                int tCnt = 0;
-                for (int pIdx = 0; pIdx < nChan && tCnt < 32; ++pIdx) {
-                    int tt = tType[pIdx];
-                    for (int c = 0; c < 2 && tCnt < 32; ++c) {
-                        for (Bitboard b = masks[pIdx][c]; b && tCnt < 32;) {
-                            Square sq = pop_lsb(b);
-                            int pt = int(type_of(pos.piece_on(sq)));
-                            int fW = ((tt * 2 + (c == 0 ? 0 : 1)) * 6 + pt) * 64 + (sq ^ orientW);
-                            int fB = ((tt * 2 + (c == 1 ? 0 : 1)) * 6 + pt) * 64 + (sq ^ orientB);
-                            const int16_t* wW = &net.threatWeights[size_t(fW) * ht];
-                            const int16_t* wB = &net.threatWeights[size_t(fB) * ht];
-                            int i = 0;
-#if defined(__AVX2__)
-                            for (; i + 16 <= ht; i += 16) {
-                                __m256i aW = _mm256_load_si256(reinterpret_cast<const __m256i*>(threatBuf[0] + i));
-                                __m256i aB = _mm256_load_si256(reinterpret_cast<const __m256i*>(threatBuf[1] + i));
-                                aW = _mm256_add_epi16(aW, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wW + i)));
-                                aB = _mm256_add_epi16(aB, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wB + i)));
-                                _mm256_store_si256(reinterpret_cast<__m256i*>(threatBuf[0] + i), aW);
-                                _mm256_store_si256(reinterpret_cast<__m256i*>(threatBuf[1] + i), aB);
-                            }
-#endif
-                            for (; i < ht; ++i) {
-                                threatBuf[0][i] = int16_t(threatBuf[0][i] + wW[i]);
-                                threatBuf[1][i] = int16_t(threatBuf[1][i] + wB[i]);
-                            }
-                            ++tCnt;
-                        }
-                    }
-                }
-            }
+            threat_accumulate(pos, threatBuf);
             Color stm = pos.side_to_move();
             tHalves[0] = threatBuf[stm == WHITE ? 0 : 1];
             tHalves[1] = threatBuf[stm == WHITE ? 1 : 0];
