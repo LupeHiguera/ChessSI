@@ -1,0 +1,7 @@
+Cburnett chess pieces (wK.svg and the eleven companions).
+
+Copyright Colin M.L. Burnett. Licensed under the Creative Commons
+Attribution-ShareAlike 3.0 Unported license.
+https://creativecommons.org/licenses/by-sa/3.0/
+
+These files are the copies published with the Lichess piece set.

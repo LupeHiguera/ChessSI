@@ -1,0 +1,10 @@
+[Event "FIXTURE sample without eval comments"]
+[Site "dashboard/fixtures"]
+[Date "2026.12.02"]
+[Round "1"]
+[White "sample-engine"]
+[Black "sample-engine"]
+[Result "1/2-1/2"]
+[Annotator "Synthetic fixture. This game has no engine evals, so the dashboard must not invent any."]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 1/2-1/2
