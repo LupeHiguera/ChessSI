@@ -80,7 +80,7 @@ struct TuneRegistration {
 PARAM(RfpMargin, 77, 30, 200)
 PARAM(RfpDepth, 5, 2, 10)
 PARAM(NmpBase, 3, 1, 6)
-PARAM(NmpDepthDiv, 4, 2, 8)
+PARAM(NmpDepthDiv, 3, 2, 8)
 PARAM(NmpEvalDiv, 200, 50, 600)
 PARAM(NmpEvalMax, 3, 0, 6)
 PARAM(IirDepth, 4, 2, 8)
