@@ -18,6 +18,12 @@ ifdef TUNE
     CXXFLAGS += -DTUNE
 endif
 
+# `make MUX=1`: the candidate search ideas become UCI check options, all off by default, so one
+# test engine can play any combination of them.
+ifdef MUX
+    CXXFLAGS += -DMUX
+endif
+
 # The network compiled in as the default evaluation (OpenBench passes EVALFILE too). Empty: PeSTO.
 # nets/README.md records where each network came from.
 EVALFILE ?= nets/net43-csnt-k12-h1024-ht128-ep24-cur.nnue
