@@ -510,8 +510,8 @@ struct Searcher {
     int search(int alpha, int beta, int depth, int ply) {
         pvLength[ply] = 0;
         bool inCheck = pos.in_check();
-        if (inCheck)
-            ++depth;
+        if (inCheck && depth <= 0) // extend a check only at the horizon, where quiescence would stand pat in it
+            depth = 1;
         if (depth <= 0)
             return qsearch(alpha, beta, ply);
 
