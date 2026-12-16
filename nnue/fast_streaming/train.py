@@ -1166,15 +1166,63 @@ class SCReLU(torch.autograd.Function):
         return d
 
 
+# The int8 head (CSNL, CSNH; src/nnue.cpp, l1_narrow): its input is (a * b) >> 9, 0..127, for a and b the int16
+# accumulators clamped to 0..QA, its first-layer weights are round(w * 64) in -127..127, and the engine scales their
+# int32 sum by 1 / (127 * 64).
+L1_INT8_SHIFT, L1_INT8_SCALE = 9, 64
+L1_INT8_DEQUANT = 1 / (127 * L1_INT8_SCALE)
+
+
+def ft_grid(t):
+    """First-layer (and threat stream) weights or biases on the int16 grid export writes, round(t * QA) / QA."""
+    return torch.round(t * QA) / QA
+
+
+def int8_products(x):
+    """The int8 head's input from the trainer's products x = clamp(a / QA) * clamp(b / QA). When the weights are on
+    ft_grid, x * QA * QA is within float error of the integer a * b, so floor((x * QA * QA + 0.5) / 512) is exactly the
+    engine's (a * b) >> 9."""
+    return (x * (QA * QA / 2 ** L1_INT8_SHIFT)).add_(0.5 / 2 ** L1_INT8_SHIFT).floor_()
+
+
+def l1_int8(w):
+    """The int8 head's first-layer weights as export writes them."""
+    return torch.round(w * L1_INT8_SCALE).clamp_(-127, 127)
+
+
+class StraightThrough(torch.autograd.Function):
+    """fn(x) in the forward pass; in the backward pass the gradient of x * scale, as if fn did not round."""
+
+    @staticmethod
+    def forward(ctx, x, fn, scale):
+        ctx.scale = scale
+        return fn(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return (grad if ctx.scale == 1 else grad * ctx.scale), None, None
+
+
+def nonzero_blocks(hidden, size):
+    """The share of the int8 head's input blocks of `size` adjacent values (4 for its vpdpbusd) that hold a non-zero
+    product, from the head's input as Net.head_input returns it."""
+    nz = int8_products(hidden) > 0
+    return nz.view(*nz.shape[:-1], -1, size).any(-1).float().mean()
+
+
 class Net(torch.nn.Module):
     def __init__(self, hidden, aux=False, policy=False, teacher=False, dense=True,
-                 king_buckets=0, pairwise=False, out_buckets=1, mlp=False, threat_hidden=0, threat_vocab=3072):
+                 king_buckets=0, pairwise=False, out_buckets=1, mlp=False, threat_hidden=0, threat_vocab=3072,
+                 qat=False):
         super().__init__()
         self.dense = dense
         self.king_buckets = king_buckets
         self.pairwise = pairwise
         self.out_buckets = out_buckets
         self.mlp = mlp
+        # Quantisation-aware: the forward pass computes what the engine's int8 head does, and export writes CSNH.
+        assert not qat or (mlp and king_buckets > 0), "qat is for --mlp networks"
+        self.qat = qat
         self.threat_hidden = threat_hidden
         self.threat_vocab = threat_vocab
         if king_buckets > 0:
@@ -1237,9 +1285,16 @@ class Net(torch.nn.Module):
             x = hidden.permute(1, 0, 2).reshape(n, -1)
             row_idx = torch.arange(n, device=x.device)
             ob_i = ob if self.out_buckets > 1 else torch.zeros(n, dtype=torch.long, device=x.device)
+            x1, w1 = x, self.l1_w.view(self.out_buckets * 16, -1)
+            if self.qat:  # integers up to 127, so exact in bfloat16 too
+                x1 = StraightThrough.apply(x, int8_products, QA * QA / 2 ** L1_INT8_SHIFT)
+                w1 = StraightThrough.apply(w1, l1_int8, L1_INT8_SCALE)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=x.is_cuda):
-                all_y1 = (x @ self.l1_w.view(self.out_buckets * 16, -1).T).view(n, self.out_buckets, 16)
-                y1 = all_y1[row_idx, ob_i].float() + self.l1_b[ob_i]
+                all_y1 = (x1 @ w1.T).view(n, self.out_buckets, 16)
+                y1 = all_y1[row_idx, ob_i].float()
+                if self.qat:
+                    y1 = y1 * L1_INT8_DEQUANT
+                y1 = y1 + self.l1_b[ob_i]
                 h1 = y1[:, :15].clamp(0.0, 1.0).square()
                 skip = y1[:, 15]
                 all_y2 = (h1 @ self.l2_w.view(self.out_buckets * 32, 15).T).view(n, self.out_buckets, 32)
@@ -1270,16 +1325,26 @@ class Net(torch.nn.Module):
             res.append(v)
         return tuple(res)
 
-    def forward_packed(self, feats_2n, ob=None, threat_feats_2n=None):
+    def ft_weights(self):
+        """The board table folded over its king buckets, its bias, and the threat stream's table and bias (None
+        without one), as the forward pass uses them: with qat, on the int16 grid export writes."""
+        ws = [(self.bucket_ft + self.base_ft.unsqueeze(0)).view(self.king_buckets * PAD, -1), self.ft_bias,
+              self.threat_ft, self.threat_bias]
+        if self.qat:
+            ws = [w if w is None else StraightThrough.apply(w, ft_grid, 1) for w in ws]
+        return ws
+
+    def head_input(self, feats_2n, threat_feats_2n=None):
+        """The first layer's output that the heads read, (2, n, width), side to move first."""
         n = feats_2n.shape[0] // 2
-        tot = (self.bucket_ft + self.base_ft.unsqueeze(0)).view(self.king_buckets * PAD, -1)
+        tot, bias, threat_w, threat_b = self.ft_weights()
         if self.pairwise and self.threat_hidden > 0:
-            hidden = SharedPairwiseFT.apply(feats_2n, tot, self.ft_bias,
-                                            threat_feats_2n, self.threat_ft, self.threat_bias)
-            return self._heads(hidden.view(2, n, -1), ob)
+            return SharedPairwiseFT.apply(feats_2n, tot, bias, threat_feats_2n, threat_w, threat_b).view(2, n, -1)
         fn = SparseFTPairwise if self.pairwise else SparseFT
-        hidden = fn.apply(feats_2n, tot, self.ft_bias).view(2, n, -1)
-        return self._heads(hidden, ob)
+        return fn.apply(feats_2n, tot, bias).view(2, n, -1)
+
+    def forward_packed(self, feats_2n, ob=None, threat_feats_2n=None):
+        return self._heads(self.head_input(feats_2n, threat_feats_2n), ob)
 
     def forward(self, stm, nstm, ob=None):
         if self.king_buckets > 0:
@@ -1309,7 +1374,8 @@ class Net(torch.nn.Module):
 
     def clip(self):
         # Keeps quantised values in range: QA * w and QB * w must fit int16, and the int32
-        # output sum must not overflow (see src/nnue.cpp).
+        # output sum must not overflow (see src/nnue.cpp). For the int8 head, round(1.98 * 64) is
+        # 127, so its first-layer weights stay in range here rather than being clipped at export.
         with torch.no_grad():
             if self.king_buckets > 0:
                 H = self.base_ft.shape[1]
@@ -1356,18 +1422,31 @@ def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, o
         ft_w = torch.round(net.ft.weight[:PAD] * QA).to(torch.int16).cpu().numpy()
     ft_b = torch.round(net.ft_bias * QA).to(torch.int16).cpu().numpy()
     if mlp:
-        # CSNW: the head's L1 weights are int16, round(w * S), for the engine's int16 products (a * b + 64) >> 7.
-        # The threat stream's products, if any, follow the board's in each perspective's input.
+        # A qat network is trained for the int8 head: CSNH (CSNL without the threat stream), the L1 weights int8
+        # (l1_int8), stored [OB][inputs/4][16][4]. The others are CSNW: the head's L1 weights are int16, round(w * S),
+        # for the engine's int16 products (a * b + 64) >> 7, stored [OB][inputs/2][16][2]. The threat stream's
+        # products, if any, follow the board's in each perspective's input.
         assert king_buckets > 0 and pairwise and bucket_map is not None
-        s = l1_scale(net.l1_w)
-        l1_q = torch.round(net.l1_w.detach().float() * s).to(torch.int16).cpu().numpy()
+        if net.qat:
+            l1_q = l1_int8(net.l1_w.detach()).to(torch.int8).cpu().numpy()
+            block = 4
+        else:
+            s = l1_scale(net.l1_w)
+            l1_q = torch.round(net.l1_w.detach().float() * s).to(torch.int16).cpu().numpy()
+            block = 2
         n_in = l1_q.shape[2]
-        l1_t = np.ascontiguousarray(l1_q.reshape(out_buckets, 16, n_in // 2, 2).transpose(0, 2, 1, 3))
+        l1_t = np.ascontiguousarray(l1_q.reshape(out_buckets, 16, n_in // block, block).transpose(0, 2, 1, 3))
         tmp = path + ".tmp"
         with open(tmp, "wb") as f:
-            f.write(b"CSNW")
-            f.write(struct.pack("<iiiiiiii", hidden, king_buckets, out_buckets, 16, 32, threat_hidden,
-                                threat_vocab if threat_hidden > 0 else 0, s))
+            if net.qat:
+                f.write(b"CSNH" if threat_hidden > 0 else b"CSNL")
+                f.write(struct.pack("<iiiii", hidden, king_buckets, out_buckets, 16, 32))
+                if threat_hidden > 0:
+                    f.write(struct.pack("<ii", threat_hidden, threat_vocab))
+            else:
+                f.write(b"CSNW")
+                f.write(struct.pack("<iiiiiiii", hidden, king_buckets, out_buckets, 16, 32, threat_hidden,
+                                    threat_vocab if threat_hidden > 0 else 0, s))
             f.write(bytes(bucket_map))
             f.write(ft_w.astype("<i2").tobytes())
             f.write(ft_b.astype("<i2").tobytes())
@@ -1507,7 +1586,8 @@ def train_streaming(args):
     bucket_lut_i32 = torch.tensor(bucket_map, dtype=torch.int32, device=dev) if bucket_map is not None else None
     need_t = (args.teacher_col_weight > 0 or args.teacher_blend > 0)
     net = Net(args.hidden, aux=args.aux_weight > 0, teacher=args.teacher_col_weight > 0, dense=args.ft == "dense",
-              king_buckets=args.king_buckets, pairwise=args.pairwise, out_buckets=args.out_buckets, mlp=args.mlp, threat_hidden=args.threat_hidden, threat_vocab=args.threat_vocab).to(dev)
+              king_buckets=args.king_buckets, pairwise=args.pairwise, out_buckets=args.out_buckets, mlp=args.mlp, threat_hidden=args.threat_hidden, threat_vocab=args.threat_vocab,
+              qat=args.qat).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, fused=(args.king_buckets > 0))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     first_epoch = 1
@@ -1534,6 +1614,8 @@ def train_streaming(args):
             raise SystemExit(f"{state_path} was started {'without' if args.mirror else 'with'} --mirror")
         if state["args"].get("king_buckets", 0) != args.king_buckets:
             raise SystemExit(f"{state_path} was started with --king-buckets {state['args'].get('king_buckets', 0)}")
+        if state["args"].get("qat", False) != args.qat:
+            raise SystemExit(f"{state_path} was started {'without' if args.qat else 'with'} --qat")
         net.load_state_dict(state["net"])
         opt.load_state_dict(state["opt"])
         sched.load_state_dict(state["sched"])
@@ -1545,7 +1627,16 @@ def train_streaming(args):
         missing, unexpected = net.load_state_dict(state["net"], strict=False)
         if missing:
             print(f"  init-pt: freshly initialized new head params: {missing}", flush=True)
-        print(f"warm-started weights from {args.init_pt} (fresh cosine schedule, lr={args.lr})", flush=True)
+        if args.init_ema:
+            params, ema = list(net.parameters()), state.get("ema")
+            if ema is None or len(ema) != len(params) or any(e.shape != p.shape for e, p in zip(ema, params)):
+                raise SystemExit(f"{args.init_pt} holds no EMA weights for this network")
+            with torch.no_grad():
+                for p, e in zip(params, ema):
+                    p.copy_(e)
+            net.clip()  # as the run's final export clipped them
+        print(f"warm-started {'EMA ' if args.init_ema else ''}weights from {args.init_pt} "
+              f"(fresh cosine schedule, lr={args.lr})", flush=True)
         del state
     if args.ema > 0 and not args.resume:
         ema_params = [p.detach().clone() for p in net.parameters()]
@@ -1572,10 +1663,13 @@ def train_streaming(args):
         return occ, pcs, w, target, future, teach
 
     def losses(occ, pcs, w, target, future, teach):
+        """The main, auxiliary and teacher losses, and the head's input (None without king buckets)."""
+        hidden = None
         if args.king_buckets > 0:
             feats_2n, ob = decode_views_cuda(occ, pcs, w, bucket_lut_i32, args.mirror, args.out_buckets)
             t_feats_2n = decode_threats_cuda(occ, pcs, w, args.threat_vocab) if args.threat_hidden > 0 else None
-            main, aux, _, t_out = net.forward_packed(feats_2n, ob, t_feats_2n)
+            hidden = net.head_input(feats_2n, t_feats_2n)
+            main, aux, _, t_out = net._heads(hidden, ob)
         else:
             fw = decode(occ, pcs)
             ob = ((fw != PAD).sum(1) - 2).div(4, rounding_mode="floor").clamp(0, args.out_buckets - 1) if args.out_buckets > 1 else None
@@ -1584,19 +1678,26 @@ def train_streaming(args):
         main_loss = torch.mean((torch.sigmoid(main) - target) ** 2)
         aux_loss = torch.mean((torch.sigmoid(aux) - future) ** 2) if aux is not None else torch.zeros((), device=dev)
         t_loss = torch.mean((torch.sigmoid(t_out) - teach) ** 2) if t_out is not None else torch.zeros((), device=dev)
-        return main_loss, aux_loss, t_loss
+        return main_loss, aux_loss, t_loss, hidden
 
     @torch.no_grad()
     def validation_losses():
+        """Main and auxiliary validation losses, and with --qat the share of the int8 head's non-zero input blocks."""
         net.eval()
-        total_main = total_aux = 0.0
+        total_main = total_aux = total_nz = 0.0
         nv = len(val["white"])
         for i in range(0, nv, 65536):
             batch = on_gpu({c: val[c][i:i + 65536] for c in val})
-            main, aux, _ = losses(*batch)
+            main, aux, _, hidden = losses(*batch)
             total_main += main.item() * len(batch[0])
             total_aux += aux.item() * len(batch[0])
-        return total_main / nv, total_aux / nv
+            if args.qat:
+                total_nz += nonzero_blocks(hidden, 4).item() * len(batch[0])
+        return total_main / nv, total_aux / nv, total_nz / nv
+
+    def val_text(main, aux, nz):
+        return (f"val {main:.5f}" + (f" aux {aux:.5f}" if args.aux_weight > 0 else "")
+                + (f" nonzero {nz:.3f}" if args.qat else ""))
 
     from concurrent.futures import ThreadPoolExecutor
     io_pool = ThreadPoolExecutor(max_workers=3)
@@ -1668,6 +1769,8 @@ def train_streaming(args):
 
     gpu_rng = torch.Generator(device=dev)
     raw_val = None
+    if args.init_pt and not args.resume:
+        print(f"start: {val_text(*validation_losses())} (the --init-pt weights, before training)", flush=True)
     for epoch in range(first_epoch, args.epochs + 1):
         net.train()
         total, seen, te = torch.zeros((), dtype=torch.float64, device=dev), 0, time.time()
@@ -1685,8 +1788,12 @@ def train_streaming(args):
             for i in range(0, m, args.batch):
                 b = [t[i:i + args.batch] for t in shuffled]
                 opt.zero_grad(set_to_none=True)
-                main_loss, aux_loss, t_loss = losses(*b)
-                (main_loss + args.aux_weight * aux_loss + args.teacher_col_weight * t_loss).backward()
+                main_loss, aux_loss, t_loss, hidden = losses(*b)
+                loss = main_loss + args.aux_weight * aux_loss + args.teacher_col_weight * t_loss
+                if args.act_l1 > 0:  # the products are >= 0, so their mean is their L1 norm over the batch's size
+                    loss = loss + args.act_l1 * hidden.mean()
+                loss.backward()
+                del hidden
                 opt.step()
                 net.clip()
                 if ema_params is not None:
@@ -1698,9 +1805,8 @@ def train_streaming(args):
                 torch.cuda.synchronize()
                 print(f"  epoch {epoch}: {seen}/{ntrain} positions, {seen / (time.time() - te):,.0f}/s", flush=True)
         sched.step()
-        raw_val, aux_val = validation_losses()
-        aux_text = f" aux {aux_val:.5f}" if args.aux_weight > 0 else ""
-        print(f"epoch {epoch:3d} train {total.item() / seen:.5f} val {raw_val:.5f}{aux_text}  ({time.time() - t0:.0f}s)", flush=True)
+        raw_val, aux_val, nz = validation_losses()
+        print(f"epoch {epoch:3d} train {total.item() / seen:.5f} {val_text(raw_val, aux_val, nz)}  ({time.time() - t0:.0f}s)", flush=True)
         export(net, f"{args.out}.e{epoch:02d}", args.mirror, args.king_buckets, bucket_map, args.pairwise, args.out_buckets, args.mlp, args.threat_hidden, args.threat_vocab)
         torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "epoch": epoch,
                     **({"ema": ema_params} if ema_params is not None else {}), "args": vars(args)}, state_path + ".tmp")
@@ -1711,14 +1817,15 @@ def train_streaming(args):
 
     if ema_params is not None:
         if raw_val is None:  # A resume from the last epoch has only the final export left.
-            raw_val, _ = validation_losses()
+            raw_val, _, _ = validation_losses()
         raw_params = [param.detach().clone() for param in net.parameters()]
         with torch.no_grad():
             for param, ep in zip(net.parameters(), ema_params):
                 param.copy_(ep)
             net.clip()
-            ema_val, _ = validation_losses()
-            print(f"EMA check: ema_val {ema_val:.5f} vs raw_val {raw_val:.5f}", flush=True)
+            ema_val, _, ema_nz = validation_losses()
+            print(f"EMA check: ema_val {ema_val:.5f} vs raw_val {raw_val:.5f}"
+                  + (f" (EMA nonzero {ema_nz:.3f})" if args.qat else ""), flush=True)
             if ema_val <= raw_val:
                 export(net, args.out, args.mirror, args.king_buckets, bucket_map, args.pairwise, args.out_buckets, args.mlp, args.threat_hidden, args.threat_vocab)
                 print(f"wrote {args.out} (EMA weights, -{raw_val - ema_val:.5f} val)")
@@ -1758,6 +1865,17 @@ def main():
                     help="material output buckets (with --pairwise, exports CSNO)")
     ap.add_argument("--init-pt", default=None,
                     help="with --shards: load net weights from a .pt checkpoint and run a fresh cosine schedule")
+    ap.add_argument("--init-ema", action="store_true",
+                    help="with --init-pt: start from the checkpoint's EMA weights, which an --ema run's final export holds "
+                    "when its log says 'EMA weights'")
+    ap.add_argument("--qat", action="store_true",
+                    help="with --mlp and --shards: quantisation-aware training for the engine's int8 head (exports CSNH, "
+                    "or CSNL without --threat-hidden): the forward pass rounds the first layer and threat stream to "
+                    "their int16 grid, the products to (a * b) >> 9 and the head's L1 weights to int8, with "
+                    "straight-through gradients")
+    ap.add_argument("--act-l1", type=float, default=0.0,
+                    help="with --mlp and --shards: add this times the mean of the head's input (the pairwise products) "
+                    "to the loss, so that more of the head's input blocks are zero and the engine skips them")
     ap.add_argument("--teacher-col-weight", type=float, default=0.0,
                     help="with --shards: weight of training-only head predicting shard .teacher column")
     ap.add_argument("--teacher-blend", type=float, default=0.0,
@@ -1782,6 +1900,10 @@ def main():
             screlu_kernels()
         except ImportError:
             ap.error("--ft dense needs CuPy (see gpu/README.md); --ft bag runs without it")
+    if (args.qat or args.act_l1 > 0) and not (args.mlp and args.king_buckets > 0 and args.shards):
+        ap.error("--qat and --act-l1 need --mlp, --king-buckets and --shards")
+    if args.init_ema and not args.init_pt:
+        ap.error("--init-ema needs --init-pt")
     if args.shards:
         if args.data or args.policy_weight > 0 or args.teacher:
             ap.error("--shards takes no data files, --policy-weight or --teacher")
