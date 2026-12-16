@@ -62,22 +62,22 @@ struct Network {
     int threatHidden = 0;             // CSNT/CSNH (CSNW optional): width of the leaf-only threat stream (128)
     int threatVocab = 0;              // CSNT/CSNH (CSNW optional): 3072 or 6144
     uint8_t bucketMap[32] = {};       // mirrored king square (rank * 4 + file_0..3) -> bucket
-    std::vector<int16_t> ftWeights;   // [numBuckets * Inputs][hidden]
-    std::vector<int16_t> ftBias;      // [hidden]
-    std::vector<int16_t> threatWeights; // [threatVocab * threatHidden] (CSNT, CSNH, CSNW)
-    std::vector<int16_t> threatBias;    // [threatHidden] (CSNT, CSNH, CSNW)
-    std::vector<int16_t> outWeights;  // [outBuckets * (pairwise ? hidden + threatHidden : 2 * hidden)] (non-MLP)
-    std::vector<int32_t> outBias;     // [outBuckets] (non-MLP)
+    NNUE::Vector<int16_t> ftWeights;  // [numBuckets * Inputs][hidden]
+    NNUE::Vector<int16_t> ftBias;     // [hidden]
+    NNUE::Vector<int16_t> threatWeights; // [threatVocab * threatHidden] (CSNT, CSNH, CSNW)
+    NNUE::Vector<int16_t> threatBias;   // [threatHidden] (CSNT, CSNH, CSNW)
+    NNUE::Vector<int16_t> outWeights; // [outBuckets * (pairwise ? hidden + threatHidden : 2 * hidden)] (non-MLP)
+    NNUE::Vector<int32_t> outBias;    // [outBuckets] (non-MLP)
     // MLP head weights. The head's input per perspective is the H/2 board products, then (CSNH, CSNW) the
     // threatHidden/2 threat products; side to move first. L1 is stored [OB][inputs/4][16][4] for vpdpbusd and the
     // NNZ skip, or for CSNW [OB][inputs/2][16][2] for vpdpwssd.
-    std::vector<int8_t> l1Weights;    // [outBuckets * (hidden + threatHidden) * 16] (CSNL, CSNH)
-    std::vector<int16_t> l1Wide;      // [outBuckets * (hidden + threatHidden) * 16] (CSNW)
-    std::vector<float> l1Bias;        // [outBuckets * 16]
-    std::vector<float> l2Weights;     // [outBuckets * 15 * 32] (transposed at load for AVX2 FMA)
-    std::vector<float> l2Bias;        // [outBuckets * 32]
-    std::vector<float> l3Weights;     // [outBuckets * 32]
-    std::vector<float> l3Bias;        // [outBuckets]
+    NNUE::Vector<int8_t> l1Weights;   // [outBuckets * (hidden + threatHidden) * 16] (CSNL, CSNH)
+    NNUE::Vector<int16_t> l1Wide;     // [outBuckets * (hidden + threatHidden) * 16] (CSNW)
+    NNUE::Vector<float> l1Bias;       // [outBuckets * 16]
+    NNUE::Vector<float> l2Weights;    // [outBuckets * 15 * 32] (transposed at load for AVX2 FMA)
+    NNUE::Vector<float> l2Bias;       // [outBuckets * 32]
+    NNUE::Vector<float> l3Weights;    // [outBuckets * 32]
+    NNUE::Vector<float> l3Bias;       // [outBuckets]
 };
 
 Network net;
@@ -296,7 +296,7 @@ void refresh_half(const Position& pos, Color persp, int16_t* half) {
 // for it and the pieces it was built from. A rebuild diffs against that entry, usually a few pieces instead
 // of all 32. Integer sums come out the same in any order, so the result equals refresh_half's.
 struct CacheEntry {
-    std::vector<int16_t> half;
+    NNUE::Vector<int16_t> half;
     Bitboard pieces[12] = {}; // by Piece
 };
 thread_local struct {
