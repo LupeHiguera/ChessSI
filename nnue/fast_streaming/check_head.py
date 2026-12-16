@@ -1,4 +1,4 @@
-"""Check that a multi-layer-head network (CSNL, or CSNH with the threat stream in the head's input) evaluates in
+"""Check that a multi-layer-head network (CSNW, with or without the threat stream in the head's input) evaluates in
 ChessSI as it did in the trainer that made it.
 
     python check_head.py <out.nnue.pt> <net.nnue> <chesssi binary> <data.txt> [positions=10000] [stride=1]
@@ -8,11 +8,12 @@ run's final <out>, which may hold the EMA copy of the weights. Three checks, run
 
 1. Export: exporting the checkpoint's weights (raw, or EMA) with train.export reproduces <net.nnue> byte for byte.
 2. Engine: the engine's "eval" equals check_inference.py's reference for the file on every position (exact through
-   the int8 layer; see check_inference.py for the float tail).
-3. Meaning: the trainer's own head (Net._heads, in float64) on the exported weights and the engine's 7-bit
-   activations equals the engine on every position, with check 2's tolerance. This is the check that the trainer
-   and the engine read the file the same way (perspective order, threat products after the board's, buckets).
-4. For information: the same head on the float weights and activations, so the size of the quantisation error.
+   the int16 layer; see check_inference.py for the float tail).
+3. Meaning: the trainer's own head (Net._heads, in float64) on the exported weights and the engine's int16 products
+   equals the engine on every position, with check 2's tolerance. This is the check that the trainer and the engine
+   read the file the same way (perspective order, threat products after the board's, buckets).
+4. For information: the same head on the float weights and activations minus the engine, so the size of the
+   quantisation error.
 """
 import os
 import sys
@@ -71,7 +72,8 @@ def encode(fens, a):
 def forward(net, batch, quantised=False):
     """The trainer's output (before sigmoid; times 400 is centipawns) with the first layer and threat stream computed
     by embedding_bag on the CPU, and the head by the trainer's own Net._heads. quantised: weights rounded as
-    train.export rounds them, and each pairwise product floored to the engine's (a * b) >> 9 on the 0..255 scale."""
+    train.export rounds them, and each pairwise product rounded as the engine's (a * b + 64) >> 7 on the 0..255
+    scale."""
     us, them, threats, ob = batch
 
     def grid(t, scale):  # export rounds in float32
@@ -84,7 +86,8 @@ def forward(net, batch, quantised=False):
         half = acc.shape[1] // 2
         if quantised:
             a = torch.round(acc * T.QA).clamp(0, T.QA)
-            return torch.floor(a[:, :half] * a[:, half:] / 512) / 127
+            k = T.L1_SHIFT
+            return torch.floor((a[:, :half] * a[:, half:] + 2 ** (k - 1)) / 2 ** k) * 2 ** k / (T.QA * T.QA)
         return acc[:, :half].clamp(0, 1) * acc[:, half:].clamp(0, 1)
 
     if quantised:
@@ -97,7 +100,8 @@ def forward(net, batch, quantised=False):
         sides = [torch.cat([s, pairwise(t, net.threat_ft, net.threat_bias)], 1) for s, t in zip(sides, threats)]
     l1_w = net.l1_w.data
     if quantised:
-        net.l1_w.data = torch.round(l1_w.float() * 64).clamp(-127, 127).double() / 64
+        s = T.l1_scale(l1_w)
+        net.l1_w.data = torch.round(l1_w.float() * s).double() / s
     try:
         return net._heads(torch.stack(sides), ob)[0]
     finally:
@@ -134,8 +138,8 @@ def main():
         return 1
     qnet = CI.load(nnue)
     refs = [CI.reference(qnet, fen) for fen in fens]
-    bad = sum(not CI.agrees(e, r) for e, r in zip(evals, refs))
-    edge = sum(e != int(r) and CI.agrees(e, r) for e, r in zip(evals, refs))
+    bad = sum(not CI.agrees(e, r, True) for e, r in zip(evals, refs))
+    edge = sum(e != CI.expected(r, True) and CI.agrees(e, r, True) for e, r in zip(evals, refs))
     print(f"2. engine: {len(fens) - bad}/{len(fens)} positions equal to the file's reference ({edge} at a rounding boundary)")
 
     net = net.double().eval()
@@ -146,8 +150,8 @@ def main():
             quant.append(forward(net, batch, quantised=True) * T.SCALE)
             flt.append(forward(net, batch) * T.SCALE)
     quant = torch.cat(quant).tolist()
-    qbad = [(f, e, r) for f, e, r in zip(fens, evals, quant) if not CI.agrees(e, r)]
-    qedge = sum(e != int(r) and CI.agrees(e, r) for e, r in zip(evals, quant))
+    qbad = [(f, e, r) for f, e, r in zip(fens, evals, quant) if not CI.agrees(e, r, True)]
+    qedge = sum(e != CI.expected(r, True) and CI.agrees(e, r, True) for e, r in zip(evals, quant))
     print(f"3. meaning: {len(fens) - len(qbad)}/{len(fens)} positions where the engine equals the trainer's head on "
           f"quantised weights and activations ({qedge} at a rounding boundary)")
     for f, e, r in qbad[:3]:

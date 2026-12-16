@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,29 +44,35 @@ constexpr int MaxOutBuckets = 16;
 constexpr int MaxHidden = 4096, MaxThreatHidden = 512;
 constexpr int Scale = 400;
 constexpr int QA = 255, QB = 64;
+// CSNW head input: (a * b + 64) >> 7 for a and b in 0..QA, so 0..WideMax; WideMax times an output's |weights| fits int32.
+constexpr int WideShift = 7, WideMax = (QA * QA + (1 << (WideShift - 1))) >> WideShift;
 
 // File layout written by nnue/train.py, all little-endian.
 struct Network {
     int hidden = 0;
     bool mirrored = false;            // every magic but "CSNN"
-    bool pairwise = false;            // magic "CSNO", "CSNT", "CSNL" or "CSNH": pairwise clamp(a[i]) * clamp(a[i + H/2])
-    bool mlp = false;                 // magic "CSNL" or "CSNH": pairwise uint8 -> L1(16, int8) -> L2(32) -> L3(1) + skip
+    bool pairwise = false;            // magic "CSNO", "CSNT" or a head: pairwise clamp(a[i]) * clamp(a[i + H/2])
+    bool mlp = false;                 // magic "CSNL", "CSNH" or "CSNW": pairwise products -> L1(16) -> L2(32) -> L3(1) + skip
+    bool wideL1 = false;              // "CSNW": int16 products and L1 weights; "CSNL"/"CSNH": uint8 products, int8 weights
     int numBuckets = 1;               // 1 for CSNN/CSNM, 1..MaxKingBuckets for the others
     int outBuckets = 1;               // 1 for CSNN/CSNM/CSNK, 1..MaxOutBuckets for the others
-    int l1Size = 0;                   // 16 for CSNL/CSNH (15 nonlinear + 1 direct skip)
-    int l2Size = 0;                   // 32 for CSNL/CSNH
-    int threatHidden = 0;             // CSNT/CSNH: width of the leaf-only threat stream (128)
-    int threatVocab = 0;              // CSNT/CSNH: 3072 or 6144
+    int l1Size = 0;                   // 16 for the heads (15 nonlinear + 1 direct skip)
+    int l2Size = 0;                   // 32 for the heads
+    float l1Dequant = 0;              // L1's int32 sum times this is the float model's L1 output before its bias
+    int threatHidden = 0;             // CSNT/CSNH (CSNW optional): width of the leaf-only threat stream (128)
+    int threatVocab = 0;              // CSNT/CSNH (CSNW optional): 3072 or 6144
     uint8_t bucketMap[32] = {};       // mirrored king square (rank * 4 + file_0..3) -> bucket
     std::vector<int16_t> ftWeights;   // [numBuckets * Inputs][hidden]
     std::vector<int16_t> ftBias;      // [hidden]
-    std::vector<int16_t> threatWeights; // [threatVocab * threatHidden] (CSNT, CSNH)
-    std::vector<int16_t> threatBias;    // [threatHidden] (CSNT, CSNH)
+    std::vector<int16_t> threatWeights; // [threatVocab * threatHidden] (CSNT, CSNH, CSNW)
+    std::vector<int16_t> threatBias;    // [threatHidden] (CSNT, CSNH, CSNW)
     std::vector<int16_t> outWeights;  // [outBuckets * (pairwise ? hidden + threatHidden : 2 * hidden)] (non-MLP)
     std::vector<int32_t> outBias;     // [outBuckets] (non-MLP)
-    // MLP head weights. The head's input per perspective is the H/2 board products, then (CSNH) the threatHidden/2
-    // threat products; side to move first. L1 is stored [OB][inputs/4][16][4] for vpdpbusd and the NNZ skip.
-    std::vector<int8_t> l1Weights;    // [outBuckets * (hidden + threatHidden) * 16]
+    // MLP head weights. The head's input per perspective is the H/2 board products, then (CSNH, CSNW) the
+    // threatHidden/2 threat products; side to move first. L1 is stored [OB][inputs/4][16][4] for vpdpbusd and the
+    // NNZ skip, or for CSNW [OB][inputs/2][16][2] for vpdpwssd.
+    std::vector<int8_t> l1Weights;    // [outBuckets * (hidden + threatHidden) * 16] (CSNL, CSNH)
+    std::vector<int16_t> l1Wide;      // [outBuckets * (hidden + threatHidden) * 16] (CSNW)
     std::vector<float> l1Bias;        // [outBuckets * 16]
     std::vector<float> l2Weights;     // [outBuckets * 15 * 32] (transposed at load for AVX2 FMA)
     std::vector<float> l2Bias;        // [outBuckets * 32]
@@ -123,7 +130,8 @@ bool parse(const char* data, size_t size) {
     bool isMlp = std::memcmp(magic, "CSNL", 4) == 0;
     bool isThreat = std::memcmp(magic, "CSNT", 4) == 0;
     bool isHead = std::memcmp(magic, "CSNH", 4) == 0; // CSNL's head with CSNT's threat stream in its input
-    const bool mlp = isMlp || isHead, threats = isThreat || isHead;
+    bool isWide = std::memcmp(magic, "CSNW", 4) == 0; // CSNH with int16 L1; its threat stream may be absent
+    const bool mlp = isMlp || isHead || isWide;
     if ((!isPlain && !isMirrored && !isKing && !isPairOut && !mlp && !isThreat) || !read(data, size, pos, &n.hidden, 1) || n.hidden <= 0
         || n.hidden > MaxHidden || n.hidden % 32 != 0)
         return false;
@@ -132,6 +140,8 @@ bool parse(const char* data, size_t size) {
     n.mirrored = !isPlain;
     n.pairwise = isPairOut || mlp || isThreat;
     n.mlp = mlp;
+    n.wideL1 = isWide;
+    int l1Scale = 0; // CSNW: the L1 weights are round(w * l1Scale)
     if (!isPlain && !isMirrored) {
         if (!read(data, size, pos, &n.numBuckets, 1) || n.numBuckets <= 0 || n.numBuckets > MaxKingBuckets)
             return false;
@@ -142,13 +152,17 @@ bool parse(const char* data, size_t size) {
                 || n.l1Size != 16 || n.l2Size != 32)
                 return false;
         }
-        if (threats) {
-            // The head packs its input 32 bytes at a time, so a CSNH stream's half must be a multiple of 32.
-            if (!read(data, size, pos, &n.threatHidden, 1) || !read(data, size, pos, &n.threatVocab, 1)
-                || n.threatHidden <= 0 || n.threatHidden > MaxThreatHidden || n.threatHidden % (isHead ? 64 : 32) != 0
-                || (n.threatVocab != 3072 && n.threatVocab != 6144))
+        if (isThreat || isHead || isWide) {
+            // The head packs its input 32 values at a time, so a CSNH or CSNW stream's half must be a multiple of 32.
+            if (!read(data, size, pos, &n.threatHidden, 1) || !read(data, size, pos, &n.threatVocab, 1))
+                return false;
+            const bool none = isWide && n.threatHidden == 0 && n.threatVocab == 0;
+            if (!none && (n.threatHidden <= 0 || n.threatHidden > MaxThreatHidden || n.threatHidden % (mlp ? 64 : 32) != 0
+                          || (n.threatVocab != 3072 && n.threatVocab != 6144)))
                 return false;
         }
+        if (isWide && (!read(data, size, pos, &l1Scale, 1) || l1Scale <= 0 || l1Scale > 32768))
+            return false;
         if (!read(data, size, pos, n.bucketMap, 32))
             return false;
         for (uint8_t b : n.bucketMap)
@@ -160,7 +174,7 @@ bool parse(const char* data, size_t size) {
     if (!read(data, size, pos, n.ftWeights.data(), n.ftWeights.size())
         || !read(data, size, pos, n.ftBias.data(), n.ftBias.size()))
         return false;
-    if (threats) {
+    if (n.threatHidden > 0) {
         n.threatWeights.resize(size_t(n.threatVocab) * n.threatHidden);
         n.threatBias.resize(n.threatHidden);
         if (!read(data, size, pos, n.threatWeights.data(), n.threatWeights.size())
@@ -168,15 +182,35 @@ bool parse(const char* data, size_t size) {
             return false;
     }
     if (mlp) {
-        n.l1Weights.resize(size_t(n.outBuckets) * size_t(n.hidden + n.threatHidden) * 16);
+        const size_t inputs = size_t(n.hidden + n.threatHidden);
+        if (isWide) {
+            // Products are at most WideMax, so an output whose |weights| sum to S fits int32 while WideMax * S does.
+            n.l1Wide.resize(size_t(n.outBuckets) * inputs * 16);
+            if (!read(data, size, pos, n.l1Wide.data(), n.l1Wide.size()))
+                return false;
+            for (int ob = 0; ob < n.outBuckets; ++ob)
+                for (int o = 0; o < 16; ++o) {
+                    int64_t s = 0;
+                    for (size_t c = 0; c < inputs / 2; ++c)
+                        for (int j = 0; j < 2; ++j)
+                            s += std::abs(int(n.l1Wide[((size_t(ob) * inputs / 2 + c) * 16 + o) * 2 + j]));
+                    if (s * WideMax > INT32_MAX)
+                        return false;
+                }
+            n.l1Dequant = float(double(1 << WideShift) / (double(QA * QA) * l1Scale));
+        } else {
+            n.l1Weights.resize(size_t(n.outBuckets) * inputs * 16);
+            if (!read(data, size, pos, n.l1Weights.data(), n.l1Weights.size()))
+                return false;
+            n.l1Dequant = 1.0f / (127.0f * 64.0f);
+        }
         n.l1Bias.resize(size_t(n.outBuckets) * 16);
         n.l2Weights.resize(size_t(n.outBuckets) * 32 * 15);
         n.l2Bias.resize(size_t(n.outBuckets) * 32);
         n.l3Weights.resize(size_t(n.outBuckets) * 32);
         n.l3Bias.resize(size_t(n.outBuckets));
         std::vector<float> l2Raw(size_t(n.outBuckets) * 32 * 15);
-        if (!read(data, size, pos, n.l1Weights.data(), n.l1Weights.size())
-            || !read(data, size, pos, n.l1Bias.data(), n.l1Bias.size())
+        if (!read(data, size, pos, n.l1Bias.data(), n.l1Bias.size())
             || !read(data, size, pos, l2Raw.data(), l2Raw.size())
             || !read(data, size, pos, n.l2Bias.data(), n.l2Bias.size())
             || !read(data, size, pos, n.l3Weights.data(), n.l3Weights.size())
@@ -534,6 +568,216 @@ void threat_accumulate(const Position& pos, int16_t (&threatBuf)[2][MaxThreatHid
     }
 }
 
+#if defined(__AVX2__)
+// Branchless NNZ listing, as in Stockfish: an 8-bit mask of non-zero blocks -> the indices of its set bits.
+const struct NnzTable {
+    alignas(16) uint16_t idx[256][8];
+    uint8_t cnt[256];
+    NnzTable() {
+        for (int m = 0; m < 256; ++m) {
+            int k = 0;
+            for (int b = 0; b < 8; ++b)
+                if (m & (1 << b))
+                    idx[m][k++] = uint16_t(b);
+            for (int j = k; j < 8; ++j)
+                idx[m][j] = 0;
+            cnt[m] = uint8_t(k);
+        }
+    }
+} nnzTab;
+#endif
+
+// The head's first layer for CSNL and CSNH: the products (a * b) >> 9, 0..127, as uint8 times int8 weights, summed
+// over the non-zero 4-byte blocks. l1i receives the 16 int32 sums.
+void l1_narrow(const int16_t* const halves[2], const int16_t* const tHalves[2], int ob, int32_t* l1i) {
+    const int halfH = net.hidden / 2, halfHt = net.threatHidden / 2;
+    const int halfIn = halfH + halfHt; // one perspective's share of the head's input
+    alignas(32) uint8_t x[MaxHidden + MaxThreatHidden];
+#if defined(__AVX2__)
+    alignas(32) uint16_t nnzIdx[(MaxHidden + MaxThreatHidden) / 4 + 8];
+    int nnzCount = 0;
+    const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(QA);
+    // dst[i] = clamp(a0[i]) * clamp(a0[n + i]) >> 9 for i < n (a multiple of 32), and the indices of dst's
+    // non-zero 4-byte blocks within x appended to nnzIdx.
+    auto pack = [&](const int16_t* a0, int n, uint8_t* dst) {
+        const int16_t* a1 = a0 + n;
+        for (int i = 0; i < n; i += 32) {
+            __m256i v00 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i)), lo), hi);
+            __m256i v10 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + i)), lo), hi);
+            __m256i v01 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i + 16)), lo), hi);
+            __m256i v11 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + i + 16)), lo), hi);
+            __m256i p0 = _mm256_srli_epi16(_mm256_mullo_epi16(v00, v10), 9);
+            __m256i p1 = _mm256_srli_epi16(_mm256_mullo_epi16(v01, v11), 9);
+            __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+            int zmask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(packed, lo)));
+            int nz = (~zmask) & 0xFF;
+            __m128i offs = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(nnzTab.idx[nz])),
+                                         _mm_set1_epi16(int16_t((dst + i - x) / 4)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(nnzIdx + nnzCount), offs);
+            nnzCount += nnzTab.cnt[nz];
+        }
+    };
+    for (int half = 0; half < 2; ++half) {
+        pack(halves[half], halfH, x + size_t(half) * halfIn);
+        if (halfHt)
+            pack(tHalves[half], halfHt, x + size_t(half) * halfIn + halfH);
+    }
+    // Two independent accumulator pairs, so consecutive vpdpbusd do not wait on each other.
+    __m256i acc0a = _mm256_setzero_si256(), acc1a = _mm256_setzero_si256();
+    __m256i acc0b = _mm256_setzero_si256(), acc1b = _mm256_setzero_si256();
+    const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(2 * halfIn) * 16];
+    const int32_t* x4 = reinterpret_cast<const int32_t*>(x);
+#if !defined(__AVXVNNI__)
+    const __m256i ones = _mm256_set1_epi16(1);
+#endif
+    int k = 0;
+    for (; k + 1 < nnzCount; k += 2) {
+        int c0 = nnzIdx[k], c1 = nnzIdx[k + 1];
+        __m256i xv0 = _mm256_set1_epi32(x4[c0]);
+        __m256i xv1 = _mm256_set1_epi32(x4[c1]);
+        const __m256i* wp0 = reinterpret_cast<const __m256i*>(wBase + size_t(c0) * 64);
+        const __m256i* wp1 = reinterpret_cast<const __m256i*>(wBase + size_t(c1) * 64);
+#if defined(__AVXVNNI__)
+        acc0a = _mm256_dpbusd_avx_epi32(acc0a, xv0, _mm256_loadu_si256(wp0 + 0));
+        acc1a = _mm256_dpbusd_avx_epi32(acc1a, xv0, _mm256_loadu_si256(wp0 + 1));
+        acc0b = _mm256_dpbusd_avx_epi32(acc0b, xv1, _mm256_loadu_si256(wp1 + 0));
+        acc1b = _mm256_dpbusd_avx_epi32(acc1b, xv1, _mm256_loadu_si256(wp1 + 1));
+#else
+        acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 0)), ones));
+        acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 1)), ones));
+        acc0b = _mm256_add_epi32(acc0b, _mm256_madd_epi16(_mm256_maddubs_epi16(xv1, _mm256_loadu_si256(wp1 + 0)), ones));
+        acc1b = _mm256_add_epi32(acc1b, _mm256_madd_epi16(_mm256_maddubs_epi16(xv1, _mm256_loadu_si256(wp1 + 1)), ones));
+#endif
+    }
+    if (k < nnzCount) {
+        int c0 = nnzIdx[k];
+        __m256i xv0 = _mm256_set1_epi32(x4[c0]);
+        const __m256i* wp0 = reinterpret_cast<const __m256i*>(wBase + size_t(c0) * 64);
+#if defined(__AVXVNNI__)
+        acc0a = _mm256_dpbusd_avx_epi32(acc0a, xv0, _mm256_loadu_si256(wp0 + 0));
+        acc1a = _mm256_dpbusd_avx_epi32(acc1a, xv0, _mm256_loadu_si256(wp0 + 1));
+#else
+        acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 0)), ones));
+        acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 1)), ones));
+#endif
+    }
+    _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 0), _mm256_add_epi32(acc0a, acc0b));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 8), _mm256_add_epi32(acc1a, acc1b));
+#else
+    auto pack = [&](const int16_t* a0, int n, uint8_t* dst) {
+        for (int i = 0; i < n; ++i)
+            dst[i] = uint8_t((std::clamp<int>(a0[i], 0, QA) * std::clamp<int>(a0[n + i], 0, QA)) >> 9);
+    };
+    for (int half = 0; half < 2; ++half) {
+        pack(halves[half], halfH, x + size_t(half) * halfIn);
+        if (halfHt)
+            pack(tHalves[half], halfHt, x + size_t(half) * halfIn + halfH);
+    }
+    std::fill(l1i, l1i + 16, 0);
+    const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(2 * halfIn) * 16];
+    for (int c = 0; c < 2 * halfIn / 4; ++c) {
+        const uint8_t* xc = x + c * 4;
+        if ((xc[0] | xc[1] | xc[2] | xc[3]) == 0)
+            continue;
+        const int8_t* wc = wBase + size_t(c) * 64;
+        for (int o = 0; o < 16; ++o)
+            l1i[o] += int(xc[0]) * wc[o * 4 + 0] + int(xc[1]) * wc[o * 4 + 1]
+                    + int(xc[2]) * wc[o * 4 + 2] + int(xc[3]) * wc[o * 4 + 3];
+    }
+#endif
+}
+
+// The head's first layer for CSNW: the products (a * b + 64) >> 7, 0..WideMax, as int16 times int16 weights, summed
+// over the non-zero 2-value blocks. The load checks that no output's sum can leave int32.
+void l1_wide(const int16_t* const halves[2], const int16_t* const tHalves[2], int ob, int32_t* l1i) {
+    const int halfH = net.hidden / 2, halfHt = net.threatHidden / 2;
+    const int halfIn = halfH + halfHt;
+    alignas(32) int16_t x[MaxHidden + MaxThreatHidden];
+    const int16_t* wBase = &net.l1Wide[size_t(ob) * size_t(2 * halfIn) * 16];
+#if defined(__AVX2__)
+    alignas(32) uint16_t nnzIdx[(MaxHidden + MaxThreatHidden) / 2 + 8];
+    int nnzCount = 0;
+    const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(QA), round = _mm256_set1_epi16(1 << (WideShift - 1));
+    // dst[i] = (clamp(a0[i]) * clamp(a0[n + i]) + 64) >> 7 for i < n (a multiple of 16), and the indices of dst's
+    // non-zero 2-value blocks within x appended to nnzIdx. 255 * 255 + 64 fits uint16.
+    auto pack = [&](const int16_t* a0, int n, int16_t* dst) {
+        const int16_t* a1 = a0 + n;
+        for (int i = 0; i < n; i += 16) {
+            __m256i v0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i)), lo), hi);
+            __m256i v1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + i)), lo), hi);
+            __m256i p = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(v0, v1), round), WideShift);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), p);
+            int nz = ~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(p, lo))) & 0xFF;
+            __m128i offs = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(nnzTab.idx[nz])),
+                                         _mm_set1_epi16(int16_t((dst + i - x) / 2)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(nnzIdx + nnzCount), offs);
+            nnzCount += nnzTab.cnt[nz];
+        }
+    };
+    for (int half = 0; half < 2; ++half) {
+        pack(halves[half], halfH, x + size_t(half) * halfIn);
+        if (halfHt)
+            pack(tHalves[half], halfHt, x + size_t(half) * halfIn + halfH);
+    }
+    __m256i acc0a = _mm256_setzero_si256(), acc1a = _mm256_setzero_si256();
+    __m256i acc0b = _mm256_setzero_si256(), acc1b = _mm256_setzero_si256();
+    const int32_t* x2 = reinterpret_cast<const int32_t*>(x);
+    int k = 0;
+    for (; k + 1 < nnzCount; k += 2) {
+        int c0 = nnzIdx[k], c1 = nnzIdx[k + 1];
+        __m256i xv0 = _mm256_set1_epi32(x2[c0]);
+        __m256i xv1 = _mm256_set1_epi32(x2[c1]);
+        const __m256i* wp0 = reinterpret_cast<const __m256i*>(wBase + size_t(c0) * 32);
+        const __m256i* wp1 = reinterpret_cast<const __m256i*>(wBase + size_t(c1) * 32);
+#if defined(__AVXVNNI__)
+        acc0a = _mm256_dpwssd_avx_epi32(acc0a, xv0, _mm256_loadu_si256(wp0 + 0));
+        acc1a = _mm256_dpwssd_avx_epi32(acc1a, xv0, _mm256_loadu_si256(wp0 + 1));
+        acc0b = _mm256_dpwssd_avx_epi32(acc0b, xv1, _mm256_loadu_si256(wp1 + 0));
+        acc1b = _mm256_dpwssd_avx_epi32(acc1b, xv1, _mm256_loadu_si256(wp1 + 1));
+#else
+        acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(xv0, _mm256_loadu_si256(wp0 + 0)));
+        acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(xv0, _mm256_loadu_si256(wp0 + 1)));
+        acc0b = _mm256_add_epi32(acc0b, _mm256_madd_epi16(xv1, _mm256_loadu_si256(wp1 + 0)));
+        acc1b = _mm256_add_epi32(acc1b, _mm256_madd_epi16(xv1, _mm256_loadu_si256(wp1 + 1)));
+#endif
+    }
+    if (k < nnzCount) {
+        int c0 = nnzIdx[k];
+        __m256i xv0 = _mm256_set1_epi32(x2[c0]);
+        const __m256i* wp0 = reinterpret_cast<const __m256i*>(wBase + size_t(c0) * 32);
+#if defined(__AVXVNNI__)
+        acc0a = _mm256_dpwssd_avx_epi32(acc0a, xv0, _mm256_loadu_si256(wp0 + 0));
+        acc1a = _mm256_dpwssd_avx_epi32(acc1a, xv0, _mm256_loadu_si256(wp0 + 1));
+#else
+        acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(xv0, _mm256_loadu_si256(wp0 + 0)));
+        acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(xv0, _mm256_loadu_si256(wp0 + 1)));
+#endif
+    }
+    _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 0), _mm256_add_epi32(acc0a, acc0b));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 8), _mm256_add_epi32(acc1a, acc1b));
+#else
+    auto pack = [&](const int16_t* a0, int n, int16_t* dst) {
+        for (int i = 0; i < n; ++i)
+            dst[i] = int16_t((std::clamp<int>(a0[i], 0, QA) * std::clamp<int>(a0[n + i], 0, QA) + (1 << (WideShift - 1))) >> WideShift);
+    };
+    for (int half = 0; half < 2; ++half) {
+        pack(halves[half], halfH, x + size_t(half) * halfIn);
+        if (halfHt)
+            pack(tHalves[half], halfHt, x + size_t(half) * halfIn + halfH);
+    }
+    std::fill(l1i, l1i + 16, 0);
+    for (int c = 0; c < halfIn; ++c) { // 2 * halfIn inputs, two per block
+        const int16_t* xc = x + c * 2;
+        if ((xc[0] | xc[1]) == 0)
+            continue;
+        const int16_t* wc = wBase + size_t(c) * 32;
+        for (int o = 0; o < 16; ++o)
+            l1i[o] += int(xc[0]) * wc[o * 2 + 0] + int(xc[1]) * wc[o * 2 + 1];
+    }
+#endif
+}
+
 } // namespace
 
 void NNUE::refresh(const Position& pos, int16_t* acc) {
@@ -567,122 +811,33 @@ int NNUE::evaluate(const Position& pos) {
     // load), so x * (x * w) can be summed in int32 over chunks of 32 and then widened: the int16
     // products vectorize to twice the lanes of the plain x * x * w form, with the same result.
     if (net.mlp) {
-        const int halfH = h / 2, halfHt = net.threatHidden / 2;
-        const int halfIn = halfH + halfHt; // one perspective's share of the head's input
         const int pc = popcount(pos.pieces());
         const int ob = net.outBuckets > 1 ? std::clamp((pc - 2) / 4, 0, net.outBuckets - 1) : 0;
         alignas(32) int16_t threatBuf[2][MaxThreatHidden];
         const int16_t* tHalves[2] = {nullptr, nullptr};
-        if (halfHt) {
+        if (net.threatHidden) {
             threat_accumulate(pos, threatBuf);
             tHalves[0] = threatBuf[pos.side_to_move() == WHITE ? 0 : 1];
             tHalves[1] = threatBuf[pos.side_to_move() == WHITE ? 1 : 0];
         }
-        alignas(32) uint8_t x[MaxHidden + MaxThreatHidden];
-#if defined(__AVX2__)
-        // Stockfish-style branchless NNZ index table: maps 8-bit non-zero mask to packed uint16 offsets.
-        static const struct NnzTable {
-            alignas(16) uint16_t idx[256][8];
-            uint8_t cnt[256];
-            NnzTable() {
-                for (int m = 0; m < 256; ++m) {
-                    int k = 0;
-                    for (int b = 0; b < 8; ++b)
-                        if (m & (1 << b))
-                            idx[m][k++] = uint16_t(b);
-                    for (int j = k; j < 8; ++j)
-                        idx[m][j] = 0;
-                    cnt[m] = uint8_t(k);
-                }
-            }
-        } nnzTab;
-        alignas(32) uint16_t nnzIdx[(MaxHidden + MaxThreatHidden) / 4 + 8];
-        int nnzCount = 0;
-        const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(QA);
-        // dst[i] = clamp(a0[i]) * clamp(a0[n + i]) >> 9 for i < n (a multiple of 32), and the indices of dst's
-        // non-zero 4-byte blocks within x appended to nnzIdx.
-        auto pack = [&](const int16_t* a0, int n, uint8_t* dst) {
-            const int16_t* a1 = a0 + n;
-            for (int i = 0; i < n; i += 32) {
-                __m256i v00 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i)), lo), hi);
-                __m256i v10 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + i)), lo), hi);
-                __m256i v01 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a0 + i + 16)), lo), hi);
-                __m256i v11 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a1 + i + 16)), lo), hi);
-                __m256i p0 = _mm256_srli_epi16(_mm256_mullo_epi16(v00, v10), 9);
-                __m256i p1 = _mm256_srli_epi16(_mm256_mullo_epi16(v01, v11), 9);
-                __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
-                _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), packed);
-                int zmask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(packed, lo)));
-                int nz = (~zmask) & 0xFF;
-                __m128i offs = _mm_add_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(nnzTab.idx[nz])),
-                                             _mm_set1_epi16(int16_t((dst + i - x) / 4)));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(nnzIdx + nnzCount), offs);
-                nnzCount += nnzTab.cnt[nz];
-            }
-        };
-        for (int half = 0; half < 2; ++half) {
-            pack(halves[half], halfH, x + size_t(half) * halfIn);
-            if (halfHt)
-                pack(tHalves[half], halfHt, x + size_t(half) * halfIn + halfH);
-        }
-        // 2x unrolled independent accumulator pairs eliminate vpdpbusd 5-cycle latency stall!
-        __m256i acc0a = _mm256_setzero_si256(), acc1a = _mm256_setzero_si256();
-        __m256i acc0b = _mm256_setzero_si256(), acc1b = _mm256_setzero_si256();
-        const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(2 * halfIn) * 16];
-        const int32_t* x4 = reinterpret_cast<const int32_t*>(x);
-#if !defined(__AVXVNNI__)
-        const __m256i ones = _mm256_set1_epi16(1);
-#endif
-        int k = 0;
-        for (; k + 1 < nnzCount; k += 2) {
-            int c0 = nnzIdx[k], c1 = nnzIdx[k + 1];
-            __m256i xv0 = _mm256_set1_epi32(x4[c0]);
-            __m256i xv1 = _mm256_set1_epi32(x4[c1]);
-            const __m256i* wp0 = reinterpret_cast<const __m256i*>(wBase + size_t(c0) * 64);
-            const __m256i* wp1 = reinterpret_cast<const __m256i*>(wBase + size_t(c1) * 64);
-#if defined(__AVXVNNI__)
-            acc0a = _mm256_dpbusd_avx_epi32(acc0a, xv0, _mm256_loadu_si256(wp0 + 0));
-            acc1a = _mm256_dpbusd_avx_epi32(acc1a, xv0, _mm256_loadu_si256(wp0 + 1));
-            acc0b = _mm256_dpbusd_avx_epi32(acc0b, xv1, _mm256_loadu_si256(wp1 + 0));
-            acc1b = _mm256_dpbusd_avx_epi32(acc1b, xv1, _mm256_loadu_si256(wp1 + 1));
-#else
-            acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 0)), ones));
-            acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 1)), ones));
-            acc0b = _mm256_add_epi32(acc0b, _mm256_madd_epi16(_mm256_maddubs_epi16(xv1, _mm256_loadu_si256(wp1 + 0)), ones));
-            acc1b = _mm256_add_epi32(acc1b, _mm256_madd_epi16(_mm256_maddubs_epi16(xv1, _mm256_loadu_si256(wp1 + 1)), ones));
-#endif
-        }
-        if (k < nnzCount) {
-            int c0 = nnzIdx[k];
-            __m256i xv0 = _mm256_set1_epi32(x4[c0]);
-            const __m256i* wp0 = reinterpret_cast<const __m256i*>(wBase + size_t(c0) * 64);
-#if defined(__AVXVNNI__)
-            acc0a = _mm256_dpbusd_avx_epi32(acc0a, xv0, _mm256_loadu_si256(wp0 + 0));
-            acc1a = _mm256_dpbusd_avx_epi32(acc1a, xv0, _mm256_loadu_si256(wp0 + 1));
-#else
-            acc0a = _mm256_add_epi32(acc0a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 0)), ones));
-            acc1a = _mm256_add_epi32(acc1a, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, _mm256_loadu_si256(wp0 + 1)), ones));
-#endif
-        }
-        acc0a = _mm256_add_epi32(acc0a, acc0b);
-        acc1a = _mm256_add_epi32(acc1a, acc1b);
         alignas(32) int32_t l1i[16];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 0), acc0a);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(l1i + 8), acc1a);
+        if (net.wideL1)
+            l1_wide(halves, tHalves, ob, l1i);
+        else
+            l1_narrow(halves, tHalves, ob, l1i);
 
-        constexpr float L1Scale = 1.0f / (127.0f * 64.0f);
         const float* b1 = &net.l1Bias[size_t(ob) * 16];
         float h1[15];
         for (int o = 0; o < 15; ++o) {
-            float v = std::clamp(float(l1i[o]) * L1Scale + b1[o], 0.0f, 1.0f);
+            float v = std::clamp(float(l1i[o]) * net.l1Dequant + b1[o], 0.0f, 1.0f);
             h1[o] = v * v;
         }
-        float skip = float(l1i[15]) * L1Scale + b1[15];
-
-        // 4-YMM AVX2 FMA for L2 (15 -> 32) + L3 (32 -> 1)
+        float skip = float(l1i[15]) * net.l1Dequant + b1[15];
         const float* w2 = &net.l2Weights[size_t(ob) * 15 * 32];
         const float* b2 = &net.l2Bias[size_t(ob) * 32];
         const float* w3 = &net.l3Weights[size_t(ob) * 32];
+#if defined(__AVX2__)
+        // L2 (15 -> 32) in 4 YMM FMA registers, then L3 (32 -> 1)
         __m256 s0 = _mm256_loadu_ps(b2 + 0);
         __m256 s1 = _mm256_loadu_ps(b2 + 8);
         __m256 s2 = _mm256_loadu_ps(b2 + 16);
@@ -712,39 +867,7 @@ int NNUE::evaluate(const Position& pos) {
         sum4 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
         sum4 = _mm_add_ss(sum4, _mm_shuffle_ps(sum4, sum4, 1));
         float out = skip + net.l3Bias[ob] + _mm_cvtss_f32(sum4);
-        return int(out * float(Scale));
 #else
-        auto pack = [&](const int16_t* a0, int n, uint8_t* dst) {
-            for (int i = 0; i < n; ++i)
-                dst[i] = uint8_t((std::clamp<int>(a0[i], 0, QA) * std::clamp<int>(a0[n + i], 0, QA)) >> 9);
-        };
-        for (int half = 0; half < 2; ++half) {
-            pack(halves[half], halfH, x + size_t(half) * halfIn);
-            if (halfHt)
-                pack(tHalves[half], halfHt, x + size_t(half) * halfIn + halfH);
-        }
-        int32_t l1i[16] = {};
-        const int8_t* wBase = &net.l1Weights[size_t(ob) * size_t(2 * halfIn) * 16];
-        for (int c = 0; c < 2 * halfIn / 4; ++c) {
-            const uint8_t* xc = x + c * 4;
-            if ((xc[0] | xc[1] | xc[2] | xc[3]) == 0)
-                continue;
-            const int8_t* wc = wBase + size_t(c) * 64;
-            for (int o = 0; o < 16; ++o)
-                l1i[o] += int(xc[0]) * wc[o * 4 + 0] + int(xc[1]) * wc[o * 4 + 1]
-                        + int(xc[2]) * wc[o * 4 + 2] + int(xc[3]) * wc[o * 4 + 3];
-        }
-        constexpr float L1Scale = 1.0f / (127.0f * 64.0f);
-        const float* b1 = &net.l1Bias[size_t(ob) * 16];
-        float h1[15];
-        for (int o = 0; o < 15; ++o) {
-            float v = std::clamp(float(l1i[o]) * L1Scale + b1[o], 0.0f, 1.0f);
-            h1[o] = v * v;
-        }
-        float skip = float(l1i[15]) * L1Scale + b1[15];
-        const float* w2 = &net.l2Weights[size_t(ob) * 15 * 32];
-        const float* b2 = &net.l2Bias[size_t(ob) * 32];
-        const float* w3 = &net.l3Weights[size_t(ob) * 32];
         float out = skip + net.l3Bias[ob];
         for (int j = 0; j < 32; ++j) {
             float s = b2[j];
@@ -753,8 +876,9 @@ int NNUE::evaluate(const Position& pos) {
             float v = std::clamp(s, 0.0f, 1.0f);
             out += w3[j] * (v * v);
         }
-        return int(out * float(Scale));
 #endif
+        // CSNW rounds to the nearest centipawn; CSNL and CSNH truncate, as they always have.
+        return net.wideL1 ? int(std::lround(out * float(Scale))) : int(out * float(Scale));
     }
 
     if (net.pairwise) {

@@ -1330,6 +1330,23 @@ class Net(torch.nn.Module):
             (self.l1_w if self.mlp else self.out.weight).clamp_(-1.98, 1.98)
 
 
+L1_SHIFT = 7  # the engine's head input: (a * b + 64) >> 7 with a and b clamped to 0..QA
+L1_MAX_INPUT = (QA * QA + (1 << (L1_SHIFT - 1))) >> L1_SHIFT
+
+
+def l1_scale(l1_w):
+    """The scale S of a head's int16 L1 weights: the largest power of two up to 16384 at which every round(w * S)
+    fits int16 and no output's int32 sum can overflow, whatever the inputs (src/nnue.cpp checks the same on load)."""
+    w = l1_w.detach().float().cpu()
+    s = 16384
+    while s >= 1:
+        q = torch.round(w * s).to(torch.int64).abs()
+        if q.max() <= 32767 and q.sum(-1).max() * L1_MAX_INPUT <= 2 ** 31 - 1:
+            return s
+        s //= 2
+    raise ValueError("L1 weights too large for int16")
+
+
 def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, out_buckets=1, mlp=False, threat_hidden=0, threat_vocab=3072):
     hidden = net.ft_bias.shape[0]
     if king_buckets > 0:
@@ -1339,17 +1356,18 @@ def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, o
         ft_w = torch.round(net.ft.weight[:PAD] * QA).to(torch.int16).cpu().numpy()
     ft_b = torch.round(net.ft_bias * QA).to(torch.int16).cpu().numpy()
     if mlp:
-        # CSNH when the threat stream feeds the head: its products follow the board's in each perspective's input.
+        # CSNW: the head's L1 weights are int16, round(w * S), for the engine's int16 products (a * b + 64) >> 7.
+        # The threat stream's products, if any, follow the board's in each perspective's input.
         assert king_buckets > 0 and pairwise and bucket_map is not None
-        l1_q = torch.round(net.l1_w * 64.0).clamp(-127, 127).to(torch.int8).cpu().numpy()
+        s = l1_scale(net.l1_w)
+        l1_q = torch.round(net.l1_w.detach().float() * s).to(torch.int16).cpu().numpy()
         n_in = l1_q.shape[2]
-        l1_t = np.ascontiguousarray(l1_q.reshape(out_buckets, 16, n_in // 4, 4).transpose(0, 2, 1, 3))
+        l1_t = np.ascontiguousarray(l1_q.reshape(out_buckets, 16, n_in // 2, 2).transpose(0, 2, 1, 3))
         tmp = path + ".tmp"
         with open(tmp, "wb") as f:
-            f.write(b"CSNH" if threat_hidden > 0 else b"CSNL")
-            f.write(struct.pack("<iiiii", hidden, king_buckets, out_buckets, 16, 32))
-            if threat_hidden > 0:
-                f.write(struct.pack("<ii", threat_hidden, threat_vocab))
+            f.write(b"CSNW")
+            f.write(struct.pack("<iiiiiiii", hidden, king_buckets, out_buckets, 16, 32, threat_hidden,
+                                threat_vocab if threat_hidden > 0 else 0, s))
             f.write(bytes(bucket_map))
             f.write(ft_w.astype("<i2").tobytes())
             f.write(ft_b.astype("<i2").tobytes())
@@ -1732,8 +1750,8 @@ def main():
     ap.add_argument("--pairwise", action="store_true",
                     help="pairwise clipped multiplication clamp(a[i])*clamp(a[i+H/2]) (exports CSNO, requires --king-buckets)")
     ap.add_argument("--ema", type=float, default=0.0, help="EMA weight decay (e.g. 0.999) for lower-variance export")
-    ap.add_argument("--mlp", action="store_true", help="CSNL multi-layer head: pairwise uint8 -> L1(16) -> L2(32) -> 1 + skip; "
-                    "with --threat-hidden, CSNH: the threat stream's products feed the head too")
+    ap.add_argument("--mlp", action="store_true", help="multi-layer head, exported as CSNW: pairwise int16 -> L1(16) -> L2(32) "
+                    "-> 1 + skip; with --threat-hidden, the threat stream's products feed the head too")
     ap.add_argument("--threat-hidden", type=int, default=0, help="CSNT decoupled leaf-only attack/threat stream width (e.g. 128)")
     ap.add_argument("--threat-vocab", type=int, default=3072, help="CSNT threat vocab: 3072 (v1, 4ch) or 6144 (v2, 8ch)")
     ap.add_argument("--out-buckets", type=int, default=1, choices=(1, 4, 8),

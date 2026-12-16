@@ -6,11 +6,13 @@ Recomputes the eval of every stride-th position from the quantised file in exact
 same steps as src/nnue.cpp) and compares it with the engine's "eval" command after loading the network
 with "setoption name EvalFile". Any difference is a bug in one of the two.
 
-The CSNL and CSNH heads are exact through their int8 layer; after it the engine works in float32 and truncates
-out * 400 to an integer, while the reference works in float64. So such a position also passes when the
-reference lies within 0.001 of an integer and the engine is within 1 of it: rounding, not a bug.
-CSNH feeds the threat stream's products into the head after the board's, per perspective.
+The heads (CSNL, CSNH, CSNW) are exact through their first layer; after it the engine works in float32 and turns
+out * 400 into an integer (CSNL and CSNH truncate, CSNW rounds to the nearest), while the reference works in float64.
+So such a position also passes when the reference lies within 0.001 of the boundary between two integers and the
+engine is within 1 of it: rounding, not a bug. CSNH and CSNW feed the threat stream's products into the head after the
+board's, per perspective.
 """
+import math
 import struct
 import subprocess
 import sys
@@ -23,9 +25,9 @@ from train import QA, QB, SCALE, features
 def load(path):
     with open(path, "rb") as f:
         magic = f.read(4)
-        assert magic in (b"CSNN", b"CSNM", b"CSNK", b"CSNO", b"CSNT", b"CSNL", b"CSNH")
+        assert magic in (b"CSNN", b"CSNM", b"CSNK", b"CSNO", b"CSNT", b"CSNL", b"CSNH", b"CSNW")
         (h,) = struct.unpack("<i", f.read(4))
-        pairwise = magic in (b"CSNO", b"CSNT", b"CSNL", b"CSNH")
+        pairwise = magic in (b"CSNO", b"CSNT", b"CSNL", b"CSNH", b"CSNW")
         ht = 0
         if magic == b"CSNK":
             (kb,) = struct.unpack("<i", f.read(4))
@@ -38,11 +40,13 @@ def load(path):
             kb, ob, ht, tvocab = struct.unpack("<iiii", f.read(16))
             assert tvocab in (3072, 6144)
             bmap = list(f.read(32))
-        elif magic in (b"CSNL", b"CSNH"):
+        elif magic in (b"CSNL", b"CSNH", b"CSNW"):
             kb, ob, l1n, l2n = struct.unpack("<iiii", f.read(16))
             assert (l1n, l2n) == (16, 32)
             if magic == b"CSNH":
                 ht, tvocab = struct.unpack("<ii", f.read(8))
+            if magic == b"CSNW":
+                ht, tvocab, l1_scale = struct.unpack("<iii", f.read(12))
             bmap = list(f.read(32))
         else:
             kb, ob, bmap = 1, 1, None
@@ -54,7 +58,7 @@ def load(path):
             out_w = np.frombuffer(f.read(ob * (h + ht) * 2), dtype="<i2").reshape(ob, h + ht).astype(np.int64)
             out_b = np.frombuffer(f.read(ob * 4), dtype="<i4").astype(np.int64)
             return ft_w, ft_b, (out_w, th_w, th_b, tvocab), out_b, True, bmap, True, ob
-        if magic in (b"CSNL", b"CSNH"):
+        if magic in (b"CSNL", b"CSNH", b"CSNW"):
             def f32(*shape):
                 return np.frombuffer(f.read(4 * int(np.prod(shape))), dtype="<f4").astype(np.float64).reshape(shape)
             head = {}
@@ -63,8 +67,13 @@ def load(path):
                 head["th_b"] = np.frombuffer(f.read(ht * 2), dtype="<i2").astype(np.int64)
                 head["tvocab"] = tvocab
             n_in = h + ht
-            # Stored [OB][inputs/4][16][4] so each 4-byte input block's 16 outputs are adjacent (see src/nnue.cpp).
-            l1 = np.frombuffer(f.read(ob * n_in * 16), dtype=np.int8).reshape(ob, n_in // 4, 16, 4)
+            # Stored [OB][inputs/4][16][4] (CSNW: int16 [OB][inputs/2][16][2]) so each input block's 16 outputs are
+            # adjacent (see src/nnue.cpp).
+            if magic == b"CSNW":
+                l1 = np.frombuffer(f.read(ob * n_in * 32), dtype="<i2").reshape(ob, n_in // 2, 16, 2)
+                head["l1_scale"] = l1_scale
+            else:
+                l1 = np.frombuffer(f.read(ob * n_in * 16), dtype=np.int8).reshape(ob, n_in // 4, 16, 4)
             head |= {"l1": l1.transpose(0, 2, 1, 3).reshape(ob, 16, n_in).astype(np.int64), "l1_b": f32(ob, 16),
                      "l2": f32(ob, 32, 15), "l2_b": f32(ob, 32), "l3": f32(ob, 32), "l3_b": f32(ob)}
             assert not f.read(), f"bytes left after the {magic.decode()} head"
@@ -218,8 +227,13 @@ def reference(net, fen):
             tus, tthem = (tw, tb) if parts[1] == "w" else (tb, tw)
             parts_us.append(np.clip(out_w["th_b"] + out_w["th_w"][tus].sum(0), 0, QA))
             parts_them.append(np.clip(out_w["th_b"] + out_w["th_w"][tthem].sum(0), 0, QA))
-        x = np.concatenate([(a[:len(a) // 2] * a[len(a) // 2:]) >> 9 for a in parts_us + parts_them])
-        y1 = (out_w["l1"][ob] @ x) * float(np.float32(1 / (127 * 64))) + out_w["l1_b"][ob]
+        if "l1_scale" in out_w:  # CSNW: int16 products and weights
+            x = np.concatenate([(a[:len(a) // 2] * a[len(a) // 2:] + 64) >> 7 for a in parts_us + parts_them])
+            dequant = float(np.float32(128 / (QA * QA * out_w["l1_scale"])))
+        else:
+            x = np.concatenate([(a[:len(a) // 2] * a[len(a) // 2:]) >> 9 for a in parts_us + parts_them])
+            dequant = float(np.float32(1 / (127 * 64)))
+        y1 = (out_w["l1"][ob] @ x) * dequant + out_w["l1_b"][ob]
         h1 = np.clip(y1[:15], 0, 1) ** 2
         h2 = np.clip(out_w["l2"][ob] @ h1 + out_w["l2_b"][ob], 0, 1) ** 2
         return float((y1[15] + out_w["l3_b"][ob] + h2 @ out_w["l3"][ob]) * SCALE)
@@ -253,12 +267,27 @@ def reference(net, fen):
     return tdiv(total * SCALE, QA * QB)
 
 
-def agrees(engine, ref):
-    """An integer reference must match exactly; a float one (CSNL, CSNH) must truncate to the engine's value,
-    or lie within 0.001 of an integer that the engine's float32 arithmetic may have reached instead."""
+def rounds(net):
+    """Whether the engine rounds this network's output to the nearest centipawn (CSNW) instead of truncating it."""
+    return isinstance(net[2], dict) and "l1_scale" in net[2]
+
+
+def expected(ref, nearest=False):
+    """The engine's integer for a reference: itself if an integer, else rounded half away from zero (nearest, as
+    std::lround) or truncated toward zero."""
+    if isinstance(ref, int):
+        return ref
+    return int(math.copysign(math.floor(abs(ref) + 0.5), ref)) if nearest else int(ref)
+
+
+def agrees(engine, ref, nearest=False):
+    """An integer reference must match exactly; a float one (the heads) must round or truncate to the engine's value,
+    or lie within 0.001 of the boundary that the engine's float32 arithmetic may have crossed instead."""
     if isinstance(ref, int):
         return engine == ref
-    return engine == int(ref) or (abs(ref - round(ref)) < 1e-3 and abs(engine - ref) < 1)
+    frac = abs(ref - math.trunc(ref))
+    near = abs(frac - 0.5) if nearest else min(frac, 1 - frac)
+    return engine == expected(ref, nearest) or (near < 1e-3 and abs(engine - ref) < 1 + 1e-3)
 
 
 def engine_evals(engine, net_path, fens):
@@ -301,11 +330,13 @@ def main():
     if evals is None:
         return 1
     refs = [reference(net, fen) for fen in fens]
-    bad = [(fen, e, r) for fen, e, r in zip(fens, evals, refs) if not agrees(e, r)]
+    nearest = rounds(net)
+    bad = [(fen, e, r) for fen, e, r in zip(fens, evals, refs) if not agrees(e, r, nearest)]
     print(f"{len(fens) - len(bad)}/{len(fens)} positions match")
     if isinstance(refs[0], float):
-        edge = [(fen, e, r) for fen, e, r in zip(fens, evals, refs) if e != int(r) and agrees(e, r)]
-        print(f"  {len(fens) - len(bad) - len(edge)} equal to the truncated reference, {len(edge)} at a rounding boundary")
+        edge = [(fen, e, r) for fen, e, r in zip(fens, evals, refs) if e != expected(r, nearest) and agrees(e, r, nearest)]
+        print(f"  {len(fens) - len(bad) - len(edge)} equal to the {'rounded' if nearest else 'truncated'} reference, "
+              f"{len(edge)} at a rounding boundary")
         for fen, e, r in edge[:3]:
             print(f"  boundary: {fen}: engine {e}, reference {r:.6f}")
     for fen, e, r in bad[:5]:
