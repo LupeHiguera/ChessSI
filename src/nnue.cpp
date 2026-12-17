@@ -14,6 +14,8 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 // `make EVALFILE=<net>` compiles that network into the binary as the default evaluation.
@@ -548,6 +550,31 @@ void threat_features(const Position& pos, ThreatList& list, bool decoderOrder = 
 // The threat stream's two halves, [0] from White's side: the bias plus the listed rows.
 void threat_accumulate(const ThreatList& list, int16_t (&buf)[2][MaxThreatHidden]) {
     const int ht = net.threatHidden;
+#if defined(__SSE2__) && !defined(__AVX2__)
+    // Without AVX2 every evaluation's threat sums are taken here, and the compiler does not vectorise the loops
+    // below: GCC 13 at -O3 unrolls the loop over the rows and jams the two copies of the loop inside it, then finds
+    // no vector form for the result and adds one value at a time. So the sums are written out for SSE2, 32 values
+    // at a time (a width is a multiple of 32): four registers from the bias through every row, stored once.
+    const int16_t* table = net.threatWeights.data();
+    for (int persp = 0; persp < 2; ++persp)
+        for (int lane = 0; lane < ht; lane += 32) {
+            const __m128i* bias = reinterpret_cast<const __m128i*>(net.threatBias.data() + lane);
+            __m128i s0 = _mm_loadu_si128(bias + 0), s1 = _mm_loadu_si128(bias + 1);
+            __m128i s2 = _mm_loadu_si128(bias + 2), s3 = _mm_loadu_si128(bias + 3);
+            for (int k = 0; k < list.count; ++k) {
+                const __m128i* row = reinterpret_cast<const __m128i*>(table + size_t(list.rows[persp][k]) * ht + lane);
+                s0 = _mm_add_epi16(s0, _mm_loadu_si128(row + 0));
+                s1 = _mm_add_epi16(s1, _mm_loadu_si128(row + 1));
+                s2 = _mm_add_epi16(s2, _mm_loadu_si128(row + 2));
+                s3 = _mm_add_epi16(s3, _mm_loadu_si128(row + 3));
+            }
+            __m128i* out = reinterpret_cast<__m128i*>(buf[persp] + lane);
+            _mm_storeu_si128(out + 0, s0);
+            _mm_storeu_si128(out + 1, s1);
+            _mm_storeu_si128(out + 2, s2);
+            _mm_storeu_si128(out + 3, s3);
+        }
+#else
     for (int persp = 0; persp < 2; ++persp) {
         int16_t* out = buf[persp];
         std::memcpy(out, net.threatBias.data(), size_t(ht) * sizeof(int16_t));
@@ -557,6 +584,7 @@ void threat_accumulate(const ThreatList& list, int16_t (&buf)[2][MaxThreatHidden
                 out[i] = int16_t(out[i] + row[i]);
         }
     }
+#endif
 }
 
 #if defined(__AVX2__)
