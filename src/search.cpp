@@ -127,6 +127,8 @@ struct FeatureRegistration {
 #define FEATURE(name) constexpr bool name = false;
 #endif
 
+FEATURE(Razor) // razoring: quiescence decides a shallow node whose eval is far below alpha
+constexpr int RazorMargin = 380; // per ply of depth, in raw eval units
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -600,6 +602,18 @@ struct Searcher {
             && (ttBound == BOUND_EXACT || (ttBound == BOUND_LOWER && ttScore > eval)
                 || (ttBound == BOUND_UPPER && ttScore < eval)))
             eval = ttScore;
+
+        // Razor: razoring (Stockfish, Obsidian, PlentyChess, Stormphrax). At a shallow null-window node
+        // whose eval is far below alpha, quiescence decides: when it cannot reach alpha either, its
+        // score is returned. Skipped with a quiet TT move, which quiescence would not try (Reckless).
+        if (Razor && !pvNode && !inCheck && !excludedMove && depth <= 3 && eval + RazorMargin * depth <= alpha
+            && !(ttMove != MOVE_NONE && is_quiet(ttMove))) {
+            int v = qsearch(alpha, alpha + 1, ply);
+            if (stopped)
+                return 0;
+            if (v <= alpha)
+                return v;
+        }
 
         // Reverse futility pruning: at shallow null-window nodes, a large
         // static advantage may make the remaining search unnecessary. The
