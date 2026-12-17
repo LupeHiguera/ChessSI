@@ -105,6 +105,29 @@ PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
 constexpr int DeeperMargin = 45;
 
+// Candidate ideas, each behind a switch. A normal build compiles every one out. `make MUX=1` turns
+// each into a UCI check option, off by default, so one test engine plays any combination; the
+// `features` command lists them.
+#ifdef MUX
+struct Feature {
+    const char* name;
+    bool* value;
+};
+std::vector<Feature>& features() {
+    static std::vector<Feature> list;
+    return list;
+}
+struct FeatureRegistration {
+    FeatureRegistration(const char* name, bool* value) { features().push_back({name, value}); }
+};
+#define FEATURE(name)  \
+    bool name = false; \
+    const FeatureRegistration featureRegistration##name(#name, &name);
+#else
+#define FEATURE(name) constexpr bool name = false;
+#endif
+
+
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
     int r[64][64] = {};
@@ -882,6 +905,24 @@ struct Searcher {
 };
 
 } // namespace
+
+#ifdef MUX
+std::string Search::feature_list(bool uci) {
+    std::ostringstream out;
+    for (const Feature& f : features())
+        out << (uci ? "option name " : "") << f.name << (uci ? " type check default false" : "") << "\n";
+    return out.str();
+}
+
+bool Search::feature_set(const std::string& name, bool value) {
+    for (const Feature& f : features())
+        if (name == f.name) {
+            *f.value = value;
+            return true;
+        }
+    return false;
+}
+#endif
 
 #ifdef TUNE
 std::string Search::tune_list(bool uci) {

@@ -135,6 +135,10 @@ void set_option(std::istringstream& is) {
                                     : "info string could not load network " + value);
     else if (name == "Threads" && !value.empty())
         Search::set_threads(std::clamp(std::stoi(value), 1, MaxThreads));
+#ifdef MUX
+    else if (Search::feature_set(name, value == "true")) {
+    }
+#endif
 #ifdef TUNE
     else if (!value.empty())
         Search::tune_set(name, std::stoi(value));
@@ -192,12 +196,19 @@ int UCI::loop(int argc, char* argv[]) {
 #ifdef TUNE
             std::cout << Search::tune_list(true);
 #endif
+#ifdef MUX
+            std::cout << Search::feature_list(true);
+#endif
             send("uciok");
         } else if (token == "isready")
             send("readyok");
 #ifdef TUNE
         else if (token == "tune")
             std::cout << Search::tune_list(false) << std::flush;
+#endif
+#ifdef MUX
+        else if (token == "features")
+            std::cout << Search::feature_list(false) << std::flush;
 #endif
         else if (token == "ucinewgame") {
             wait_for_search();
