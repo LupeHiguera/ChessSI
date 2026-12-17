@@ -339,12 +339,20 @@ struct Searcher {
     // The network's eval plus what correction history has learned for these pawns.
     int corrected_eval() {
         Color us = pos.side_to_move();
-        int nonPawn = nonPawnCorrHist[us][WHITE][nonpawn_index(pos, WHITE)]
-                    + nonPawnCorrHist[us][BLACK][nonpawn_index(pos, BLACK)];
-        int pieces = pieceCorrHist[us][0][piece_index(pos, KNIGHT, BISHOP)] * CorrMinor
-                   + pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)] * CorrMajor;
-        int correction = (corrHist[us][pawn_index(pos)] + nonPawn / 2 + pieces / 64) / 16;
-        return std::clamp(evaluate(pos) + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
+        // The five entries lie anywhere in 320 KB of tables and are seldom in the first-level
+        // cache: start loading them, evaluate, then read them.
+        const int16_t* pawn = &corrHist[us][pawn_index(pos)];
+        const int16_t* nonPawnWhite = &nonPawnCorrHist[us][WHITE][nonpawn_index(pos, WHITE)];
+        const int16_t* nonPawnBlack = &nonPawnCorrHist[us][BLACK][nonpawn_index(pos, BLACK)];
+        const int16_t* minor = &pieceCorrHist[us][0][piece_index(pos, KNIGHT, BISHOP)];
+        const int16_t* major = &pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)];
+        for (const int16_t* entry : {pawn, nonPawnWhite, nonPawnBlack, minor, major})
+            __builtin_prefetch(entry);
+        int raw = evaluate(pos);
+        int nonPawn = *nonPawnWhite + *nonPawnBlack;
+        int pieces = *minor * CorrMinor + *major * CorrMajor;
+        int correction = (*pawn + nonPawn / 2 + pieces / 64) / 16;
+        return std::clamp(raw + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
     }
 
     // Moves the entry toward the search result, more for deeper searches; the gravity term
