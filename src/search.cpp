@@ -132,6 +132,8 @@ constexpr int RazorMargin = 380; // per ply of depth, in raw eval units
 FEATURE(ProbCut) // a capture that holds a shallower search well above beta cuts the node
 constexpr int ProbCutMargin = 280;
 FEATURE(NmpGate) // null move only when the static eval is near or above beta, by a margin that falls with depth
+FEATURE(Hindsight) // a reduced move's node takes a ply back, or gives one more, once both static evals are known
+constexpr int HindsightMargin = 180;
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -234,6 +236,7 @@ struct Searcher {
     Move excluded[MAX_PLY + 1] = {};  // move a singular search leaves out at each ply
     int rootDepth = 0;
     int doubleExt[MAX_PLY + 2] = {};    // double extensions on the line to each ply
+    int reduction[MAX_PLY + 2] = {};    // late move reduction of the search that entered each ply
     Piece pieceStack[MAX_PLY + 1] = {}; // piece that played it
     int evalStack[MAX_PLY + 1] = {};    // static eval at each ply of the current line; -VALUE_INF in check
     int16_t (*contHist)[ContHistStride] = nullptr; // the main thread's points to mainContHist
@@ -597,6 +600,17 @@ struct Searcher {
             e = int16_t(h);
         }
 
+        // Hindsight (Stockfish, Stormphrax, PlentyChess, Reckless): the parent reduced the move into
+        // this node before either static eval was known. If the two evals say the move did not hurt
+        // the side that played it, a ply of the reduction comes back; if it clearly did, one more goes.
+        if (Hindsight && !inCheck && !root && !excludedMove && evalStack[ply - 1] != -VALUE_INF) {
+            int gain = staticEval + evalStack[ply - 1]; // what the move cost its mover, by static eval
+            if (reduction[ply] >= 3 && gain <= 0)
+                ++depth;
+            else if (reduction[ply] >= 2 && depth >= 2 && gain >= HindsightMargin)
+                --depth;
+        }
+
         // The TT score, where its bound allows, is a sharper estimate than the static eval: an exact
         // score, a lower bound above it or an upper bound below it replaces it for reverse futility and
         // null-move pruning (as in Stockfish and most engines). Improving still uses the static eval.
@@ -642,6 +656,7 @@ struct Searcher {
             && eval >= beta && (!NmpGate || staticEval >= beta - 31 * depth + 292)) {
             int R = NmpBase + depth / NmpDepthDiv + std::min((eval - beta) / NmpEvalDiv, NmpEvalMax);
             moveStack[ply] = MOVE_NONE;
+            reduction[ply + 1] = 0;
             pos.do_null_move();
             int score = -search(-beta, -beta + 1, depth - 1 - R, ply + 1);
             pos.undo_null_move();
@@ -682,6 +697,7 @@ struct Searcher {
                 moveStack[ply] = m;
                 pieceStack[ply] = moved;
                 doubleExt[ply + 1] = doubleExt[ply];
+                reduction[ply + 1] = 0;
                 int v = -qsearch(-probcutBeta, -probcutBeta + 1, ply + 1);
                 if (v >= probcutBeta)
                     v = -search(-probcutBeta, -probcutBeta + 1, depth - 4, ply + 1);
@@ -772,6 +788,7 @@ struct Searcher {
 
             int newDepth = depth - 1 + extension;
             doubleExt[ply + 1] = doubleExt[ply] + (extension == 2);
+            reduction[ply + 1] = 0;
             int score;
             if (legalMoves == 1)
                 score = -search(-beta, -alpha, newDepth, ply + 1);
@@ -792,7 +809,9 @@ struct Searcher {
                     r -= qh / 8192;
                     r = std::clamp(r, 0, depth - 2);
                 }
+                reduction[ply + 1] = r;
                 score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
+                reduction[ply + 1] = 0;
                 // The reduced search beat alpha: re-search at full depth, a ply deeper when it beat the
                 // best score by a wide margin, a ply shallower when it barely did (Stockfish).
                 if (score > alpha && r > 0) {
