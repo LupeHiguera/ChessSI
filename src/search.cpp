@@ -129,6 +129,8 @@ struct FeatureRegistration {
 
 FEATURE(Razor) // razoring: quiescence decides a shallow node whose eval is far below alpha
 constexpr int RazorMargin = 380; // per ply of depth, in raw eval units
+FEATURE(ProbCut) // a capture that holds a shallower search well above beta cuts the node
+constexpr int ProbCutMargin = 280;
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -652,6 +654,43 @@ struct Searcher {
         // none and the verification depth must stay as the caller set it.
         if (!root && !excludedMove && depth >= IirDepth && ttMove == MOVE_NONE)
             --depth;
+
+        // ProbCut (Stockfish, Obsidian, PlentyChess, Stormphrax): a capture that wins enough by SEE and
+        // holds a null-window search four plies shallower at beta + ProbCutMargin will almost surely
+        // beat beta at full depth. Quiescence screens each capture first. Not tried when the TT
+        // already says the score is below that bound.
+        if (ProbCut && !pvNode && !inCheck && !excludedMove && depth >= 5 && std::abs(beta) < VALUE_MATE_IN_MAX_PLY
+            && !(ttDepth >= depth - 3 && ttScore < beta + ProbCutMargin)) {
+            int probcutBeta = beta + ProbCutMargin;
+            int seeThreshold = (probcutBeta - staticEval) * 3 / 10; // raw eval units to SEE units (337 to 100)
+            MoveList noisy;
+            generate(pos, noisy, NOISY_MOVES);
+            int noisyScores[256 + ScorePad];
+            score_moves(noisy, noisyScores, MOVE_NONE, -1);
+            for (int i = 0; i < noisy.size; ++i) {
+                Move m = pick_move(noisy, noisyScores, i);
+                if (!see_ge(m, seeThreshold))
+                    continue;
+                Piece moved = pos.piece_on(from_sq(m));
+                if (!pos.do_move(m)) {
+                    pos.undo_move(m);
+                    continue;
+                }
+                moveStack[ply] = m;
+                pieceStack[ply] = moved;
+                doubleExt[ply + 1] = doubleExt[ply];
+                int v = -qsearch(-probcutBeta, -probcutBeta + 1, ply + 1);
+                if (v >= probcutBeta)
+                    v = -search(-probcutBeta, -probcutBeta + 1, depth - 4, ply + 1);
+                pos.undo_move(m);
+                if (stopped)
+                    return 0;
+                if (v >= probcutBeta) {
+                    TT.store(pos.key(), m, score_to_tt(v, ply), depth - 3, BOUND_LOWER);
+                    return v;
+                }
+            }
+        }
 
         MoveList list;
         generate(pos, list, ALL_MOVES);
