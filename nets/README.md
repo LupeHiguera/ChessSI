@@ -17,6 +17,18 @@ Against net42 in the same binary (`653f4317`, main before the search changes of 
 
 This is less than net42 gained from a similar amount of new data. All of the new data is labelled by net40, an older network than the one being trained. From 2026-12-15 the GPUs label new games with the default network instead.
 
+### Tested against net43, not adopted
+
+These networks replace net43's linear output with a multi-layer head: CSNL's 16 → 32 → 1 head per output bucket, which takes the pairwise products of the accumulator. None is in the repository. Each played net43, both loaded by code from `claude/deep-head`, with one thread and 64 MB hash, 13 games at once on PC1 WSL cores 0-13. A match at equal nodes (150,000 a move) measures the evaluation without its speed cost, so it is not a strength claim. The rows are in [Ideas](../docs/IDEAS.md).
+
+- **net44h-csnh-k12-h1024-ht128-ep24-cur.nnue** (CSNH: the head also takes the threat stream's products). Net43's data, two stages and seed 43, with `--mlp` added to the architecture flags, on `nnue/fast_streaming/train.py` of `claude/deep-head` `9075b9c0`. Validation 0.00709 with EMA (net43: 0.00729). SHA-256 `3ba92d4779b62ef608a21e8786f03fd4ba868cf86d14ffc154b81429ad07ecac`. It runs at 0.81 of net43's speed. Lost at 40+0.4: −14.46 ± 10.53 over 1,058 games (H0). Won at equal nodes: +17.73 ± 10.33 over 1,334 games (H1). Not adopted.
+- **net44h-q2.nnue** (CSNW). Net44h's EMA weights re-exported with int16 first-layer head weights (`5db7c1ba`). The engine's error from the float model falls from 12.8 cp to 1.42 cp on average. SHA-256 `8c60dfdce0e29f0338d04e8e6e12c6f152a0303dd9d7a4a2e721461cc399830a`. It ran at 0.70 of net43's speed with that code. At equal nodes: +9.73 ± 7.07 over 2,930 games (H1). Not adopted.
+- **net44q-csnh-k12-h1024-ht128-qat.nnue**. Net44h fine-tuned for 4 epochs on its second-stage shards (g17s onward, g28s and g28bs) with `--qat --act-l1 0.005 --lr 0.0001 --ema 0.999 --init-pt <net44h>.pt --init-ema` on the trainer of `07d4d072`: quantisation-aware training of the int8 head and an activation penalty. Validation 0.00715 with EMA. Active 4-value blocks 0.405 (net44h 0.484). It runs at 0.82 to 0.84 of net43's speed. SHA-256 `8ea2f36b0f36725a8403daebe427bcddbd45ea10e6d72ae6c8783211a8de8bb1`. At equal nodes: +17.51 ± 10.27 over 1,390 games (H1). Not adopted.
+- **net44r-csnh-k12-h1024-ht128-qat.nnue**. The same fine-tune with `--act-l1 0.03`. Validation 0.00719 with EMA. Active 4-value blocks 0.243, but 0.82 to 0.86 of net43's speed. SHA-256 `dfd5970fdbc8a5a178453a172330b314af73ea9ab7df99575ef1f66c395e1ff1`. At equal nodes: +5.10 ± 5.04 at the 6,000-game cap (LLR 1.93). Not adopted.
+- **net44l-csnl-k12-h1024-ep24-cur.nnue** (CSNL: the head without the threat stream). Net44h's commands without `--threat-hidden`. Validation 0.00728 with EMA. SHA-256 `b75924438d2b1ef04987cfbe7ea73977179724594772ba718426805d1a535a12`. Lost at equal nodes: −19.12 ± 13.13 over 964 games (H0). Stopped at 40+0.4 after 608 games at −4.57 ± 13.35. Not adopted.
+
+A timing build of `07d4d072` (bench 14, medians of three runs) put one evaluation at 355 ns for net43, 577 for net44h, 574 for net44q, 545 for net44r and 390 for net44l. The head evaluates better at equal nodes, but at this network size its cost loses at 40+0.4, so it is shelved.
+
 ## net42-csnt-k12-h1024-ht128-ep24-cur.nnue
 
 Net42 retains the net41 architecture. The December 8 training run appended ChessSI self-play shards g23s and g28s and changed the seed to 42. The wide stage used 4,736,363,338 training positions and the recent stage used 1,989,081,047. The final EMA validation loss was 0.00731. The SHA-256 of the export is `dc0818877f335b1581c34e8578be0c0a824533132ed0c58bb5a1d59308c8d9a5`.
