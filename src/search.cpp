@@ -143,6 +143,7 @@ constexpr int CaptHistVictim = 16; // the victim's PieceValue counts this many t
 FEATURE(ThreatHist) // butterfly history also indexed by whether the from and to squares are attacked
 FEATURE(CheckBonus) // quiet moves that check directly and do not lose material are ordered earlier
 constexpr int CheckBonusValue = 4096; // beside a quiet score within +/-49,152
+FEATURE(AspWindow) // aspiration: narrower start, beta pulled down on a fail low, shallower after a fail high
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -1010,23 +1011,34 @@ struct Searcher {
     // around the last score and widen whichever side fails until the score
     // lands inside it.
     int search_root(int depth, int prevScore) {
-        int delta = AspDelta;
+        // AspWindow (Obsidian, Stockfish, PlentyChess, Stormphrax, Reckless): the first window is
+        // narrower and widens with the size of the score; a fail low also brings beta down to the
+        // middle of the window; after a fail high the next try is a ply shallower, three at most,
+        // and a score inside the window at that depth ends the iteration; the window grows by half
+        // each time instead of doubling.
+        int delta = AspWindow ? 12 + int(int64_t(prevScore) * prevScore / 26000) : AspDelta;
         int alpha = -VALUE_INF, beta = VALUE_INF;
         if (depth >= 4) {
             alpha = std::max(prevScore - delta, -VALUE_INF);
             beta = std::min(prevScore + delta, int(VALUE_INF));
         }
+        int failHighs = 0;
         while (true) {
-            int score = search(alpha, beta, depth, 0);
+            int score = search(alpha, beta, AspWindow ? std::max(1, depth - failHighs) : depth, 0);
             if (stopped)
                 return score;
-            if (score <= alpha)
+            if (score <= alpha) {
+                if (AspWindow) {
+                    beta = (alpha + beta) / 2;
+                    failHighs = 0;
+                }
                 alpha = std::max(score - delta, -VALUE_INF);
-            else if (score >= beta)
+            } else if (score >= beta) {
                 beta = std::min(score + delta, int(VALUE_INF));
-            else
+                failHighs = std::min(failHighs + 1, 3);
+            } else
                 return score;
-            delta *= 2;
+            delta = AspWindow ? delta + delta / 2 : delta * 2;
         }
     }
 
