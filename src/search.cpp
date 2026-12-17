@@ -140,6 +140,7 @@ FEATURE(LmrMiss) // after a reduced search here was contradicted at full depth, 
 FEATURE(CaptHist) // capture history: captures ordered by victim value plus a learned [piece][to][victim] score
 constexpr int CaptHistLimit = 10692;
 constexpr int CaptHistVictim = 16; // the victim's PieceValue counts this many times beside an entry within the limit
+FEATURE(ThreatHist) // butterfly history also indexed by whether the from and to squares are attacked
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -235,7 +236,10 @@ struct Searcher {
     Move pv[MAX_PLY + 1][MAX_PLY + 1];
     int pvLength[MAX_PLY + 1];
     Move killers[MAX_PLY + 1][2] = {};
-    int16_t history[2][64][64] = {}; // [side to move][from][to], quiet moves only
+    // [side to move][from attacked][to attacked][from][to], quiet moves only. The two middle indices
+    // are 0 unless ThreatHist is on.
+    int16_t history[2][2][2][64][64] = {};
+    Bitboard threatStack[MAX_PLY + 1] = {}; // ThreatHist: squares the side not to move attacks, at each ply
     int16_t ownCorrHist[2][CorrHistSize] = {};
     int16_t (*corrHist)[CorrHistSize] = ownCorrHist; // the main thread's points to mainCorrHist
     int16_t ownNonPawnCorrHist[2][2][CorrHistSize] = {};
@@ -294,6 +298,29 @@ struct Searcher {
 
     bool is_capture(Move m) const { return pos.piece_on(to_sq(m)) != NO_PIECE || move_type(m) == EN_PASSANT; }
 
+    // The butterfly-history entry of quiet move m by side c. ThreatHist (Berserk, PlentyChess,
+    // Stormphrax, Reckless, Stockfish): a move out of an attack, or into one, keeps its own record;
+    // `threats` is what the opponent attacked in the position where m was played.
+    int16_t& hist_entry(Color c, Move m, Bitboard threats) {
+        bool fromAttacked = ThreatHist && (threats & square_bb(from_sq(m)));
+        bool toAttacked = ThreatHist && (threats & square_bb(to_sq(m)));
+        return history[c][fromAttacked][toAttacked][from_sq(m)][to_sq(m)];
+    }
+
+    // Every square a piece of colour c attacks.
+    Bitboard attacks_by(Color c) const {
+        Bitboard occ = pos.pieces(), pawns = pos.pieces(c, PAWN);
+        Bitboard a = c == WHITE ? ((pawns & ~FILE_A) << 7) | ((pawns & ~FILE_H) << 9)
+                                : ((pawns & ~FILE_A) >> 9) | ((pawns & ~FILE_H) >> 7);
+        for (Bitboard b = pos.pieces(c, KNIGHT); b;)
+            a |= KnightAttacks[pop_lsb(b)];
+        for (Bitboard b = pos.pieces(c, BISHOP) | pos.pieces(c, QUEEN); b;)
+            a |= bishop_attacks(pop_lsb(b), occ);
+        for (Bitboard b = pos.pieces(c, ROOK) | pos.pieces(c, QUEEN); b;)
+            a |= rook_attacks(pop_lsb(b), occ);
+        return a | KingAttacks[pos.king_square(c)];
+    }
+
     // CaptHist: the entry for capture m, read before the move is made. En passant is a pawn capture.
     int16_t& capt_entry(Move m) {
         Piece victim = pos.piece_on(to_sq(m));
@@ -351,7 +378,7 @@ struct Searcher {
             else if (ply >= 0 && m == killers[ply][1])
                 scores[i] = 70'000;
             else if (ply >= 0) {
-                scores[i] = history[pos.side_to_move()][from_sq(m)][to_sq(m)];
+                scores[i] = hist_entry(pos.side_to_move(), m, threatStack[ply]);
                 for (int back = 1; back <= 2; ++back)
                     if (const int16_t* c = cont_entry(ply, back, pos.piece_on(from_sq(m)), to_sq(m)))
                         scores[i] += *c;
@@ -382,7 +409,7 @@ struct Searcher {
     }
 
     void update_history(int ply, Move m, int bonus) {
-        int16_t& e = history[pos.side_to_move()][from_sq(m)][to_sq(m)];
+        int16_t& e = hist_entry(pos.side_to_move(), m, threatStack[ply]);
         int h = e;
         gravity(h, bonus);
         e = int16_t(h);
@@ -621,7 +648,7 @@ struct Searcher {
             && evalStack[ply - 1] != -VALUE_INF && pos.captured_piece() == NO_PIECE
             && move_type(moveStack[ply - 1]) != PROMOTION) {
             Move prev = moveStack[ply - 1];
-            int16_t& e = history[~pos.side_to_move()][from_sq(prev)][to_sq(prev)];
+            int16_t& e = hist_entry(~pos.side_to_move(), prev, threatStack[ply - 1]);
             int h = e;
             gravity(h, std::clamp(-23 * (evalStack[ply - 1] + staticEval), -4300, 3200) + 1400);
             e = int16_t(h);
@@ -738,6 +765,8 @@ struct Searcher {
             }
         }
 
+        if (ThreatHist) // before any move here is scored, searched or credited from a child
+            threatStack[ply] = attacks_by(~us);
         MoveList list;
         generate(pos, list, ALL_MOVES);
         int scores[256 + ScorePad];
@@ -844,7 +873,7 @@ struct Searcher {
                     // have been unreliable, so later quiet moves get a ply less.
                     if (LmrMiss && lmrContradicted)
                         --r;
-                    int qh = history[us][from_sq(m)][to_sq(m)];
+                    int qh = hist_entry(us, m, threatStack[ply]);
                     for (int back : {1, 2})
                         if (const int16_t* c = cont_entry(ply, back, moved, to_sq(m)))
                             qh += *c;
@@ -944,7 +973,7 @@ struct Searcher {
                 && move_type(moveStack[ply - 1]) != PROMOTION) {
                 Move prev = moveStack[ply - 1];
                 int bonus = std::min(HistMul * depth - HistOff, HistMax);
-                int16_t* entries[3] = {&history[~us][from_sq(prev)][to_sq(prev)],
+                int16_t* entries[3] = {&hist_entry(~us, prev, threatStack[ply - 1]),
                                        cont_entry(ply - 1, 1, pieceStack[ply - 1], to_sq(prev)),
                                        cont_entry(ply - 1, 2, pieceStack[ply - 1], to_sq(prev))};
                 for (int16_t* e : entries)
