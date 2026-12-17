@@ -315,6 +315,24 @@ NNUE track (each is a trainer or data change, measured by an SPRT of the resulti
   under WSL2 (the host still maps the guest in small pages), and on Windows large pages need a
   privilege most testers don't grant; static eval stored in the TT, which could skip only 6.1% of
   bench evaluations (qsearch makes up half of them and never probes the TT).
+- Measured, not pursued (2026-12-17, Claude Fable 5.2: the third speed pass, on the accumulator update
+  and the last stage of the evaluation with net43; nodes unchanged in every build). The update is
+  already one pass over memory and rebuilds come from the king-bucket cache, so its cost is fetching
+  rows: Cachegrind puts 146 of a node's 254 first-level misses there, and a serialised timer read 547
+  ticks for a quiet move's update against 263 when it was repeated at once on an idle machine (1,237
+  against 349 on a busy one), and 1,545 for an update with a rebuilt half (9.7% of updates: each of
+  files a-d on ranks 1 and 2 is its own king bucket, so every king step there rebuilds). Tried and
+  dropped, as nodes per CPU second against the parent in 0.1 s slices on an idle machine: a lazy
+  accumulator again, 0.91 (quartiles 0.90-0.93): the update in `do_move` is what covers the wait for
+  the TT bucket (the probe went from 1.6% of profile samples to 7.3%); taking the TT prefetch out of
+  `do_move` costs as much (0.89), and with it out of both builds lazy and eager are level (1.00).
+  Evaluations kept by position key: 29% of bench 14's evaluations repeat within a 65,536-entry table
+  and 17% within 8,192 (21% and 12% in a game-like run of 300,000-node searches), but they are the
+  cache-warm ones and the probe is one more cold line: 1.01 (0.99-1.03) with 8,192 entries, 0.96 in a
+  screen on a busy core; with the accumulators of kept positions left until asked for, 1.02
+  (1.00-1.04), and 0.99 with the shared cache under pressure. The update's rows prefetched at its
+  start: 0.99 (0.96-1.01). Two builds of one source read 1.00 (0.98-1.02). Kept: the leaf with SSE2
+  for builds without AVX2, 1.77 times the speed there (`claude/acc-speed`).
 - Datagen records the static eval before each search as a fourth field (`claude/datagen-eval`):
   same games with the same seed, and the trainer reads old and new files alike. Several queued ideas
   need it, so PC 2's first generation should use it.
