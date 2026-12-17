@@ -131,6 +131,7 @@ FEATURE(Razor) // razoring: quiescence decides a shallow node whose eval is far 
 constexpr int RazorMargin = 380; // per ply of depth, in raw eval units
 FEATURE(ProbCut) // a capture that holds a shallower search well above beta cuts the node
 constexpr int ProbCutMargin = 280;
+FEATURE(NmpGate) // null move only when the static eval is near or above beta, by a margin that falls with depth
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -635,8 +636,10 @@ struct Searcher {
         // above beta, the more the null-move search is reduced (up to 3 plies).
         Color us = pos.side_to_move();
         bool hasPieces = pos.pieces(us) & ~pos.pieces(PAWN) & ~pos.pieces(KING);
+        // NmpGate (Obsidian, Stockfish, Alexandria): also require the static eval itself, not only the
+        // TT-sharpened one, to be within a margin of beta that shrinks as depth grows.
         if (!pvNode && !inCheck && !root && !excludedMove && depth >= 3 && hasPieces && moveStack[ply - 1] != MOVE_NONE
-            && eval >= beta) {
+            && eval >= beta && (!NmpGate || staticEval >= beta - 31 * depth + 292)) {
             int R = NmpBase + depth / NmpDepthDiv + std::min((eval - beta) / NmpEvalDiv, NmpEvalMax);
             moveStack[ply] = MOVE_NONE;
             pos.do_null_move();
