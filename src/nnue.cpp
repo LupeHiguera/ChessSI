@@ -932,6 +932,55 @@ int NNUE::evaluate(const Position& pos) {
             ++checkedThreats;
         }
 #endif
+#elif defined(__SSE2__)
+        // Without AVX2 the compiler does not vectorise the generic loops below: every clamp becomes conditional jumps
+        // on the data, about 150 mispredicted branches an evaluation. Here the same sums are taken eight pairs at a
+        // time, as the AVX2 code above takes them sixteen at a time: x0 * w fits int16, and pmaddwd adds its products
+        // with x1 two by two into int32. A block of 128 pairs stays inside int32 (at most 128 * 255 * 128 * 255).
+        const __m128i lo = _mm_setzero_si128(), hi = _mm_set1_epi16(QA);
+        auto pw_term = [&](const int16_t* x0, const int16_t* x1, const int16_t* w, int i, __m128i acc) {
+            const __m128i v0 = _mm_min_epi16(_mm_max_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x0 + i)), lo), hi);
+            const __m128i v1 = _mm_min_epi16(_mm_max_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x1 + i)), lo), hi);
+            const __m128i vw = _mm_mullo_epi16(v0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i)));
+            return _mm_add_epi32(acc, _mm_madd_epi16(vw, v1));
+        };
+        // The sum of clamp(x0[i]) * clamp(x1[i]) * w[i] over i < pairs. Half a loaded width is a multiple of 8.
+        auto pw_sum = [&](const int16_t* x0, const int16_t* x1, const int16_t* w, int pairs) {
+            int64_t total = 0;
+            for (int b = 0; b < pairs; b += 128) {
+                __m128i a0 = _mm_setzero_si128(), a1 = a0, a2 = a0, a3 = a0;
+                int i = b;
+                const int end = std::min(pairs, b + 128);
+                for (; i + 32 <= end; i += 32) {
+                    a0 = pw_term(x0, x1, w, i, a0);
+                    a1 = pw_term(x0, x1, w, i + 8, a1);
+                    a2 = pw_term(x0, x1, w, i + 16, a2);
+                    a3 = pw_term(x0, x1, w, i + 24, a3);
+                }
+                for (; i < end; i += 8)
+                    a0 = pw_term(x0, x1, w, i, a0);
+                __m128i s = _mm_add_epi32(_mm_add_epi32(a0, a1), _mm_add_epi32(a2, a3));
+                s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+                s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+                total += _mm_cvtsi128_si32(s);
+            }
+            return total;
+        };
+        alignas(32) int16_t threatBuf[2][MaxThreatHidden];
+        if (ht > 0) {
+            ThreatList threats;
+            threat_features(pos, threats);
+            threat_accumulate(threats, threatBuf);
+        }
+        for (int half = 0; half < 2; ++half) {
+            const int16_t* w = owBase + size_t(half) * halfTotal;
+            sum += pw_sum(halves[half], halves[half] + halfH, w, halfH);
+            // Each half's threat weights follow its own; the side to move has the first half.
+            if (ht > 0) {
+                const int16_t* tx = threatBuf[(stm == WHITE) == (half == 0) ? 0 : 1];
+                sum += pw_sum(tx, tx + halfHt, w + halfH, halfHt);
+            }
+        }
 #else
         alignas(32) int16_t threatBuf[2][MaxThreatHidden];
         const int16_t* tHalves[2] = {nullptr, nullptr};
