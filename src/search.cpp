@@ -144,6 +144,7 @@ FEATURE(ThreatHist) // butterfly history also indexed by whether the from and to
 FEATURE(CheckBonus) // quiet moves that check directly and do not lose material are ordered earlier
 constexpr int CheckBonusValue = 4096; // beside a quiet score within +/-49,152
 FEATURE(AspWindow) // aspiration: narrower start, beta pulled down on a fail low, shallower after a fail high
+FEATURE(EvalCorr) // a correction-history table keyed by the network's own output
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -174,6 +175,15 @@ int16_t mainNonPawnCorrHist[2][2][CorrHistSize]; // [side to move][keyed colour]
 // Minor-piece and major-piece correction history (Stockfish, Reckless, PlentyChess): the same idea
 // keyed by where both sides' knights, bishops and kings stand, and by their rooks, queens and kings.
 int16_t mainPieceCorrHist[2][2][CorrHistSize]; // [side to move][minor, major][hash]
+// EvalCorr: the same idea keyed by the uncorrected eval itself, in buckets of 32 raw units (about
+// 10 cp) from -4,096 to +4,095, the ends taking everything beyond. It learns how far the search
+// moves an eval of that size in this game: the project's 2026-10-24 measurement found the eval's
+// own value explains more of (search score - static eval) than the pawn key does.
+constexpr int EvalCorrBuckets = 256;
+int16_t mainEvalCorrHist[2][EvalCorrBuckets]; // [side to move][eval bucket]
+int eval_bucket(int raw) {
+    return std::clamp((raw + 4096) >> 5, 0, EvalCorrBuckets - 1);
+}
 
 // Continuation history: how a quiet move fared immediately after the move one ply back and the move
 // two plies back. Both distances share one table, indexed
@@ -249,6 +259,8 @@ struct Searcher {
     int16_t (*nonPawnCorrHist)[2][CorrHistSize] = ownNonPawnCorrHist; // main thread: mainNonPawnCorrHist
     int16_t ownPieceCorrHist[2][2][CorrHistSize] = {};
     int16_t (*pieceCorrHist)[2][CorrHistSize] = ownPieceCorrHist; // main thread: mainPieceCorrHist
+    int16_t ownEvalCorrHist[2][EvalCorrBuckets] = {};
+    int16_t (*evalCorrHist)[EvalCorrBuckets] = ownEvalCorrHist; // main thread: mainEvalCorrHist
     Move moveStack[MAX_PLY + 1] = {}; // move played at each ply; MOVE_NONE = null move
     Move excluded[MAX_PLY + 1] = {};  // move a singular search leaves out at each ply
     int rootDepth = 0;
@@ -441,19 +453,24 @@ struct Searcher {
     }
 
     // The network's eval plus what correction history has learned for these pawns.
-    int corrected_eval() {
+    // rawOut, if given, receives the network's eval before any correction (EvalCorr's key).
+    int corrected_eval(int* rawOut = nullptr) {
         Color us = pos.side_to_move();
         int nonPawn = nonPawnCorrHist[us][WHITE][nonpawn_index(pos, WHITE)]
                     + nonPawnCorrHist[us][BLACK][nonpawn_index(pos, BLACK)];
         int pieces = pieceCorrHist[us][0][piece_index(pos, KNIGHT, BISHOP)] * CorrMinor
                    + pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)] * CorrMajor;
-        int correction = (corrHist[us][pawn_index(pos)] + nonPawn / 2 + pieces / 64) / 16;
-        return std::clamp(evaluate(pos) + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
+        int raw = evaluate(pos);
+        if (rawOut)
+            *rawOut = raw;
+        int byEval = EvalCorr ? evalCorrHist[us][eval_bucket(raw)] : 0; // the pawn table's weight
+        int correction = (corrHist[us][pawn_index(pos)] + nonPawn / 2 + pieces / 64 + byEval) / 16;
+        return std::clamp(raw + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
     }
 
     // Moves the entry toward the search result, more for deeper searches; the gravity term
     // keeps it within +/-CorrHistLimit.
-    void update_corrhist(int diff, int depth) {
+    void update_corrhist(int diff, int depth, int raw) {
         int16_t& e = corrHist[pos.side_to_move()][pawn_index(pos)];
         int bonus = std::clamp(diff * depth / 4, -CorrHistLimit / 4, CorrHistLimit / 4);
         e = int16_t(e + bonus - e * std::abs(bonus) / CorrHistLimit);
@@ -464,6 +481,10 @@ struct Searcher {
         for (int16_t* p : {&pieceCorrHist[pos.side_to_move()][0][piece_index(pos, KNIGHT, BISHOP)],
                            &pieceCorrHist[pos.side_to_move()][1][piece_index(pos, ROOK, QUEEN)]})
             *p = int16_t(*p + bonus - *p * std::abs(bonus) / CorrHistLimit);
+        if (EvalCorr) {
+            int16_t& v = evalCorrHist[pos.side_to_move()][eval_bucket(raw)];
+            v = int16_t(v + bonus - v * std::abs(bonus) / CorrHistLimit);
+        }
     }
 
     bool see_pinned(Color side, Square from, Square to, Bitboard occ, Bitboard bishops, Bitboard rooks) const {
@@ -649,7 +670,8 @@ struct Searcher {
                 return ttScore;
         }
 
-        int staticEval = inCheck ? -VALUE_INF : corrected_eval();
+        int rawEval = 0;
+        int staticEval = inCheck ? -VALUE_INF : corrected_eval(&rawEval);
         evalStack[ply] = staticEval;
         // Improving: the static eval is above the one at our previous move (two plies back, or four
         // when that node was in check; true when neither is known), as in Stockfish.
@@ -985,7 +1007,7 @@ struct Searcher {
             // check, no capture as the best move, and a bound that points away from the eval.
             if (!inCheck && (bestMove == MOVE_NONE || is_quiet(bestMove)) && std::abs(best) < VALUE_MATE_IN_MAX_PLY
                 && !(bound == BOUND_LOWER && best <= staticEval) && !(bound == BOUND_UPPER && best >= staticEval))
-                update_corrhist(best - staticEval, depth);
+                update_corrhist(best - staticEval, depth, rawEval);
             // Fail low: the opponent's quiet move into this node refuted every move here, so it gets
             // the bonus of a quiet beta cutoff (Stockfish, Obsidian).
             if (bound == BOUND_UPPER && !root && moveStack[ply - 1] != MOVE_NONE && pos.captured_piece() == NO_PIECE
@@ -1155,6 +1177,7 @@ void Search::clear() {
     std::fill(&mainCorrHist[0][0], &mainCorrHist[0][0] + 2 * CorrHistSize, 0);
     std::fill(&mainNonPawnCorrHist[0][0][0], &mainNonPawnCorrHist[0][0][0] + 4 * CorrHistSize, 0);
     std::fill(&mainPieceCorrHist[0][0][0], &mainPieceCorrHist[0][0][0] + 4 * CorrHistSize, 0);
+    std::fill(&mainEvalCorrHist[0][0], &mainEvalCorrHist[0][0] + 2 * EvalCorrBuckets, 0);
 }
 
 void Search::set_threads(int n) {
@@ -1172,6 +1195,7 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
     s.corrHist = mainCorrHist;
     s.nonPawnCorrHist = mainNonPawnCorrHist;
     s.pieceCorrHist = mainPieceCorrHist;
+    s.evalCorrHist = mainEvalCorrHist;
     s.set_time_limits();
     SearchResult result;
     int maxDepth = std::min(limits.depth, MAX_PLY - 1);
