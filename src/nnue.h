@@ -8,6 +8,10 @@
 
 #include "types.h"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 class Position;
 
 // NNUE evaluation, trained by nnue/train.py: (768 -> H) x 2 perspectives -> SCReLU -> 1.
@@ -25,14 +29,33 @@ class Position;
 namespace NNUE {
 
 // Network tables and accumulators start on a cache line, so no 32-byte load or store of them spans two lines.
+// A table of 2 MB or more (the feature transformer's weights) starts on a 2 MB boundary instead and, on Linux,
+// asks for transparent huge pages: one TLB entry then covers 2 MB of its rows instead of 4 KB.
 template <typename T>
 struct CacheLineAllocator {
     using value_type = T;
+    static constexpr std::size_t HugePage = std::size_t(2) << 20;
     CacheLineAllocator() = default;
     template <typename U>
     CacheLineAllocator(const CacheLineAllocator<U>&) {}
-    T* allocate(std::size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
-    void deallocate(T* p, std::size_t) { ::operator delete(p, std::align_val_t(64)); }
+    static std::align_val_t alignment(std::size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (bytes >= HugePage)
+            return std::align_val_t(HugePage);
+#endif
+        (void)bytes;
+        return std::align_val_t(64);
+    }
+    T* allocate(std::size_t n) {
+        const std::size_t bytes = n * sizeof(T);
+        void* p = ::operator new(bytes, alignment(bytes));
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (bytes >= HugePage)
+            madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, std::size_t n) { ::operator delete(p, alignment(n * sizeof(T))); }
     template <typename U>
     bool operator==(const CacheLineAllocator<U>&) const { return true; }
 };
