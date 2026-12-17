@@ -103,6 +103,7 @@ PARAM(LmrMoves, 4, 1, 10)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
+constexpr int DeeperMargin = 45;
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -713,8 +714,13 @@ struct Searcher {
                     r = std::clamp(r, 0, depth - 2);
                 }
                 score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
-                if (score > alpha && r > 0)
-                    score = -search(-alpha - 1, -alpha, newDepth, ply + 1);
+                // The reduced search beat alpha: re-search at full depth, a ply deeper when it beat the
+                // best score by a wide margin, a ply shallower when it barely did (Stockfish).
+                if (score > alpha && r > 0) {
+                    int reDepth = newDepth + (score > best + DeeperMargin + 2 * newDepth) - (score < best + newDepth);
+                    if (reDepth > newDepth - r)
+                        score = -search(-alpha - 1, -alpha, reDepth, ply + 1);
+                }
                 if (score > alpha && score < beta)
                     score = -search(-beta, -alpha, newDepth, ply + 1);
             }
