@@ -141,6 +141,8 @@ FEATURE(CaptHist) // capture history: captures ordered by victim value plus a le
 constexpr int CaptHistLimit = 10692;
 constexpr int CaptHistVictim = 16; // the victim's PieceValue counts this many times beside an entry within the limit
 FEATURE(ThreatHist) // butterfly history also indexed by whether the from and to squares are attacked
+FEATURE(CheckBonus) // quiet moves that check directly and do not lose material are ordered earlier
+constexpr int CheckBonusValue = 4096; // beside a quiet score within +/-49,152
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -353,6 +355,17 @@ struct Searcher {
 
     // Assigns each move an ordering score, best first.
     void score_moves(MoveList& list, int* scores, Move ttMove, int ply) {
+        // CheckBonus: the squares from which each piece type would check the enemy king directly.
+        Bitboard checkSquares[6] = {};
+        if (CheckBonus && ply >= 0) {
+            Color them = ~pos.side_to_move();
+            Square ksq = pos.king_square(them);
+            checkSquares[PAWN] = PawnAttacks[them][ksq];
+            checkSquares[KNIGHT] = KnightAttacks[ksq];
+            checkSquares[BISHOP] = bishop_attacks(ksq, pos.pieces());
+            checkSquares[ROOK] = rook_attacks(ksq, pos.pieces());
+            checkSquares[QUEEN] = checkSquares[BISHOP] | checkSquares[ROOK];
+        }
         for (int i = 0; i < list.size; ++i) {
             Move m = list.moves[i];
             if (m == ttMove)
@@ -382,6 +395,11 @@ struct Searcher {
                 for (int back = 1; back <= 2; ++back)
                     if (const int16_t* c = cont_entry(ply, back, pos.piece_on(from_sq(m)), to_sq(m)))
                         scores[i] += *c;
+                // CheckBonus (Stockfish, Reckless): a direct check that does not lose material by SEE
+                // goes up the quiet moves, staying below the killers.
+                if (CheckBonus && move_type(m) == NORMAL
+                    && (checkSquares[type_of(pos.piece_on(from_sq(m)))] & square_bb(to_sq(m))) && see_ge(m, -40))
+                    scores[i] += CheckBonusValue;
             } else
                 scores[i] = 0;
         }
