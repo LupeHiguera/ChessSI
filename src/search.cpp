@@ -134,6 +134,7 @@ constexpr int ProbCutMargin = 280;
 FEATURE(NmpGate) // null move only when the static eval is near or above beta, by a margin that falls with depth
 FEATURE(Hindsight) // a reduced move's node takes a ply back, or gives one more, once both static evals are known
 constexpr int HindsightMargin = 180;
+FEATURE(LmrTtCapt) // one more ply of reduction for late quiets when the TT move is a capture
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -716,6 +717,8 @@ struct Searcher {
         int scores[256 + ScorePad];
         score_moves(list, scores, ttMove, ply);
 
+        // LmrTtCapt reads this. Asked before any move is made: is_quiet looks at the board.
+        bool ttCapture = ttMove != MOVE_NONE && !is_quiet(ttMove);
         int originalAlpha = alpha;
         int best = -VALUE_INF;
         Move bestMove = MOVE_NONE;
@@ -801,6 +804,10 @@ struct Searcher {
                     if (pvNode)
                         --r;
                     if (!improving)
+                        ++r;
+                    // LmrTtCapt (Stockfish, Obsidian, PlentyChess, Stormphrax): when the best move
+                    // known here is a capture, a late quiet move is less likely to be the answer.
+                    if (LmrTtCapt && ttCapture)
                         ++r;
                     int qh = history[us][from_sq(m)][to_sq(m)];
                     for (int back : {1, 2})
