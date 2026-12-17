@@ -135,6 +135,7 @@ FEATURE(NmpGate) // null move only when the static eval is near or above beta, b
 FEATURE(Hindsight) // a reduced move's node takes a ply back, or gives one more, once both static evals are known
 constexpr int HindsightMargin = 180;
 FEATURE(LmrTtCapt) // one more ply of reduction for late quiets when the TT move is a capture
+FEATURE(LmrContHist) // the full-depth re-search after a reduction moves the move's continuation history
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -823,8 +824,21 @@ struct Searcher {
                 // best score by a wide margin, a ply shallower when it barely did (Stockfish).
                 if (score > alpha && r > 0) {
                     int reDepth = newDepth + (score > best + DeeperMargin + 2 * newDepth) - (score < best + newDepth);
-                    if (reDepth > newDepth - r)
+                    if (reDepth > newDepth - r) {
                         score = -search(-alpha - 1, -alpha, reDepth, ply + 1);
+                        // LmrContHist (Stockfish, Obsidian, PlentyChess, Alexandria): the re-search is a
+                        // second opinion on a move the ordering put late. If it beats beta the move's
+                        // continuation history rises, if it fails low after all it falls.
+                        if (LmrContHist && !stopped && (score <= alpha || score >= beta)) {
+                            int bonus = std::min(HistMul * newDepth - HistOff, HistMax);
+                            for (int back : {1, 2})
+                                if (int16_t* c = cont_entry(ply, back, moved, to_sq(m))) {
+                                    int h = *c;
+                                    gravity(h, score <= alpha ? -bonus : bonus);
+                                    *c = int16_t(h);
+                                }
+                        }
+                    }
                 }
                 if (score > alpha && score < beta)
                     score = -search(-beta, -alpha, newDepth, ply + 1);
