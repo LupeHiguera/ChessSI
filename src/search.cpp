@@ -136,6 +136,7 @@ FEATURE(Hindsight) // a reduced move's node takes a ply back, or gives one more,
 constexpr int HindsightMargin = 180;
 FEATURE(LmrTtCapt) // one more ply of reduction for late quiets when the TT move is a capture
 FEATURE(LmrContHist) // the full-depth re-search after a reduction moves the move's continuation history
+FEATURE(LmrMiss) // after a reduced search here was contradicted at full depth, later quiets reduce a ply less
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -720,6 +721,8 @@ struct Searcher {
 
         // LmrTtCapt reads this. Asked before any move is made: is_quiet looks at the board.
         bool ttCapture = ttMove != MOVE_NONE && !is_quiet(ttMove);
+        // LmrMiss reads this: a reduced search at this node beat alpha and its full-depth re-search did not.
+        bool lmrContradicted = false;
         int originalAlpha = alpha;
         int best = -VALUE_INF;
         Move bestMove = MOVE_NONE;
@@ -810,6 +813,11 @@ struct Searcher {
                     // known here is a capture, a late quiet move is less likely to be the answer.
                     if (LmrTtCapt && ttCapture)
                         ++r;
+                    // LmrMiss (proposed by Astra, GPT-6 Codex, for this project): once a reduced search
+                    // here has disagreed with its own full-depth re-search, reductions at this node
+                    // have been unreliable, so later quiet moves get a ply less.
+                    if (LmrMiss && lmrContradicted)
+                        --r;
                     int qh = history[us][from_sq(m)][to_sq(m)];
                     for (int back : {1, 2})
                         if (const int16_t* c = cont_entry(ply, back, moved, to_sq(m)))
@@ -826,6 +834,8 @@ struct Searcher {
                     int reDepth = newDepth + (score > best + DeeperMargin + 2 * newDepth) - (score < best + newDepth);
                     if (reDepth > newDepth - r) {
                         score = -search(-alpha - 1, -alpha, reDepth, ply + 1);
+                        if (score <= alpha)
+                            lmrContradicted = true;
                         // LmrContHist (Stockfish, Obsidian, PlentyChess, Alexandria): the re-search is a
                         // second opinion on a move the ordering put late. If it beats beta the move's
                         // continuation history rises, if it fails low after all it falls.
