@@ -18,6 +18,13 @@ ifdef TUNE
     CXXFLAGS += -DTUNE
 endif
 
+# `make MUX=1`: the candidate search ideas become UCI check options, all off by default, so one
+# test engine can play any combination of them.
+ifdef MUX
+    CXXFLAGS += -DMUX
+    MUXFLAG := -DMUX
+endif
+
 # The network compiled in as the default evaluation (OpenBench passes EVALFILE too). Empty: PeSTO.
 # nets/README.md records where each network came from.
 EVALFILE ?= nets/net44-csnt-k12-h1024-ht128-ep24-cur.nnue
@@ -41,7 +48,7 @@ $(EXE): $(SRCS) $(HDRS) $(EVALFILE)
 
 # Unoptimised build with sanitizers for hunting crashes and undefined behaviour.
 debug:
-	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra $(SRCS) -o $(EXE)-debug $(LDFLAGS)
+	$(CXX) -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra $(MUXFLAG) $(SRCS) -o $(EXE)-debug $(LDFLAGS)
 
 # Move generator correctness: every count in tests/perft.epd up to depth 5.
 test: $(EXE) $(EXE)-rfp-tests $(EXE)-nnue-generation-tests

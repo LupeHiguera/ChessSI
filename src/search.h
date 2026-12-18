@@ -42,4 +42,10 @@ std::string tune_list(bool uci);
 bool tune_set(const std::string& name, int value);
 #endif
 
+#ifdef MUX
+// The switchable candidate ideas: as UCI option lines, or one name per line.
+std::string feature_list(bool uci);
+bool feature_set(const std::string& name, bool value);
+#endif
+
 } // namespace Search
