@@ -162,6 +162,7 @@ FEATURE(QsFailFirm) // quiescence fail highs return the midpoint of their score 
 FEATURE(CaptFutility) // futility pruning for captures: eval + victim + margin still at or below alpha
 // Stockfish's piece values times 1.11 (its 304 units per 100 cp to ChessSI's 337), raw eval units.
 constexpr int CaptFutValue[6] = {231, 867, 916, 1416, 2817, 0};
+FEATURE(LmrCheck) // late quiet moves that give check are reduced too, a ply less than the others
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -869,12 +870,14 @@ struct Searcher {
                 // Late quiet moves are searched shallower first, and only
                 // re-searched at full depth if they beat alpha.
                 int r = 0;
-                if (depth >= 3 && legalMoves > LmrMoves && quiet && !inCheck && !pos.in_check()) {
+                if (depth >= 3 && legalMoves > LmrMoves && quiet && !inCheck && (LmrCheck || !pos.in_check())) {
                     r = Reductions.r[std::min(depth, 63)][std::min(legalMoves, 63)];
                     if (pvNode)
                         --r;
                     if (!improving)
                         ++r;
+                    if (LmrCheck && pos.in_check()) // the move gives check
+                        --r;
                     int qh = history[us][from_sq(m)][to_sq(m)];
                     for (int back : {1, 2})
                         if (const int16_t* c = cont_entry(ply, back, moved, to_sq(m)))
