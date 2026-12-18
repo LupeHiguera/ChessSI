@@ -7,6 +7,16 @@ here can also be loaded with `setoption name EvalFile value <path>`.
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
 
+## net44-csnt-k12-h1024-ht128-ep24-cur.nnue
+
+Net44 keeps net43's architecture and two-stage recipe and adds two batches of data, both labelled by net42. g29s: 258,044,071 positions of generation 29, played on the GPUs before 2026-12-17 at 5,000 nodes a move (files `gpu0-2951`, `gpu0-2952`, `gpu0-3051`, `gpu0-3052` and `gpu1-2921` to `gpu1-2924`). g29ds: 64,628,016 positions played from 2026-12-15 to 2026-12-17 at 20,000 nodes a move, the deep arm of a label-depth experiment (files `gpu0-4101` to `gpu0-4103` and `gpu1-4001` to `gpu1-4003`). The wide stage used 6,133,417,946 training positions and the recent stage, from g17s on, 3,386,135,655. The seed is 44. The final validation loss was 0.00728 with EMA weights (0.00731 without); the validation set includes the new batches, so it does not compare with net43's figure. The SHA-256 of the export is `b811bfc632f723d2abe1ba4e850a56e93f191545a430ee400ffeea88b18cfd89`.
+
+Use the net42 training commands with g28bs, g29s and g29ds appended to both shard lists, `--seed 44` and the net44 prefix on both output paths.
+
+Against net43 in the same binary (main `3dca8229`), at 10+0.1 with one thread and 16 MB hash, 15 games at once: **+9.46 ± 6.85 Elo** over 2,866 games, normalized SPRT [0, 10] accepted at LLR 2.97, pentanomial [16, 316, 689, 398, 14]. Bench with main's search: 40,995.
+
+All of the new data is labelled by net42, two versions behind the network being trained; net43's new data was labelled by net40. The gain cannot be split between the two batches, so the label-depth question stays open.
+
 ## net43-csnt-k12-h1024-ht128-ep24-cur.nnue
 
 Net43 keeps net42's architecture and two-stage recipe and adds one batch of data, g28bs: 1,074,382,521 positions of generation 28, played on the GPUs from 2026-12-08 to 2026-12-14 with net40 as the teacher at 5,000 nodes a move (files `gpu0-2858` to `gpu0-2868` and `gpu1-2815` to `gpu1-2820`). The wide stage used 5,810,745,859 training positions and the recent stage, from g17s on, 3,063,463,568. The seed is 43. The final validation loss was 0.00729 with EMA weights (0.00735 without). The SHA-256 of the export is `94752f9254ccfc9667c83e664289bc825b34bd86a18c49eb067d234d5f941d24`.
