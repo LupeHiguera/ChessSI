@@ -17,6 +17,10 @@ Against net42 in the same binary (`653f4317`, main before the search changes of 
 
 This is less than net42 gained from a similar amount of new data. All of the new data is labelled by net40, an older network than the one being trained. From 2026-12-15 the GPUs label new games with the default network instead.
 
+### Tested against net44, not adopted
+
+- **net45-csnt-k16-h1024-ht128-ep24-cur.nnue**: net44's data, two stages and seed 44 with `--king-buckets 16` in place of 12. Validation 0.00727 with EMA (0.00730 without). SHA-256 `b96a01e3f190e457cde3cd315400589df4cdac84233e5ec0a77594add0a351ad`. Against net44 in the same binary at 10+0.1: −4.43 ± 7.10 over 2,746 games (H0). Not adopted.
+
 ### Tested against net43, not adopted
 
 These networks replace net43's linear output with a multi-layer head: CSNL's 16 → 32 → 1 head per output bucket, which takes the pairwise products of the accumulator. None is in the repository. Each played net43, both loaded by code from `claude/deep-head`, with one thread and 64 MB hash, 13 games at once on PC1 WSL cores 0-13. A match at equal nodes (150,000 a move) measures the evaluation without its speed cost, so it is not a strength claim. The rows are in [Ideas](../docs/IDEAS.md).
