@@ -158,6 +158,7 @@ FEATURE(TtCutDepth) // a TT cutoff on a fail high needs an entry one ply deeper 
 FEATURE(UpcomingRep) // a node that can repeat a position of its line in one move is worth at least a draw
 FEATURE(CounterMove) // the quiet move that last refuted the previous move is ordered after the killers
 FEATURE(ContHist4) // continuation history also follows our own move four plies back
+FEATURE(QsFailFirm) // quiescence fail highs return the midpoint of their score and beta
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -582,6 +583,8 @@ struct Searcher {
             return 0;
 
         int standPat = corrected_eval();
+        if (QsFailFirm && standPat >= beta && ply < MAX_PLY - 1 && std::abs(beta) < VALUE_MATE_IN_MAX_PLY)
+            return (standPat + beta) / 2;
         if (ply >= MAX_PLY - 1 || standPat >= beta)
             return standPat;
         alpha = std::max(alpha, standPat);
@@ -614,6 +617,8 @@ struct Searcher {
                 }
             }
         }
+        if (QsFailFirm && best >= beta && std::abs(best) < VALUE_MATE_IN_MAX_PLY && std::abs(beta) < VALUE_MATE_IN_MAX_PLY)
+            best = (best + beta) / 2;
         return best;
     }
 
