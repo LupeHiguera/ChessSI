@@ -157,6 +157,7 @@ FEATURE(FiftyScale) // the network's eval shrinks toward zero as the fifty-move 
 FEATURE(TtCutDepth) // a TT cutoff on a fail high needs an entry one ply deeper than the node
 FEATURE(UpcomingRep) // a node that can repeat a position of its line in one move is worth at least a draw
 FEATURE(CounterMove) // the quiet move that last refuted the previous move is ordered after the killers
+FEATURE(ContHist4) // continuation history also follows our own move four plies back
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -384,6 +385,10 @@ struct Searcher {
                 for (int back = 1; back <= 2; ++back)
                     if (const int16_t* c = cont_entry(ply, back, pos.piece_on(from_sq(m)), to_sq(m)))
                         scores[i] += *c;
+                // Half weight keeps every quiet score within +/-57,344, below the 60,000 above it.
+                if (ContHist4)
+                    if (const int16_t* c = cont_entry(ply, 4, pos.piece_on(from_sq(m)), to_sq(m)))
+                        scores[i] += *c / 2;
             } else
                 scores[i] = 0;
         }
@@ -417,6 +422,12 @@ struct Searcher {
         e = int16_t(h);
         for (int back = 1; back <= 2; ++back)
             if (int16_t* c = cont_entry(ply, back, pos.piece_on(from_sq(m)), to_sq(m))) {
+                int h = *c;
+                gravity(h, bonus);
+                *c = int16_t(h);
+            }
+        if (ContHist4)
+            if (int16_t* c = cont_entry(ply, 4, pos.piece_on(from_sq(m)), to_sq(m))) {
                 int h = *c;
                 gravity(h, bonus);
                 *c = int16_t(h);
