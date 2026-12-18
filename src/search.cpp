@@ -155,6 +155,7 @@ struct FeatureRegistration {
 
 FEATURE(FiftyScale) // the network's eval shrinks toward zero as the fifty-move counter runs
 FEATURE(TtCutDepth) // a TT cutoff on a fail high needs an entry one ply deeper than the node
+FEATURE(UpcomingRep) // a node that can repeat a position of its line in one move is worth at least a draw
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -619,6 +620,13 @@ struct Searcher {
                 return 0;
             if (ply >= MAX_PLY - 1)
                 return evaluate(pos);
+            // UpcomingRep (Stockfish): one move repeats a position of this line, so the side to move
+            // can hold a draw; raise alpha to it.
+            if (UpcomingRep && alpha < 0 && pos.upcoming_repetition(ply)) {
+                alpha = 0;
+                if (alpha >= beta)
+                    return alpha;
+            }
         }
 
         // A singular search (one move excluded) neither reads nor writes this node's TT entry.

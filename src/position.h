@@ -55,6 +55,11 @@ public:
     // Fifty-move rule or any repetition since the last irreversible move.
     bool is_draw() const;
 
+    // Whether one reversible move by a piece other than a pawn turns this position into an earlier
+    // one of the current search line, `ply` plies deep (Stockfish's cuckoo test; positions before
+    // the search root are not considered).
+    bool upcoming_repetition(int ply) const;
+
     // The NNUE accumulator for this ply, or nullptr if none matches the loaded network.
     const int16_t* accumulator() const;
 
