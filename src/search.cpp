@@ -165,6 +165,7 @@ constexpr int CaptFutValue[6] = {231, 867, 916, 1416, 2817, 0};
 FEATURE(LmrCheck) // late quiet moves that give check are reduced too, a ply less than the others
 FEATURE(FutLmrDepth) // quiet futility on the depth after the late move reduction, with a base margin
 FEATURE(RfpCorr) // the reverse futility margin grows with the size of the eval's history correction
+FEATURE(RefuteShift) // a late move that beat the reply refuting its siblings, only to lose to another, gets a ply more
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -273,6 +274,11 @@ struct Searcher {
     int16_t (*contHist)[ContHistStride] = nullptr; // the main thread's points to mainContHist
     uint64_t rootNodes[64][64] = {}; // [from][to]: nodes spent under each root move, this whole search
     int lastCorrection = 0; // RfpCorr: the correction history's term in the last corrected_eval
+    // RefuteShift, by ply: the move a node cut off with in its move loop (none if it returned any other
+    // way), the reply its parent asks about, and whether that reply was searched at full depth and failed.
+    Move refuter[MAX_PLY + 2] = {};
+    Move probe[MAX_PLY + 2] = {};
+    bool probeFailed[MAX_PLY + 2] = {};
 
     Searcher(Position& p, const SearchLimits& l) : pos(p), limits(l) {}
 
@@ -633,6 +639,10 @@ struct Searcher {
 
     int search(int alpha, int beta, int depth, int ply) {
         pvLength[ply] = 0;
+        if (RefuteShift && excluded[ply] == MOVE_NONE) { // a singular search shares the ply and leaves these alone
+            refuter[ply] = MOVE_NONE;
+            probeFailed[ply] = false;
+        }
         bool inCheck = pos.in_check();
         if (inCheck && depth <= 0) // extend a check only at the horizon, where quiescence would stand pat in it
             depth = 1;
@@ -795,6 +805,11 @@ struct Searcher {
         Move quietsTried[256];
         int quietCount = 0;
         CheckSquares checkSquares;
+        // RefuteShift: the reply that cut off the most recent siblings here and how many it cut
+        // (once at two it stays until alpha rises), and whether this node has spent its one retry.
+        Move threat = MOVE_NONE;
+        int threatCount = 0;
+        bool retried = false;
 
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
@@ -878,6 +893,7 @@ struct Searcher {
             int newDepth = depth - 1 + extension;
             doubleExt[ply + 1] = doubleExt[ply] + (extension == 2);
             int score;
+            int lastDepth = newDepth; // RefuteShift: the depth of this move's last search
             if (legalMoves == 1)
                 score = -search(-beta, -alpha, newDepth, ply + 1);
             else {
@@ -899,16 +915,33 @@ struct Searcher {
                     r -= qh / 8192;
                     r = std::clamp(r, 0, depth - 2);
                 }
+                if (RefuteShift) // ask the child whether the reply that refuted two siblings fails here
+                    probe[ply + 1] = threatCount >= 2 && !retried && !root && depth >= 5 && depth <= 9 && r >= 2
+                                         ? threat : MOVE_NONE;
+                lastDepth = newDepth - r;
                 score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
+                // RefuteShift: the reduced search failed low, but not to the reply that refuted two
+                // siblings: that reply was searched at full depth in the child and failed, and another cut.
+                // The move parried the common threat, so look at it once more, a ply deeper.
+                if (RefuteShift && score <= alpha && probe[ply + 1] != MOVE_NONE && probeFailed[ply + 1]
+                    && refuter[ply + 1] != MOVE_NONE) {
+                    retried = true;
+                    lastDepth = newDepth - r + 1;
+                    score = -search(-alpha - 1, -alpha, newDepth - r + 1, ply + 1);
+                }
                 // The reduced search beat alpha: re-search at full depth, a ply deeper when it beat the
                 // best score by a wide margin, a ply shallower when it barely did (Stockfish).
                 if (score > alpha && r > 0) {
                     int reDepth = newDepth + (score > best + DeeperMargin + 2 * newDepth) - (score < best + newDepth);
-                    if (reDepth > newDepth - r)
+                    if (reDepth > newDepth - r) {
+                        lastDepth = reDepth;
                         score = -search(-alpha - 1, -alpha, reDepth, ply + 1);
+                    }
                 }
-                if (score > alpha && score < beta)
+                if (score > alpha && score < beta) {
+                    lastDepth = newDepth;
                     score = -search(-beta, -alpha, newDepth, ply + 1);
+                }
             }
             pos.undo_move(m);
             if (root)
@@ -916,16 +949,37 @@ struct Searcher {
             if (stopped)
                 return 0;
 
+            if (RefuteShift && !excludedMove) {
+                // As the child: the parent's probe was searched at this node's full depth and did not cut.
+                if (m == probe[ply] && lastDepth >= newDepth && score < beta)
+                    probeFailed[ply] = true;
+                // As the parent: a sibling that failed low to a cutoff in its child counts toward that reply.
+                if (score <= alpha && refuter[ply + 1] != MOVE_NONE) {
+                    if (refuter[ply + 1] == threat)
+                        ++threatCount;
+                    else if (threatCount < 2) {
+                        threat = refuter[ply + 1];
+                        threatCount = 1;
+                    }
+                }
+            }
+
             if (score > best) {
                 best = score;
                 if (score > alpha) {
                     alpha = score;
                     bestMove = m;
+                    if (RefuteShift) { // the evidence was gathered against a lower alpha
+                        threat = MOVE_NONE;
+                        threatCount = 0;
+                    }
                     pv[ply][0] = m;
                     for (int j = 0; j < pvLength[ply + 1]; ++j)
                         pv[ply][j + 1] = pv[ply + 1][j];
                     pvLength[ply] = pvLength[ply + 1] + 1;
                     if (score >= beta) {
+                        if (RefuteShift && !excludedMove)
+                            refuter[ply] = m;
                         if (quiet) {
                             if (m != killers[ply][0]) {
                                 killers[ply][1] = killers[ply][0];
