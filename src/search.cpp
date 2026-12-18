@@ -163,6 +163,7 @@ FEATURE(CaptFutility) // futility pruning for captures: eval + victim + margin s
 // Stockfish's piece values times 1.11 (its 304 units per 100 cp to ChessSI's 337), raw eval units.
 constexpr int CaptFutValue[6] = {231, 867, 916, 1416, 2817, 0};
 FEATURE(LmrCheck) // late quiet moves that give check are reduced too, a ply less than the others
+FEATURE(FutLmrDepth) // quiet futility on the depth after the late move reduction, with a base margin
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -806,12 +807,20 @@ struct Searcher {
 
             // Futility pruning: if even a generous margin over the static
             // eval cannot reach alpha, a quiet move will not either, unless it gives check.
-            if (!pvNode && !inCheck && quiet && depth <= FutDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m, checkSquares)) {
+            int futDepth = depth, futLimit = FutDepth, futValue = staticEval + FutMargin * depth;
+            if (FutLmrDepth && quiet && !inCheck) {
+                // FutLmrDepth: the depth this move's LMR would leave (table and improving terms), with a
+                // base margin (the peers' form).
+                futDepth = std::max(depth - 1 - Reductions.r[std::min(depth, 63)][std::min(legalMoves + 1, 63)] - !improving, 0);
+                futLimit = 8;
+                futValue = staticEval + 230 + 110 * futDepth;
+            }
+            if (!pvNode && !inCheck && quiet && futDepth <= futLimit && best > -VALUE_MATE_IN_MAX_PLY
+                && futValue <= alpha && !quiet_gives_check(m, checkSquares)) {
                 // The pruned quiets could have reached the futility value, so the node's upper bound
                 // is no lower than that (as Stockfish lifts bestValue to futilityValue).
-                if (std::abs(staticEval + FutMargin * depth) < VALUE_MATE_IN_MAX_PLY)
-                    best = std::max(best, staticEval + FutMargin * depth);
+                if (std::abs(futValue) < VALUE_MATE_IN_MAX_PLY)
+                    best = std::max(best, futValue);
                 continue;
             }
 
