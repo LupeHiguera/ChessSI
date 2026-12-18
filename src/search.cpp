@@ -53,6 +53,31 @@ constexpr auto BehindKingBlocker = [] {
     return rays;
 }();
 
+// For two squares on a common rank, file or diagonal: the squares strictly between them, and every
+// square of that line. Both empty for any other pair.
+struct LineTables {
+    Bitboard between[64][64] = {};
+    Bitboard line[64][64] = {};
+};
+constexpr LineTables Lines = [] {
+    LineTables t{};
+    for (Square a = 0; a < 64; ++a)
+        for (Square b = 0; b < 64; ++b) {
+            int df = file_of(b) - file_of(a), dr = rank_of(b) - rank_of(a);
+            if (a == b || (df && dr && std::abs(df) != std::abs(dr)))
+                continue;
+            df = (df > 0) - (df < 0);
+            dr = (dr > 0) - (dr < 0);
+            for (int f = file_of(a) + df, r = rank_of(a) + dr; make_square(f, r) != b; f += df, r += dr)
+                t.between[a][b] |= square_bb(make_square(f, r));
+            for (int f = file_of(a), r = rank_of(a); unsigned(f) < 8 && unsigned(r) < 8; f += df, r += dr)
+                t.line[a][b] |= square_bb(make_square(f, r));
+            for (int f = file_of(a), r = rank_of(a); unsigned(f) < 8 && unsigned(r) < 8; f -= df, r -= dr)
+                t.line[a][b] |= square_bb(make_square(f, r));
+        }
+    return t;
+}();
+
 constexpr int PieceValue[7] = {100, 320, 330, 500, 900, 0, 0};
 
 // Search constants. A normal build compiles them in. `make TUNE=1` turns each into a UCI spin option
@@ -249,26 +274,55 @@ struct Searcher {
         return pos.piece_on(to_sq(m)) == NO_PIECE && move_type(m) != EN_PASSANT && move_type(m) != PROMOTION;
     }
 
+    // What quiet_gives_check needs of a position, the same for every move tried in it: the squares
+    // from which each piece type attacks the enemy king, and the pieces that alone stand between
+    // that king and one of our sliders. Filled at the first move asked about.
+    struct CheckSquares {
+        Bitboard direct[6]; // by piece type; none for a king
+        Bitboard blockers;
+        Square king = SQ_NONE;
+    };
+
+    void fill(CheckSquares& cs) const {
+        Color us = pos.side_to_move();
+        Square ksq = cs.king = pos.king_square(~us);
+        Bitboard occ = pos.pieces();
+        Bitboard bishops = pos.pieces(us, BISHOP) | pos.pieces(us, QUEEN), rooks = pos.pieces(us, ROOK) | pos.pieces(us, QUEEN);
+        cs.direct[PAWN] = PawnAttacks[~us][ksq];
+        cs.direct[KNIGHT] = KnightAttacks[ksq];
+        cs.direct[BISHOP] = bishop_attacks(ksq, occ);
+        cs.direct[ROOK] = rook_attacks(ksq, occ);
+        cs.direct[QUEEN] = cs.direct[BISHOP] | cs.direct[ROOK];
+        cs.direct[KING] = 0;
+        cs.blockers = 0;
+        for (Bitboard snipers = (bishop_attacks(ksq, 0) & bishops) | (rook_attacks(ksq, 0) & rooks); snipers;) {
+            Bitboard between = Lines.between[ksq][pop_lsb(snipers)] & occ;
+            if (between && !(between & (between - 1)))
+                cs.blockers |= between;
+        }
+    }
+
     // Whether quiet move m gives check: directly from its new square, or by uncovering one of our
     // sliders on the enemy king. Castling checks only through the rook's new square.
-    bool quiet_gives_check(Move m) const {
-        Color us = pos.side_to_move();
-        Square ksq = pos.king_square(~us), from = from_sq(m), to = to_sq(m);
-        Bitboard occ = (pos.pieces() ^ square_bb(from)) | square_bb(to);
+    //
+    // The enemy king is not in check now, so a slider reaches it from `to` exactly when `to` is one
+    // of the squares a slider on the king's square would reach (the piece's own old square cannot
+    // lie between: it would be giving check from there), and one of our other sliders reaches it
+    // exactly when the moved piece was the only one in between and leaves that line.
+    bool quiet_gives_check(Move m, CheckSquares& cs) const {
+        Square from = from_sq(m), to = to_sq(m);
         if (move_type(m) == CASTLING) {
+            Square ksq = pos.king_square(~pos.side_to_move());
             bool kingside = to > from;
             Square rookFrom = kingside ? from + 3 : from - 4, rookTo = kingside ? from + 1 : from - 1;
-            occ = (occ ^ square_bb(rookFrom)) | square_bb(rookTo);
+            Bitboard occ = (((pos.pieces() ^ square_bb(from)) | square_bb(to)) ^ square_bb(rookFrom)) | square_bb(rookTo);
             return rook_attacks(rookTo, occ) & square_bb(ksq);
         }
-        PieceType pt = type_of(pos.piece_on(from));
-        Bitboard direct = pt == PAWN ? PawnAttacks[us][to] : pt == KING ? 0 : attacks_bb(pt, to, occ);
-        if (direct & square_bb(ksq))
+        if (cs.king == SQ_NONE)
+            fill(cs);
+        if (cs.direct[type_of(pos.piece_on(from))] & square_bb(to))
             return true;
-        Bitboard sliders = ((bishop_attacks(ksq, occ) & (pos.pieces(us, BISHOP) | pos.pieces(us, QUEEN)))
-                            | (rook_attacks(ksq, occ) & (pos.pieces(us, ROOK) | pos.pieces(us, QUEEN))))
-                           & ~square_bb(from);
-        return sliders != 0;
+        return (cs.blockers & square_bb(from)) && !(Lines.line[cs.king][from] & square_bb(to));
     }
 
     // Assigns each move an ordering score, best first.
@@ -339,12 +393,20 @@ struct Searcher {
     // The network's eval plus what correction history has learned for these pawns.
     int corrected_eval() {
         Color us = pos.side_to_move();
-        int nonPawn = nonPawnCorrHist[us][WHITE][nonpawn_index(pos, WHITE)]
-                    + nonPawnCorrHist[us][BLACK][nonpawn_index(pos, BLACK)];
-        int pieces = pieceCorrHist[us][0][piece_index(pos, KNIGHT, BISHOP)] * CorrMinor
-                   + pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)] * CorrMajor;
-        int correction = (corrHist[us][pawn_index(pos)] + nonPawn / 2 + pieces / 64) / 16;
-        return std::clamp(evaluate(pos) + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
+        // The five entries lie anywhere in 320 KB of tables and are seldom in the first-level
+        // cache: start loading them, evaluate, then read them.
+        const int16_t* pawn = &corrHist[us][pawn_index(pos)];
+        const int16_t* nonPawnWhite = &nonPawnCorrHist[us][WHITE][nonpawn_index(pos, WHITE)];
+        const int16_t* nonPawnBlack = &nonPawnCorrHist[us][BLACK][nonpawn_index(pos, BLACK)];
+        const int16_t* minor = &pieceCorrHist[us][0][piece_index(pos, KNIGHT, BISHOP)];
+        const int16_t* major = &pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)];
+        for (const int16_t* entry : {pawn, nonPawnWhite, nonPawnBlack, minor, major})
+            __builtin_prefetch(entry);
+        int raw = evaluate(pos);
+        int nonPawn = *nonPawnWhite + *nonPawnBlack;
+        int pieces = *minor * CorrMinor + *major * CorrMajor;
+        int correction = (*pawn + nonPawn / 2 + pieces / 64) / 16;
+        return std::clamp(raw + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
     }
 
     // Moves the entry toward the search result, more for deeper searches; the gravity term
@@ -627,6 +689,7 @@ struct Searcher {
         int legalMoves = 0;
         Move quietsTried[256];
         int quietCount = 0;
+        CheckSquares checkSquares;
 
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
@@ -639,13 +702,13 @@ struct Searcher {
             // kept us out of a mate score. Half as many when the eval is not improving.
             // Moves that give check are kept.
             if (!pvNode && !inCheck && quiet && depth <= LmpDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2) && !quiet_gives_check(m))
+                && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2) && !quiet_gives_check(m, checkSquares))
                 continue;
 
             // Futility pruning: if even a generous margin over the static
             // eval cannot reach alpha, a quiet move will not either, unless it gives check.
             if (!pvNode && !inCheck && quiet && depth <= FutDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m)) {
+                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m, checkSquares)) {
                 // The pruned quiets could have reached the futility value, so the node's upper bound
                 // is no lower than that (as Stockfish lifts bestValue to futilityValue).
                 if (std::abs(staticEval + FutMargin * depth) < VALUE_MATE_IN_MAX_PLY)
