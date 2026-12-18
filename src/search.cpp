@@ -154,6 +154,7 @@ struct FeatureRegistration {
 #endif
 
 FEATURE(FiftyScale) // the network's eval shrinks toward zero as the fifty-move counter runs
+FEATURE(TtCutDepth) // a TT cutoff on a fail high needs an entry one ply deeper than the node
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -627,7 +628,7 @@ struct Searcher {
         int ttScore = tte ? score_from_tt(tte->score, ply) : 0;
         int ttDepth = tte ? tte->depth : -1;
         Bound ttBound = tte ? Bound(tte->bound) : BOUND_NONE;
-        if (tte && !pvNode && ttDepth >= depth) {
+        if (tte && !pvNode && ttDepth >= depth + (TtCutDepth && ttScore >= beta)) {
             if (ttBound == BOUND_EXACT
                 || (ttBound == BOUND_LOWER && ttScore >= beta)
                 || (ttBound == BOUND_UPPER && ttScore <= alpha))
