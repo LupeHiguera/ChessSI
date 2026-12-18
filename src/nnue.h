@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <new>
 #include <string>
+#include <vector>
 
 #include "types.h"
 
@@ -20,6 +23,21 @@ class Position;
 // the d/e line or changes king bucket rebuilds that side's half from a per-(perspective, flip, bucket)
 // Finny refresh cache instead of updating incrementally.
 namespace NNUE {
+
+// Network tables and accumulators start on a cache line, so no 32-byte load or store of them spans two lines.
+template <typename T>
+struct CacheLineAllocator {
+    using value_type = T;
+    CacheLineAllocator() = default;
+    template <typename U>
+    CacheLineAllocator(const CacheLineAllocator<U>&) {}
+    T* allocate(std::size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
+    void deallocate(T* p, std::size_t) { ::operator delete(p, std::align_val_t(64)); }
+    template <typename U>
+    bool operator==(const CacheLineAllocator<U>&) const { return true; }
+};
+template <typename T>
+using Vector = std::vector<T, CacheLineAllocator<T>>;
 
 // Loads a network file; returns false and keeps the current evaluation if it is invalid.
 bool load(const std::string& path);
