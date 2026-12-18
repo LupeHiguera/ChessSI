@@ -105,6 +105,8 @@ PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
 constexpr int DeeperMargin = 45;
 constexpr int ProbCutMargin = 280; // raw eval units above beta
+constexpr int CaptHistLimit = 10692;
+constexpr int CaptHistVictim = 16; // the victim's PieceValue counts this many times beside an entry within the limit
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -146,6 +148,10 @@ int16_t mainPieceCorrHist[2][2][CorrHistSize]; // [side to move][minor, major][h
 constexpr int ContHistStride = 12 * 64;
 static_assert(NO_PIECE == 12, "continuation history is indexed by piece 0..11");
 int16_t mainContHist[ContHistStride][ContHistStride];
+
+// Capture history: how captures by this piece, on this square, of this piece type have fared,
+// [moving piece][target][captured type]. The main thread's table lasts the game.
+int16_t mainCaptHist[12][64][6];
 
 int pawn_index(const Position& pos) {
     uint64_t h = pos.pieces(WHITE, PAWN) * 0x9E3779B97F4A7C15ull ^ pos.pieces(BLACK, PAWN) * 0xC2B2AE3D27D4EB4Full;
@@ -210,6 +216,8 @@ struct Searcher {
     Piece pieceStack[MAX_PLY + 1] = {}; // piece that played it
     int evalStack[MAX_PLY + 1] = {};    // static eval at each ply of the current line; -VALUE_INF in check
     int16_t (*contHist)[ContHistStride] = nullptr; // the main thread's points to mainContHist
+    int16_t ownCaptHist[12][64][6] = {};
+    int16_t (*captHist)[64][6] = ownCaptHist; // main thread: mainCaptHist
     uint64_t rootNodes[64][64] = {}; // [from][to]: nodes spent under each root move, this whole search
 
     Searcher(Position& p, const SearchLimits& l) : pos(p), limits(l) {}
@@ -250,6 +258,16 @@ struct Searcher {
         return pos.piece_on(to_sq(m)) == NO_PIECE && move_type(m) != EN_PASSANT && move_type(m) != PROMOTION;
     }
 
+    bool is_capture(Move m) const { return pos.piece_on(to_sq(m)) != NO_PIECE || move_type(m) == EN_PASSANT; }
+
+    // The capture history entry for capture m, read before the move is made. En passant is a pawn capture.
+    int16_t& capt_entry(Move m) {
+        Piece victim = pos.piece_on(to_sq(m));
+        return captHist[pos.piece_on(from_sq(m))][to_sq(m)][victim == NO_PIECE ? PAWN : type_of(victim)];
+    }
+
+    static void capt_update(int16_t& e, int bonus) { e = int16_t(e + bonus - e * std::abs(bonus) / CaptHistLimit); }
+
     // Whether quiet move m gives check: directly from its new square, or by uncovering one of our
     // sliders on the enemy king. Castling checks only through the rook's new square.
     bool quiet_gives_check(Move m) const {
@@ -279,12 +297,14 @@ struct Searcher {
             if (m == ttMove)
                 scores[i] = 1'000'000;
             else if (move_type(m) == EN_PASSANT)
-                scores[i] = 100'000 + PieceValue[PAWN] * 10 - PAWN;
+                scores[i] = 100'000 + CaptHistVictim * PieceValue[PAWN] + capt_entry(m);
             else if (pos.piece_on(to_sq(m)) != NO_PIECE) {
                 // In the main search, captures that lose material by SEE go
                 // after the quiet moves. Quiet scores are history plus two
                 // continuation entries, each within +/-16,384, so above -49,152.
-                int mvvLva = PieceValue[type_of(pos.piece_on(to_sq(m)))] * 10 - type_of(pos.piece_on(from_sq(m)));
+                // The victim's value plus the capture's history. With CaptHistVictim 16 a good capture
+                // scores 90,908 to 125,092, a losing one below -74,908.
+                int mvvLva = CaptHistVictim * PieceValue[type_of(pos.piece_on(to_sq(m)))] + capt_entry(m);
                 scores[i] = (ply >= 0 && !see_ge(m, 0) ? -100'000 : 100'000) + mvvLva;
             }
             else if (move_type(m) == PROMOTION && promotion_type(m) == QUEEN)
@@ -665,6 +685,8 @@ struct Searcher {
         int legalMoves = 0;
         Move quietsTried[256];
         int quietCount = 0;
+        Move capturesTried[64];
+        int captureCount = 0;
 
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
@@ -791,12 +813,20 @@ struct Searcher {
                             for (int j = 0; j < quietCount; ++j)
                                 update_history(ply, quietsTried[j], -bonus);
                         }
+                        // Capture history (Stockfish, PlentyChess): a capture that cuts gains; every capture
+                        // searched before the cutting move loses, whatever kind of move cut.
+                        if (is_capture(m))
+                            capt_update(capt_entry(m), std::min(110 * depth, 1400));
+                        for (int j = 0; j < captureCount; ++j)
+                            capt_update(capt_entry(capturesTried[j]), -std::min(260 * depth, 1600));
                         break;
                     }
                 }
             }
             if (quiet)
                 quietsTried[quietCount++] = m;
+            else if (captureCount < 64 && is_capture(m))
+                capturesTried[captureCount++] = m;
         }
 
         if (legalMoves == 0) // with a move excluded, the excluded move was the only legal one
@@ -947,6 +977,7 @@ bool Search::tune_set(const std::string& name, int value) {
 void Search::clear() {
     TT.clear();
     std::fill(&mainContHist[0][0], &mainContHist[0][0] + ContHistStride * ContHistStride, 0);
+    std::fill(&mainCaptHist[0][0][0], &mainCaptHist[0][0][0] + 12 * 64 * 6, 0);
     std::fill(&mainCorrHist[0][0], &mainCorrHist[0][0] + 2 * CorrHistSize, 0);
     std::fill(&mainNonPawnCorrHist[0][0][0], &mainNonPawnCorrHist[0][0][0] + 4 * CorrHistSize, 0);
     std::fill(&mainPieceCorrHist[0][0][0], &mainPieceCorrHist[0][0][0] + 4 * CorrHistSize, 0);
@@ -963,6 +994,7 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
             h /= 2;
     Searcher s(pos, limits);
     s.contHist = mainContHist;
+    s.captHist = mainCaptHist;
     s.corrHist = mainCorrHist;
     s.nonPawnCorrHist = mainNonPawnCorrHist;
     s.pieceCorrHist = mainPieceCorrHist;
