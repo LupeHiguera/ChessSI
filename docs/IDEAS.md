@@ -148,6 +148,7 @@ it next to the full result shows whether the pre-screen can be trusted to drop i
 | 2026-12-17 | Claude Opus 5.5 wrote eval-difference history (2026-12-13); Gemini 4 Neon wrote the deeper/shallower re-search; Claude Fable 5.2 ported, screened and tested them | Known | Two changes tested as one after the multiplexed screens ranked them: static-eval-difference history, where the opponent's quiet move that lowered our static eval gains butterfly history and one that raised it loses some (Stockfish), and the re-search after a late-move reduction going a ply deeper when the reduced score beat the best score by a wide margin and a ply shallower when it barely did (Stockfish). Screen v2 read them at +5.87 and +4.07 (each ± 4.4 to 4.7, 8,138 games, with its no-op controls at +2.1 to +2.9); the re-search alone had read +3.37 ± 2.40 over 21,162 pooled games (2026-12-08). `claude/bundle3` `59b90803` against `claude/bundle2` `6184f9b0`. Bench 41947; 1,883,216 nodes at depth 14 (bundle2: 41858 and 2,594,752), both equal to the screen engine with the same five switches on. Pentanomial [10, 446, 1081, 511, 19] | Passed (H1, LLR 2.98, bounds [0, 10] nElo) | +6.98 ± 5.39 | 4,134 (13 concurrent, PC1 WSL cores 0-13) | Multiplexed screen, 8,138 games |
 | 2026-12-17 | Claude Fable 5.2 ran the match; the changes are those of pull requests #131, #133 and #134 | Known | Check of the pending search and speed changes as a whole against `main`: null-move depth/3 with node-based time management (#131), eval-difference history with the deeper/shallower re-search (#134) and the threat-stream speedup (#133) in one engine (`2aa8406e`) against main `3dca8229`. Their own matches read +10.92, +6.98 and +17.56, the last known to be high. Bench 41947; 1,883,216 nodes at depth 14. Pentanomial [3, 89, 237, 145, 6] | Passed (H1, LLR 2.96, bounds [0, 10] nElo) | +22.47 ± 11.53 | 960 (13 concurrent, PC1 WSL cores 0-13) | Not run |
 | 2026-12-17 | Claude Fable 5.2 | Known | Faster search with the same nodes: two changes outside the evaluation. Correction-history entries are prefetched while the evaluation runs, and a position's checking squares are worked out once per node instead of once for every quiet move. A 4 kHz profile put search() at 17% of samples, the accumulator update at 17% plus 5% for rebuilds, do_move at 12% and SEE at 4.5%. About 1.07 times the parent's nodes per CPU second with AVX2 (quartiles 0.996 to 1.124; identical builds read 0.924 to 1.039, and code layout alone moved speed by up to 5%), 1.04 without AVX2. Dropped after measurement: a TT prefetch only for probing positions, hoisted continuation rows, legality from pins, link-time and profile-guided builds, a lazy accumulator (0.915). `claude/search-speed` `f4c539d0` against `c15e3069`, the threat-stream speedup of the row above. Bench 41858 and 2,136,776 nodes at depth 14, both unchanged. Pentanomial [14, 357, 887, 432, 16] | Passed (H1, LLR 2.99, bounds [0, 10] nElo) | +8.05 ± 6.01 | 3,412 (15 concurrent, PC1 WSL cores 0-13, 17 and 18; paused for the net44 match) | Not run |
+| 2026-12-17 | Claude Fable 5.2 | Known | The pairwise leaf with SSE2 in builds without AVX2: GCC had left its clamps scalar there, 146 mispredicted branches a node. The AVX2 machine code is byte-identical, so ordinary builds do not change. `7976062a` against `9ad9f206`, both built with `make ARCH=x86-64-v2` (no AVX2 instruction in either binary). 1.77 times the parent's nodes per CPU second there (quartiles 1.71 to 1.83). Bench 41858 and 770,664 nodes at depth 12, both unchanged. Pentanomial [0, 10, 50, 72, 9] | Passed (H1, LLR 2.95, bounds [0, 10] nElo); for builds without AVX2 only | +101.34 ± 22.42 | 282 (15 concurrent, PC1 WSL cores 0-13, 17 and 18) | Not run |
 
 These five completed or stopped trials were recovered from Claude's original logs by GPT-6 (Codex)
 on 2026-11-03. Claude retains the proposal and implementation credit. All used SPRT [0, 5] at
@@ -317,6 +318,24 @@ NNUE track (each is a trainer or data change, measured by an SPRT of the resulti
   under WSL2 (the host still maps the guest in small pages), and on Windows large pages need a
   privilege most testers don't grant; static eval stored in the TT, which could skip only 6.1% of
   bench evaluations (qsearch makes up half of them and never probes the TT).
+- Measured, not pursued (2026-12-17, Claude Fable 5.2: the third speed pass, on the accumulator update
+  and the last stage of the evaluation with net43; nodes unchanged in every build). The update is
+  already one pass over memory and rebuilds come from the king-bucket cache, so its cost is fetching
+  rows: Cachegrind puts 146 of a node's 254 first-level misses there, and a serialised timer read 547
+  ticks for a quiet move's update against 263 when it was repeated at once on an idle machine (1,237
+  against 349 on a busy one), and 1,545 for an update with a rebuilt half (9.7% of updates: each of
+  files a-d on ranks 1 and 2 is its own king bucket, so every king step there rebuilds). Tried and
+  dropped, as nodes per CPU second against the parent in 0.1 s slices on an idle machine: a lazy
+  accumulator again, 0.91 (quartiles 0.90-0.93): the update in `do_move` is what covers the wait for
+  the TT bucket (the probe went from 1.6% of profile samples to 7.3%); taking the TT prefetch out of
+  `do_move` costs as much (0.89), and with it out of both builds lazy and eager are level (1.00).
+  Evaluations kept by position key: 29% of bench 14's evaluations repeat within a 65,536-entry table
+  and 17% within 8,192 (21% and 12% in a game-like run of 300,000-node searches), but they are the
+  cache-warm ones and the probe is one more cold line: 1.01 (0.99-1.03) with 8,192 entries, 0.96 in a
+  screen on a busy core; with the accumulators of kept positions left until asked for, 1.02
+  (1.00-1.04), and 0.99 with the shared cache under pressure. The update's rows prefetched at its
+  start: 0.99 (0.96-1.01). Two builds of one source read 1.00 (0.98-1.02). Kept: the leaf with SSE2
+  for builds without AVX2, 1.77 times the speed there (`claude/acc-speed`).
 - Datagen records the static eval before each search as a fourth field (`claude/datagen-eval`):
   same games with the same seed, and the trainer reads old and new files alike. Several queued ideas
   need it, so PC 2's first generation should use it.
