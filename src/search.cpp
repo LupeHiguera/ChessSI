@@ -53,6 +53,31 @@ constexpr auto BehindKingBlocker = [] {
     return rays;
 }();
 
+// For two squares on a common rank, file or diagonal: the squares strictly between them, and every
+// square of that line. Both empty for any other pair.
+struct LineTables {
+    Bitboard between[64][64] = {};
+    Bitboard line[64][64] = {};
+};
+constexpr LineTables Lines = [] {
+    LineTables t{};
+    for (Square a = 0; a < 64; ++a)
+        for (Square b = 0; b < 64; ++b) {
+            int df = file_of(b) - file_of(a), dr = rank_of(b) - rank_of(a);
+            if (a == b || (df && dr && std::abs(df) != std::abs(dr)))
+                continue;
+            df = (df > 0) - (df < 0);
+            dr = (dr > 0) - (dr < 0);
+            for (int f = file_of(a) + df, r = rank_of(a) + dr; make_square(f, r) != b; f += df, r += dr)
+                t.between[a][b] |= square_bb(make_square(f, r));
+            for (int f = file_of(a), r = rank_of(a); unsigned(f) < 8 && unsigned(r) < 8; f += df, r += dr)
+                t.line[a][b] |= square_bb(make_square(f, r));
+            for (int f = file_of(a), r = rank_of(a); unsigned(f) < 8 && unsigned(r) < 8; f -= df, r -= dr)
+                t.line[a][b] |= square_bb(make_square(f, r));
+        }
+    return t;
+}();
+
 constexpr int PieceValue[7] = {100, 320, 330, 500, 900, 0, 0};
 
 // Search constants. A normal build compiles them in. `make TUNE=1` turns each into a UCI spin option
@@ -80,7 +105,7 @@ struct TuneRegistration {
 PARAM(RfpMargin, 77, 30, 200)
 PARAM(RfpDepth, 5, 2, 10)
 PARAM(NmpBase, 3, 1, 6)
-PARAM(NmpDepthDiv, 4, 2, 8)
+PARAM(NmpDepthDiv, 3, 2, 8)
 PARAM(NmpEvalDiv, 200, 50, 600)
 PARAM(NmpEvalMax, 3, 0, 6)
 PARAM(IirDepth, 4, 2, 8)
@@ -103,6 +128,8 @@ PARAM(LmrMoves, 4, 1, 10)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
+constexpr int DeeperMargin = 45;
+constexpr int ProbCutMargin = 280; // raw eval units above beta
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -208,6 +235,7 @@ struct Searcher {
     Piece pieceStack[MAX_PLY + 1] = {}; // piece that played it
     int evalStack[MAX_PLY + 1] = {};    // static eval at each ply of the current line; -VALUE_INF in check
     int16_t (*contHist)[ContHistStride] = nullptr; // the main thread's points to mainContHist
+    uint64_t rootNodes[64][64] = {}; // [from][to]: nodes spent under each root move, this whole search
 
     Searcher(Position& p, const SearchLimits& l) : pos(p), limits(l) {}
 
@@ -247,26 +275,55 @@ struct Searcher {
         return pos.piece_on(to_sq(m)) == NO_PIECE && move_type(m) != EN_PASSANT && move_type(m) != PROMOTION;
     }
 
+    // What quiet_gives_check needs of a position, the same for every move tried in it: the squares
+    // from which each piece type attacks the enemy king, and the pieces that alone stand between
+    // that king and one of our sliders. Filled at the first move asked about.
+    struct CheckSquares {
+        Bitboard direct[6]; // by piece type; none for a king
+        Bitboard blockers;
+        Square king = SQ_NONE;
+    };
+
+    void fill(CheckSquares& cs) const {
+        Color us = pos.side_to_move();
+        Square ksq = cs.king = pos.king_square(~us);
+        Bitboard occ = pos.pieces();
+        Bitboard bishops = pos.pieces(us, BISHOP) | pos.pieces(us, QUEEN), rooks = pos.pieces(us, ROOK) | pos.pieces(us, QUEEN);
+        cs.direct[PAWN] = PawnAttacks[~us][ksq];
+        cs.direct[KNIGHT] = KnightAttacks[ksq];
+        cs.direct[BISHOP] = bishop_attacks(ksq, occ);
+        cs.direct[ROOK] = rook_attacks(ksq, occ);
+        cs.direct[QUEEN] = cs.direct[BISHOP] | cs.direct[ROOK];
+        cs.direct[KING] = 0;
+        cs.blockers = 0;
+        for (Bitboard snipers = (bishop_attacks(ksq, 0) & bishops) | (rook_attacks(ksq, 0) & rooks); snipers;) {
+            Bitboard between = Lines.between[ksq][pop_lsb(snipers)] & occ;
+            if (between && !(between & (between - 1)))
+                cs.blockers |= between;
+        }
+    }
+
     // Whether quiet move m gives check: directly from its new square, or by uncovering one of our
     // sliders on the enemy king. Castling checks only through the rook's new square.
-    bool quiet_gives_check(Move m) const {
-        Color us = pos.side_to_move();
-        Square ksq = pos.king_square(~us), from = from_sq(m), to = to_sq(m);
-        Bitboard occ = (pos.pieces() ^ square_bb(from)) | square_bb(to);
+    //
+    // The enemy king is not in check now, so a slider reaches it from `to` exactly when `to` is one
+    // of the squares a slider on the king's square would reach (the piece's own old square cannot
+    // lie between: it would be giving check from there), and one of our other sliders reaches it
+    // exactly when the moved piece was the only one in between and leaves that line.
+    bool quiet_gives_check(Move m, CheckSquares& cs) const {
+        Square from = from_sq(m), to = to_sq(m);
         if (move_type(m) == CASTLING) {
+            Square ksq = pos.king_square(~pos.side_to_move());
             bool kingside = to > from;
             Square rookFrom = kingside ? from + 3 : from - 4, rookTo = kingside ? from + 1 : from - 1;
-            occ = (occ ^ square_bb(rookFrom)) | square_bb(rookTo);
+            Bitboard occ = (((pos.pieces() ^ square_bb(from)) | square_bb(to)) ^ square_bb(rookFrom)) | square_bb(rookTo);
             return rook_attacks(rookTo, occ) & square_bb(ksq);
         }
-        PieceType pt = type_of(pos.piece_on(from));
-        Bitboard direct = pt == PAWN ? PawnAttacks[us][to] : pt == KING ? 0 : attacks_bb(pt, to, occ);
-        if (direct & square_bb(ksq))
+        if (cs.king == SQ_NONE)
+            fill(cs);
+        if (cs.direct[type_of(pos.piece_on(from))] & square_bb(to))
             return true;
-        Bitboard sliders = ((bishop_attacks(ksq, occ) & (pos.pieces(us, BISHOP) | pos.pieces(us, QUEEN)))
-                            | (rook_attacks(ksq, occ) & (pos.pieces(us, ROOK) | pos.pieces(us, QUEEN))))
-                           & ~square_bb(from);
-        return sliders != 0;
+        return (cs.blockers & square_bb(from)) && !(Lines.line[cs.king][from] & square_bb(to));
     }
 
     // Assigns each move an ordering score, best first.
@@ -337,12 +394,20 @@ struct Searcher {
     // The network's eval plus what correction history has learned for these pawns.
     int corrected_eval() {
         Color us = pos.side_to_move();
-        int nonPawn = nonPawnCorrHist[us][WHITE][nonpawn_index(pos, WHITE)]
-                    + nonPawnCorrHist[us][BLACK][nonpawn_index(pos, BLACK)];
-        int pieces = pieceCorrHist[us][0][piece_index(pos, KNIGHT, BISHOP)] * CorrMinor
-                   + pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)] * CorrMajor;
-        int correction = (corrHist[us][pawn_index(pos)] + nonPawn / 2 + pieces / 64) / 16;
-        return std::clamp(evaluate(pos) + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
+        // The five entries lie anywhere in 320 KB of tables and are seldom in the first-level
+        // cache: start loading them, evaluate, then read them.
+        const int16_t* pawn = &corrHist[us][pawn_index(pos)];
+        const int16_t* nonPawnWhite = &nonPawnCorrHist[us][WHITE][nonpawn_index(pos, WHITE)];
+        const int16_t* nonPawnBlack = &nonPawnCorrHist[us][BLACK][nonpawn_index(pos, BLACK)];
+        const int16_t* minor = &pieceCorrHist[us][0][piece_index(pos, KNIGHT, BISHOP)];
+        const int16_t* major = &pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)];
+        for (const int16_t* entry : {pawn, nonPawnWhite, nonPawnBlack, minor, major})
+            __builtin_prefetch(entry);
+        int raw = evaluate(pos);
+        int nonPawn = *nonPawnWhite + *nonPawnBlack;
+        int pieces = *minor * CorrMinor + *major * CorrMajor;
+        int correction = (*pawn + nonPawn / 2 + pieces / 64) / 16;
+        return std::clamp(raw + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
     }
 
     // Moves the entry toward the search result, more for deeper searches; the gravity term
@@ -555,6 +620,18 @@ struct Searcher {
             improving = prev == -VALUE_INF || staticEval > prev;
         }
 
+        // Static eval difference (Stockfish): the opponent's quiet move that lowered our eval gains
+        // butterfly history, one that raised it loses some.
+        if (!inCheck && !root && !excludedMove && moveStack[ply - 1] != MOVE_NONE
+            && evalStack[ply - 1] != -VALUE_INF && pos.captured_piece() == NO_PIECE
+            && move_type(moveStack[ply - 1]) != PROMOTION) {
+            Move prev = moveStack[ply - 1];
+            int16_t& e = history[~pos.side_to_move()][from_sq(prev)][to_sq(prev)];
+            int h = e;
+            gravity(h, std::clamp(-23 * (evalStack[ply - 1] + staticEval), -4300, 3200) + 1400);
+            e = int16_t(h);
+        }
+
         // The TT score, where its bound allows, is a sharper estimate than the static eval: an exact
         // score, a lower bound above it or an upper bound below it replaces it for reverse futility and
         // null-move pruning (as in Stockfish and most engines). Improving still uses the static eval.
@@ -602,6 +679,43 @@ struct Searcher {
         if (!root && !excludedMove && depth >= IirDepth && ttMove == MOVE_NONE)
             --depth;
 
+        // ProbCut (Stockfish, Obsidian, PlentyChess, Stormphrax): a capture that wins enough by SEE and
+        // holds a null-window search four plies shallower at beta + ProbCutMargin will almost surely
+        // beat beta at full depth. Quiescence screens each capture first. Not tried when the TT
+        // already says the score is below that bound.
+        if (!pvNode && !inCheck && !excludedMove && depth >= 5 && std::abs(beta) < VALUE_MATE_IN_MAX_PLY
+            && !(ttDepth >= depth - 3 && ttScore < beta + ProbCutMargin)) {
+            int probcutBeta = beta + ProbCutMargin;
+            int seeThreshold = (probcutBeta - staticEval) * 3 / 10; // raw eval units to SEE units (337 to 100)
+            MoveList noisy;
+            generate(pos, noisy, NOISY_MOVES);
+            int noisyScores[256 + ScorePad];
+            score_moves(noisy, noisyScores, MOVE_NONE, -1);
+            for (int i = 0; i < noisy.size; ++i) {
+                Move m = pick_move(noisy, noisyScores, i);
+                if (!see_ge(m, seeThreshold))
+                    continue;
+                Piece moved = pos.piece_on(from_sq(m));
+                if (!pos.do_move(m)) {
+                    pos.undo_move(m);
+                    continue;
+                }
+                moveStack[ply] = m;
+                pieceStack[ply] = moved;
+                doubleExt[ply + 1] = doubleExt[ply];
+                int v = -qsearch(-probcutBeta, -probcutBeta + 1, ply + 1);
+                if (v >= probcutBeta)
+                    v = -search(-probcutBeta, -probcutBeta + 1, depth - 4, ply + 1);
+                pos.undo_move(m);
+                if (stopped)
+                    return 0;
+                if (v >= probcutBeta) {
+                    TT.store(pos.key(), m, score_to_tt(v, ply), depth - 3, BOUND_LOWER);
+                    return v;
+                }
+            }
+        }
+
         MoveList list;
         generate(pos, list, ALL_MOVES);
         int scores[256 + ScorePad];
@@ -613,6 +727,7 @@ struct Searcher {
         int legalMoves = 0;
         Move quietsTried[256];
         int quietCount = 0;
+        CheckSquares checkSquares;
 
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
@@ -625,13 +740,13 @@ struct Searcher {
             // kept us out of a mate score. Half as many when the eval is not improving.
             // Moves that give check are kept.
             if (!pvNode && !inCheck && quiet && depth <= LmpDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2) && !quiet_gives_check(m))
+                && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2) && !quiet_gives_check(m, checkSquares))
                 continue;
 
             // Futility pruning: if even a generous margin over the static
             // eval cannot reach alpha, a quiet move will not either, unless it gives check.
             if (!pvNode && !inCheck && quiet && depth <= FutDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m)) {
+                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m, checkSquares)) {
                 // The pruned quiets could have reached the futility value, so the node's upper bound
                 // is no lower than that (as Stockfish lifts bestValue to futilityValue).
                 if (std::abs(staticEval + FutMargin * depth) < VALUE_MATE_IN_MAX_PLY)
@@ -675,6 +790,7 @@ struct Searcher {
             ++legalMoves;
             moveStack[ply] = m;
             pieceStack[ply] = moved;
+            uint64_t nodesBefore = nodes;
 
             int newDepth = depth - 1 + extension;
             doubleExt[ply + 1] = doubleExt[ply] + (extension == 2);
@@ -699,12 +815,19 @@ struct Searcher {
                     r = std::clamp(r, 0, depth - 2);
                 }
                 score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
-                if (score > alpha && r > 0)
-                    score = -search(-alpha - 1, -alpha, newDepth, ply + 1);
+                // The reduced search beat alpha: re-search at full depth, a ply deeper when it beat the
+                // best score by a wide margin, a ply shallower when it barely did (Stockfish).
+                if (score > alpha && r > 0) {
+                    int reDepth = newDepth + (score > best + DeeperMargin + 2 * newDepth) - (score < best + newDepth);
+                    if (reDepth > newDepth - r)
+                        score = -search(-alpha - 1, -alpha, reDepth, ply + 1);
+                }
                 if (score > alpha && score < beta)
                     score = -search(-beta, -alpha, newDepth, ply + 1);
             }
             pos.undo_move(m);
+            if (root)
+                rootNodes[from_sq(m)][to_sq(m)] += nodes - nodesBefore;
             if (stopped)
                 return 0;
 
@@ -964,6 +1087,11 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
             double scale = StabilityScale[stability];
             if (depth > 1) // a 100 cp drop doubles the time, a 100 cp rise halves it
                 scale *= std::exp2(std::clamp(prevScore - score, -100, 100) / 100.0);
+            // Node-based (after Alexandria and Ethereal): the share of this search's nodes spent under
+            // the best move. A clear choice takes most of them and stops sooner, a close one takes
+            // longer. 1.0 at a share of 0.7, so the average time stays about the same.
+            if (depth > 7 && s.nodes && result.best != MOVE_NONE)
+                scale *= (1.5 - double(s.rootNodes[from_sq(result.best)][to_sq(result.best)]) / double(s.nodes)) * 1.25;
             s.softLimit = std::max<int64_t>(1, std::min(s.hardLimit, int64_t(double(s.baseSoft) * scale)));
         }
 
