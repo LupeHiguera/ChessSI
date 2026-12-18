@@ -156,6 +156,7 @@ struct FeatureRegistration {
 FEATURE(FiftyScale) // the network's eval shrinks toward zero as the fifty-move counter runs
 FEATURE(TtCutDepth) // a TT cutoff on a fail high needs an entry one ply deeper than the node
 FEATURE(UpcomingRep) // a node that can repeat a position of its line in one move is worth at least a draw
+FEATURE(CounterMove) // the quiet move that last refuted the previous move is ordered after the killers
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -247,6 +248,7 @@ struct Searcher {
     Move pv[MAX_PLY + 1][MAX_PLY + 1];
     int pvLength[MAX_PLY + 1];
     Move killers[MAX_PLY + 1][2] = {};
+    Move counterMoves[12][64] = {}; // CounterMove: [piece][to] of the previous move -> the quiet that cut
     int16_t history[2][64][64] = {}; // [side to move][from][to], quiet moves only
     int16_t ownCorrHist[2][CorrHistSize] = {};
     int16_t (*corrHist)[CorrHistSize] = ownCorrHist; // the main thread's points to mainCorrHist
@@ -354,6 +356,8 @@ struct Searcher {
 
     // Assigns each move an ordering score, best first.
     void score_moves(MoveList& list, int* scores, Move ttMove, int ply) {
+        Move counter = CounterMove && ply >= 1 && moveStack[ply - 1] != MOVE_NONE
+                           ? counterMoves[pieceStack[ply - 1]][to_sq(moveStack[ply - 1])] : MOVE_NONE;
         for (int i = 0; i < list.size; ++i) {
             Move m = list.moves[i];
             if (m == ttMove)
@@ -373,6 +377,8 @@ struct Searcher {
                 scores[i] = 80'000;
             else if (ply >= 0 && m == killers[ply][1])
                 scores[i] = 70'000;
+            else if (CounterMove && m == counter) // above every quiet score (within +/-49,152)
+                scores[i] = 60'000;
             else if (ply >= 0) {
                 scores[i] = history[pos.side_to_move()][from_sq(m)][to_sq(m)];
                 for (int back = 1; back <= 2; ++back)
@@ -881,6 +887,8 @@ struct Searcher {
                                 killers[ply][1] = killers[ply][0];
                                 killers[ply][0] = m;
                             }
+                            if (CounterMove && !root && moveStack[ply - 1] != MOVE_NONE)
+                                counterMoves[pieceStack[ply - 1]][to_sq(moveStack[ply - 1])] = m;
                             // Linear in depth and capped, as in Stockfish 15. The old depth² bonus
                             // (100 at depth 10 against the 16,384 limit) never let gravity act, and
                             // kept history too small for any threshold on it to matter.
