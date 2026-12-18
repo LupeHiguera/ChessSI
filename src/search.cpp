@@ -164,6 +164,7 @@ FEATURE(CaptFutility) // futility pruning for captures: eval + victim + margin s
 constexpr int CaptFutValue[6] = {231, 867, 916, 1416, 2817, 0};
 FEATURE(LmrCheck) // late quiet moves that give check are reduced too, a ply less than the others
 FEATURE(FutLmrDepth) // quiet futility on the depth after the late move reduction, with a base margin
+FEATURE(RfpCorr) // the reverse futility margin grows with the size of the eval's history correction
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -271,6 +272,7 @@ struct Searcher {
     int evalStack[MAX_PLY + 1] = {};    // static eval at each ply of the current line; -VALUE_INF in check
     int16_t (*contHist)[ContHistStride] = nullptr; // the main thread's points to mainContHist
     uint64_t rootNodes[64][64] = {}; // [from][to]: nodes spent under each root move, this whole search
+    int lastCorrection = 0; // RfpCorr: the correction history's term in the last corrected_eval
 
     Searcher(Position& p, const SearchLimits& l) : pos(p), limits(l) {}
 
@@ -458,6 +460,8 @@ struct Searcher {
         int nonPawn = *nonPawnWhite + *nonPawnBlack;
         int pieces = *minor * CorrMinor + *major * CorrMajor;
         int correction = (*pawn + nonPawn / 2 + pieces / 64) / 16;
+        if (RfpCorr)
+            lastCorrection = correction;
         return std::clamp(raw + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
     }
 
@@ -671,6 +675,7 @@ struct Searcher {
         }
 
         int staticEval = inCheck ? -VALUE_INF : corrected_eval();
+        int rfpCorr = RfpCorr && !inCheck ? std::abs(lastCorrection) * 13 / 20 : 0; // Reckless: 0.65 x |correction|
         evalStack[ply] = staticEval;
         // Improving: the static eval is above the one at our previous move (two plies back, or four
         // when that node was in check; true when neither is known), as in Stockfish.
@@ -710,7 +715,7 @@ struct Searcher {
             && pos.rule50() + depth < 100
             && std::abs(beta) < VALUE_MATE_IN_MAX_PLY
             && (pos.pieces(pos.side_to_move()) & ~(pos.pieces(PAWN) | pos.pieces(KING)))) {
-            if (std::abs(eval) < VALUE_MATE_IN_MAX_PLY && eval - RfpMargin * (depth - improving) >= beta)
+            if (std::abs(eval) < VALUE_MATE_IN_MAX_PLY && eval - RfpMargin * (depth - improving) - rfpCorr >= beta)
                 // A static advantage cannot override stalemate.
                 return has_legal_move() ? eval : 0;
         }
