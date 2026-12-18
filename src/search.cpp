@@ -103,6 +103,7 @@ PARAM(LmrMoves, 4, 1, 10)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
+constexpr int DeeperMargin = 45;
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -556,6 +557,18 @@ struct Searcher {
             improving = prev == -VALUE_INF || staticEval > prev;
         }
 
+        // Static eval difference (Stockfish): the opponent's quiet move that lowered our eval gains
+        // butterfly history, one that raised it loses some.
+        if (!inCheck && !root && !excludedMove && moveStack[ply - 1] != MOVE_NONE
+            && evalStack[ply - 1] != -VALUE_INF && pos.captured_piece() == NO_PIECE
+            && move_type(moveStack[ply - 1]) != PROMOTION) {
+            Move prev = moveStack[ply - 1];
+            int16_t& e = history[~pos.side_to_move()][from_sq(prev)][to_sq(prev)];
+            int h = e;
+            gravity(h, std::clamp(-23 * (evalStack[ply - 1] + staticEval), -4300, 3200) + 1400);
+            e = int16_t(h);
+        }
+
         // The TT score, where its bound allows, is a sharper estimate than the static eval: an exact
         // score, a lower bound above it or an upper bound below it replaces it for reverse futility and
         // null-move pruning (as in Stockfish and most engines). Improving still uses the static eval.
@@ -701,8 +714,13 @@ struct Searcher {
                     r = std::clamp(r, 0, depth - 2);
                 }
                 score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
-                if (score > alpha && r > 0)
-                    score = -search(-alpha - 1, -alpha, newDepth, ply + 1);
+                // The reduced search beat alpha: re-search at full depth, a ply deeper when it beat the
+                // best score by a wide margin, a ply shallower when it barely did (Stockfish).
+                if (score > alpha && r > 0) {
+                    int reDepth = newDepth + (score > best + DeeperMargin + 2 * newDepth) - (score < best + newDepth);
+                    if (reDepth > newDepth - r)
+                        score = -search(-alpha - 1, -alpha, reDepth, ply + 1);
+                }
                 if (score > alpha && score < beta)
                     score = -search(-beta, -alpha, newDepth, ply + 1);
             }
