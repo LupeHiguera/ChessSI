@@ -159,6 +159,9 @@ FEATURE(UpcomingRep) // a node that can repeat a position of its line in one mov
 FEATURE(CounterMove) // the quiet move that last refuted the previous move is ordered after the killers
 FEATURE(ContHist4) // continuation history also follows our own move four plies back
 FEATURE(QsFailFirm) // quiescence fail highs return the midpoint of their score and beta
+FEATURE(CaptFutility) // futility pruning for captures: eval + victim + margin still at or below alpha
+// Stockfish's piece values times 1.11 (its 304 units per 100 cp to ChessSI's 337), raw eval units.
+constexpr int CaptFutValue[6] = {231, 867, 916, 1416, 2817, 0};
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -810,6 +813,14 @@ struct Searcher {
                     best = std::max(best, staticEval + FutMargin * depth);
                 continue;
             }
+
+            // CaptFutility (Stockfish): even with the victim's value and a margin that grows with the
+            // depth, the static eval stays at or below alpha. Captures that give check are kept.
+            if (CaptFutility && !pvNode && !inCheck && !quiet && move_type(m) == NORMAL && depth <= 8
+                && best > -VALUE_MATE_IN_MAX_PLY
+                && staticEval + 260 + 264 * (depth - 1) + CaptFutValue[type_of(pos.piece_on(to_sq(m)))] <= alpha
+                && !quiet_gives_check(m, checkSquares))
+                continue;
 
             // SEE pruning: near the leaves, skip a move that loses more material in the exchange
             // on its target square than a depth-scaled margin (wider for captures).
