@@ -153,6 +153,7 @@ struct FeatureRegistration {
 #define FEATURE(name) constexpr bool name = false;
 #endif
 
+FEATURE(FiftyScale) // the network's eval shrinks toward zero as the fifty-move counter runs
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -427,6 +428,8 @@ struct Searcher {
         for (const int16_t* entry : {pawn, nonPawnWhite, nonPawnBlack, minor, major})
             __builtin_prefetch(entry);
         int raw = evaluate(pos);
+        if (FiftyScale) // Obsidian's damping, before the correction as in Stockfish's evaluate()
+            raw = raw * (200 - pos.rule50()) / 200;
         int nonPawn = *nonPawnWhite + *nonPawnBlack;
         int pieces = *minor * CorrMinor + *major * CorrMajor;
         int correction = (*pawn + nonPawn / 2 + pieces / 64) / 16;
