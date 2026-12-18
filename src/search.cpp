@@ -105,7 +105,7 @@ struct TuneRegistration {
 PARAM(RfpMargin, 77, 30, 200)
 PARAM(RfpDepth, 5, 2, 10)
 PARAM(NmpBase, 3, 1, 6)
-PARAM(NmpDepthDiv, 4, 2, 8)
+PARAM(NmpDepthDiv, 3, 2, 8)
 PARAM(NmpEvalDiv, 200, 50, 600)
 PARAM(NmpEvalMax, 3, 0, 6)
 PARAM(IirDepth, 4, 2, 8)
@@ -128,6 +128,7 @@ PARAM(LmrMoves, 4, 1, 10)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
+constexpr int DeeperMargin = 45;
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -233,6 +234,7 @@ struct Searcher {
     Piece pieceStack[MAX_PLY + 1] = {}; // piece that played it
     int evalStack[MAX_PLY + 1] = {};    // static eval at each ply of the current line; -VALUE_INF in check
     int16_t (*contHist)[ContHistStride] = nullptr; // the main thread's points to mainContHist
+    uint64_t rootNodes[64][64] = {}; // [from][to]: nodes spent under each root move, this whole search
 
     Searcher(Position& p, const SearchLimits& l) : pos(p), limits(l) {}
 
@@ -617,6 +619,18 @@ struct Searcher {
             improving = prev == -VALUE_INF || staticEval > prev;
         }
 
+        // Static eval difference (Stockfish): the opponent's quiet move that lowered our eval gains
+        // butterfly history, one that raised it loses some.
+        if (!inCheck && !root && !excludedMove && moveStack[ply - 1] != MOVE_NONE
+            && evalStack[ply - 1] != -VALUE_INF && pos.captured_piece() == NO_PIECE
+            && move_type(moveStack[ply - 1]) != PROMOTION) {
+            Move prev = moveStack[ply - 1];
+            int16_t& e = history[~pos.side_to_move()][from_sq(prev)][to_sq(prev)];
+            int h = e;
+            gravity(h, std::clamp(-23 * (evalStack[ply - 1] + staticEval), -4300, 3200) + 1400);
+            e = int16_t(h);
+        }
+
         // The TT score, where its bound allows, is a sharper estimate than the static eval: an exact
         // score, a lower bound above it or an upper bound below it replaces it for reverse futility and
         // null-move pruning (as in Stockfish and most engines). Improving still uses the static eval.
@@ -738,6 +752,7 @@ struct Searcher {
             ++legalMoves;
             moveStack[ply] = m;
             pieceStack[ply] = moved;
+            uint64_t nodesBefore = nodes;
 
             int newDepth = depth - 1 + extension;
             doubleExt[ply + 1] = doubleExt[ply] + (extension == 2);
@@ -762,12 +777,19 @@ struct Searcher {
                     r = std::clamp(r, 0, depth - 2);
                 }
                 score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
-                if (score > alpha && r > 0)
-                    score = -search(-alpha - 1, -alpha, newDepth, ply + 1);
+                // The reduced search beat alpha: re-search at full depth, a ply deeper when it beat the
+                // best score by a wide margin, a ply shallower when it barely did (Stockfish).
+                if (score > alpha && r > 0) {
+                    int reDepth = newDepth + (score > best + DeeperMargin + 2 * newDepth) - (score < best + newDepth);
+                    if (reDepth > newDepth - r)
+                        score = -search(-alpha - 1, -alpha, reDepth, ply + 1);
+                }
                 if (score > alpha && score < beta)
                     score = -search(-beta, -alpha, newDepth, ply + 1);
             }
             pos.undo_move(m);
+            if (root)
+                rootNodes[from_sq(m)][to_sq(m)] += nodes - nodesBefore;
             if (stopped)
                 return 0;
 
@@ -1027,6 +1049,11 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
             double scale = StabilityScale[stability];
             if (depth > 1) // a 100 cp drop doubles the time, a 100 cp rise halves it
                 scale *= std::exp2(std::clamp(prevScore - score, -100, 100) / 100.0);
+            // Node-based (after Alexandria and Ethereal): the share of this search's nodes spent under
+            // the best move. A clear choice takes most of them and stops sooner, a close one takes
+            // longer. 1.0 at a share of 0.7, so the average time stays about the same.
+            if (depth > 7 && s.nodes && result.best != MOVE_NONE)
+                scale *= (1.5 - double(s.rootNodes[from_sq(result.best)][to_sq(result.best)]) / double(s.nodes)) * 1.25;
             s.softLimit = std::max<int64_t>(1, std::min(s.hardLimit, int64_t(double(s.baseSoft) * scale)));
         }
 
