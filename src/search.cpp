@@ -166,6 +166,7 @@ FEATURE(LmrCheck) // late quiet moves that give check are reduced too, a ply les
 FEATURE(FutLmrDepth) // quiet futility on the depth after the late move reduction, with a base margin
 FEATURE(RfpCorr) // the reverse futility margin grows with the size of the eval's history correction
 FEATURE(RefuteShift) // a late move that beat the reply refuting its siblings, only to lose to another, gets a ply more
+FEATURE(TtEvalGap) // late quiets reduce a ply less where the TT's bound lies a pawn or more from the static eval
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
@@ -907,6 +908,11 @@ struct Searcher {
                     if (!improving)
                         ++r;
                     if (LmrCheck && pos.in_check()) // the move gives check
+                        --r;
+                    // TtEvalGap: a TT bound has already moved this node's value a pawn or more away from
+                    // its static eval (more than correction history ever adds, 192), so the eval misses
+                    // something here: a ply less.
+                    if (TtEvalGap && std::abs(eval - staticEval) >= NormalizeScore)
                         --r;
                     int qh = history[us][from_sq(m)][to_sq(m)];
                     for (int back : {1, 2})
