@@ -1608,6 +1608,8 @@ def train_streaming(args):
                         break
                     g_i, parts = item
                     m = sum(len(p["white"]) for p in parts)
+                    if m == 0:  # only validation shards in this group (an epoch's last group can be one shard)
+                        continue
                     n_chunks = max(1, (m + block - 1) // block)
                     cols = tuple(parts[0].keys())
                     for k in range(n_chunks):
