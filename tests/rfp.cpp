@@ -19,7 +19,7 @@ void check(const char* name, const std::string& fen, int depth, int alpha, int b
     const std::string originalFen = pos.fen();
     const uint64_t originalKey = pos.key();
     const bool originalDraw = pos.is_draw();
-    const int staticEval = evaluate(pos);
+    const int staticEval = evaluate(pos) * MatScale[popcount(pos.pieces())] / 1024; // as the search scales it
     Search::clear(); // all search state, so each probe starts fresh
     Search::stop = expected == Stop;
     SearchLimits limits;
@@ -69,7 +69,7 @@ void check_context(const char* name, bool throughNull) {
     const std::string contextFen = pos.fen();
     const uint64_t contextKey = pos.key();
     const bool contextDraw = pos.is_draw();
-    const int staticEval = evaluate(pos);
+    const int staticEval = evaluate(pos) * MatScale[popcount(pos.pieces())] / 1024; // as the search scales it
     Search::clear(); // all search state, so each probe starts fresh
     Search::stop = false;
     SearchLimits limits;
@@ -80,7 +80,7 @@ void check_context(const char* name, bool throughNull) {
     s.moveStack[ply - 1] = predecessor;
     const int score = s.search(0, 1, 3, ply);
     bool ok = !s.stopped && s.nodes == 1 && score == staticEval
-           && staticEval - 450 >= 1
+           && staticEval - RfpMargin * 3 >= 1 // eligible at this depth of 3 with the widest margin
            && pos.rule50() == (throughNull ? 2 : 1)
            && pos.fen() == contextFen && pos.key() == contextKey
            && pos.is_draw() == contextDraw

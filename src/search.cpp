@@ -131,6 +131,16 @@ PARAM(CorrMajor, 32, 0, 128)
 constexpr int DeeperMargin = 45;
 constexpr int ProbCutMargin = 280; // raw eval units above beta
 
+// The network's evaluation times MatScale[pieces on the board] / 1024. A given evaluation wins less often with
+// fewer pieces: in 20 million self-play positions of generation 30 the scale S that best fits
+// result = sigmoid(score / S) is 285 with 27 or more pieces, 305 at 19 to 22, 335 at 11 to 14, 380 at 7 to 10
+// and 470 at 6 or fewer (generation 28: 285 up to 405). The table is 1 - 0.535 * exp(-pieces / 9.13), fitted to
+// the mean of the two batches' 285 / S and set to 1024 at 32 pieces, so middlegame evaluations do not change.
+constexpr int MatScale[33] = {
+    484, 542, 593, 640, 681, 719, 752, 782, 809, 833, 855,
+    874, 891, 907, 921, 933, 944, 954, 963, 971, 978, 985,
+    991, 996, 1001, 1005, 1008, 1012, 1015, 1017, 1020, 1022, 1024};
+
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
     int r[64][64] = {};
@@ -403,7 +413,7 @@ struct Searcher {
         const int16_t* major = &pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)];
         for (const int16_t* entry : {pawn, nonPawnWhite, nonPawnBlack, minor, major})
             __builtin_prefetch(entry);
-        int raw = evaluate(pos);
+        int raw = evaluate(pos) * MatScale[popcount(pos.pieces())] / 1024;
         int nonPawn = *nonPawnWhite + *nonPawnBlack;
         int pieces = *minor * CorrMinor + *major * CorrMajor;
         int correction = (*pawn + nonPawn / 2 + pieces / 64) / 16;
