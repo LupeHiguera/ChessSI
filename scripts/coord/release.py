@@ -18,7 +18,10 @@ from ledger import Ledger, home, install, items, require, wire
 from resources import state
 
 
-def bundle(commit, repo=HERE):
+def bundle(commit):
+    # Git applies the current subdirectory as a second filter even
+    # for a subtree revision. Always archive from the checkout root.
+    repo = HERE.parents[1]
     require(re.fullmatch('[a-f0-9]{40}',commit),'give the full reviewed commit')
     data = subprocess.check_output(['git','--no-replace-objects','archive','--format=tar',
                                     commit+':scripts/coord'],cwd=repo,timeout=30)

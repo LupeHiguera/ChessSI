@@ -264,6 +264,25 @@ class ReleaseCases:
         self.assertEqual(results['calls'][0]['brier'],.75**2)
         self.assertEqual(results['families']['eval']['finished'],0)
 
+    def test_archive_uses_checkout_root_for_subtree(self):
+        from io import BytesIO
+        import tarfile
+        source = self.path/'checkout/scripts/coord'
+        commit = 'f'*40
+        names = ('bootstrap.py','ledger.py','release.py','coord','coord.py','coord.cmd','config.json')
+        data = BytesIO()
+        with tarfile.open(fileobj=data,mode='w:') as tar:
+            for name in names:
+                entry = tarfile.TarInfo(name)
+                entry.size = 1
+                tar.addfile(entry,BytesIO(b'x'))
+        def read(command,cwd,timeout):
+            self.assertEqual(cwd,self.path/'checkout')
+            self.assertEqual(command[-1],commit+':scripts/coord')
+            return data.getvalue()
+        with patch.object(release,'HERE',source),patch.object(subprocess,'check_output',read):
+            self.assertEqual(release.bundle(commit),dict.fromkeys(names,b'x'))
+
     def test_pinned_release_recovery_and_integrity(self):
         commit = 'a'*40
         root = ledger.HERE
