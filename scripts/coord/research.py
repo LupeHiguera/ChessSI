@@ -87,6 +87,23 @@ def underway(path):
         return False
 
 
+def check_conflict(current, prior, digest):
+    evidence,_,_,size = matchlog.inspect(current['log'],prior)
+    require(matchlog.conflict(evidence),'expected a contradictory end, review the finished result')
+    require(evidence['bytes']==size and evidence['sha256']==digest,
+            'review the complete current log hash')
+    return evidence
+
+
+def conflict_reviewer(ledger, trial):
+    # Only the other named participant in a two-agent installation. Identities
+    # are cooperative, not authenticated. A new session name is not a peer.
+    people = ledger.cfg.get('holders',{}).get('cores',{})
+    require(isinstance(people,dict) and len(people)==2 and trial['agent'] in people,
+            'two known agents required to review conflicting evidence')
+    return next(person for person in people if person!=trial['agent'])
+
+
 def test(ledger, args):
     name = args.name or args.ref
     require(name and re.fullmatch(r'[\w.+-]+',name), 'name the test')
@@ -126,14 +143,20 @@ def test(ledger, args):
                     # A complete log with incompatible end markers is neither
                     # lost nor a valid verdict. Bind the manual review to the
                     # exact bytes, keeping raw counts outside verified totals.
-                    evidence,_,_,size = matchlog.inspect(data['log'],prior)
-                    require(matchlog.conflict(evidence),'expected a contradictory end, review the finished result')
-                    require(evidence['bytes']==size and evidence['sha256']==args.conflicting_log,
-                            'review the complete current log hash')
+                    evidence = check_conflict(data,prior,args.conflicting_log)
                     require(not args.games and args.core_hours is None,
                             'conflicting evidence has no verified games or price')
+                    peer = conflict_reviewer(ledger,prev)
+                    reviewed = next((r for r in reversed(rows) if r['type']=='review' and
+                                     r['target']=='test:'+prev['name'] and r['agent']==peer),None)
+                    require(reviewed and reviewed['seq']>prev['seq'] and
+                            reviewed['verdict']=='no-objection' and
+                            reviewed.get('registration')==data['registration'] and
+                            reviewed.get('conflicting_log')==args.conflicting_log,
+                            'need current peer review of this exact conflicting log by '+peer)
                     return dict(type='test',event='stopped',**data,note=args.note,games=0,
-                                conflicting_log=True,log_state=evidence,prior_observation=prior,
+                                conflicting_log=True,review=reviewed['id'],
+                                log_state=evidence,prior_observation=prior,
                                 forfeits=evidence['flags'])
                 try:
                     evidence = matchlog.inspect(data['log'],prior)[0]
@@ -313,10 +336,23 @@ def owner(ledger, args):
     def record(rows):
         if command=='review':
             require(re.fullmatch(r'(?:pr:[1-9][0-9]*|test:[\w.+-]+)',args.target), 'review target')
-            if args.target.startswith('test:'):
-                resolve(rows,args.target[5:])
-            return dict(type='review',target=args.target,verdict=args.verdict,checked=args.checked,
-                        why=args.why,head=sha(args.head) if args.head else None)
+            target = args.target
+            extra = {}
+            is_test = target.startswith('test:')
+            if is_test:
+                alias = resolve(rows,target[5:])
+                trial = latest(rows,'test','name')[alias['name']]
+                target = 'test:'+trial['name']
+            if args.conflicting_log is not None:
+                require(is_test and args.head is None,'conflicting log needs a test target without --head')
+                require(trial['event']=='started','review a started test only')
+                require(ledger.agent==conflict_reviewer(ledger,trial),'only the other agent may review the log')
+                require(args.checked.strip() and args.why.strip(),'explain both checks and conclusion')
+                ref = trial['registration']
+                check_conflict(trial,matchlog.previous(rows,ref),args.conflicting_log)
+                extra = dict(registration=ref,conflicting_log=args.conflicting_log)
+            return dict(type='review',target=target,verdict=args.verdict,checked=args.checked,
+                        why=args.why,head=sha(args.head) if args.head else None,**extra)
         require(args.pr>0, 'positive PR number')
         if command=='head':
             return dict(type='head',pr=args.pr,head=sha(args.head))

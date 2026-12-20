@@ -363,7 +363,10 @@ class RecoveryCases:
             f.write(b'appendix\n')
         self.h.reject('current log hash',self.a,*stop,'--conflicting-log',digest)
         review = self.do(self.c,'status')['tests'][0]['review_digest']
+        self.h.reject('peer review',self.a,*stop,'--conflicting-log',review)
+        approval = self.conflict_review(review)
         row = self.do(self.a,*stop,'--conflicting-log',review)
+        self.assertEqual(row['review'],approval['id'])
         self.assertEqual((row['games'],row['log_state']['games']),(0,100))
         self.assertEqual(row['log_state']['sha256'],review)
         self.assertTrue(row['conflicting_log'])
@@ -392,3 +395,86 @@ class RecoveryCases:
         for invalid in ('14','14,14','14,19','1,2,3','14,-1','14,64','14, 15'):
             with self.assertRaises(Refused):
                 cross.native_cores(invalid,reserved|{64})
+
+    def conflict_review(self, digest, verdict='no-objection', target='test:trial'):
+        return self.do(self.c,'review','--target',target,'--conflicting-log',digest,
+                       '--checked','pair log and settings','--why','fixture only','--verdict',verdict)
+
+    def extra_play(self):
+        self.h.final_log()
+        with self.h.log.open('ab') as f:
+            f.write(b'Started game 101 of 200 (A vs B)\n')
+            f.write(b'Finished game 101 (A vs B): 0-1 {White loses on time}\n')
+        return self.do(self.c,'status')['tests'][0]['review_digest']
+
+    def test_disputed_stop_requires_the_other_named_agent_and_the_latest_review(self):
+        self.h.register()
+        start = self.do(self.a,'test','start','trial')
+        digest = self.extra_play()
+        stop = ('test','stop','trial','--conflicting-log',digest,'--note','fixture')
+        normal = ('review','--target','test:trial','--checked','file','--why','fixture',
+                  '--verdict','no-objection')
+        for who in (self.a,'observer','peer'):
+            self.h.reject('other agent',who,*normal,'--conflicting-log',digest)
+        self.h.reject('test target',self.c,*normal,'--conflicting-log',digest,'--head','a'*40)
+        self.h.reject('explain',self.c,*normal,'--conflicting-log',digest,'--why',' ')
+        self.do(self.c,*normal)
+        self.h.reject('peer review',self.a,*stop)
+        self.conflict_review(digest)
+        # A newer objection must count even under a registration alias.
+        objection = self.conflict_review(digest,'objection','test:'+start['registration'])
+        self.assertEqual(objection['target'],'test:trial')
+        self.h.reject('peer review',self.a,*stop)
+        ok = self.conflict_review(digest)
+        closed = self.do(self.a,*stop)
+        self.assertEqual(closed['review'],ok['id'])
+        self.assertEqual(ok['registration'],closed['registration'])
+        self.h.reject('started test',self.c,*normal,'--conflicting-log',digest)
+
+    def test_disputed_stop_cannot_reuse_peer_review_after_append(self):
+        self.h.register()
+        self.do(self.a,'test','start','trial')
+        original = self.extra_play()
+        self.conflict_review(original)
+        with self.h.log.open('ab') as f:
+            f.write(b'updated file\n')
+        new = self.do(self.a,'status')['tests'][0]['review_digest']
+        self.assertNotEqual(original,new)
+        self.h.reject('peer review',self.a,'test','stop','trial','--conflicting-log',new,'--note','end')
+        self.h.reject('current log hash',self.c,'review','--target','test:trial',
+                      '--conflicting-log',original,'--verdict','no-objection','--checked','all','--why','x')
+        self.assertEqual(self.do(self.c,'status')['tests'][0]['phase'],'review')
+
+    def observe_live_fixture(self):
+        self.h.register()
+        self.do(self.a,'test','start','trial')
+        claim = self.claim(self.a,'original','match','14-17',3,*self.h.hooks(self.a))
+        self.h.log.write_bytes(b'Started game 1 of 200 (A vs B)\n')
+        self.do('monitor','watch','--once')
+        return claim
+
+    def test_conflict_flags_reach_only_verified_still_live_participants(self):
+        claim = self.observe_live_fixture()
+        self.extra_play()
+        self.claim(self.c,'later','probe',2,1,*self.h.hooks(self.c))
+        with patch.object(machine,'hook',return_value='flags') as hook:
+            self.do('monitor','watch','--once')
+            self.do('monitor','watch','--once')
+            self.assertEqual([(a.args[1]['id'],a.args[3]) for a in hook.call_args_list],[(claim,'flags')])
+        records = [r for r in ledger.items(self.root.read(),'incident') if r['kind']=='time-forfeit']
+        self.assertEqual(len(records),1)
+        self.assertEqual(records[0]['claims'],[claim])
+
+    def test_reviewed_stop_between_ticks_keeps_incident_without_calling_replacement(self):
+        claim = self.observe_live_fixture()
+        self.do(self.a,'release',claim)
+        self.claim(self.a,'original','match','14-17',3,*self.h.hooks(self.a))
+        digest = self.extra_play()
+        self.conflict_review(digest)
+        self.do(self.a,'test','stop','trial','--conflicting-log',digest,'--note','end')
+        with patch.object(machine,'hook') as hook:
+            self.do('monitor','watch','--once')
+            self.do('monitor','watch','--once')
+            hook.assert_not_called()
+        records = [r for r in ledger.items(self.root.read(),'incident') if r['kind']=='time-forfeit']
+        self.assertEqual([r['claims'] for r in records],[[]])

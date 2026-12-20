@@ -281,6 +281,17 @@ def load_summary(rows, ref):
                 samples=[r['id'] for r in seen])
 
 
+def last_participants(rows, registration, live):
+    # A pause or an appended game may be observed long after another
+    # match took over the same CPUs. Only retain exact live claim IDs
+    # recorded for this trial before a terminal or interrupted marker.
+    prior = next((r for r in reversed(rows) if r['type']=='load' and
+                  r['test']==registration and r.get('passive') is False and
+                  not r.get('paused') and r.get('log_state') and
+                  not r['log_state'].get('terminal') and not r['log_state'].get('interrupted')),None)
+    return [c for c in live if prior and c['id'] in prior['claims']]
+
+
 def observe_once(ledger, passive=False, memory=None):
     written = []
     mode = None if passive else transition(ledger)
@@ -336,16 +347,16 @@ def observe_once(ledger, passive=False, memory=None):
                 missing.append(test['name']+' '+str(error)[:200])
                 incident('log-unavailable','log/'+test['registration'],claims,1,test['name'])
                 continue
-            if matchlog.conflict(obs):
-                claims = []
-            elif obs.get('interrupted'):
-                active = [r for r in items(rows,'load') if r['test']==ref
-                          and not r.get('paused') and r.get('passive') is False]
-                prior_ids = active[-1]['claims'] if active else []
-                claims = [c for c in claims if c['id'] in prior_ids]
+            if matchlog.conflict(obs) or obs.get('interrupted'):
+                claims = last_participants(rows,ref,claims)
             log_range(ledger,test,snap,obs,passive,compact=bool(recalled))
             if memory is not None:
                 memory[ref] = obs
+        elif test['event']=='stopped' and test.get('conflicting_log') and test['forfeits']:
+            # The reviewer may close the disputed evidence between samples.
+            # Keep the incident even if no verified participant remains.
+            claims = last_participants(rows,test['registration'],claims)
+            count = test['forfeits']
         elif test['event']=='finished' and test['forfeits']:
             # A last-minute flag can land between the last tick and test finish.
             # Never send that incident to a job that started after this test.

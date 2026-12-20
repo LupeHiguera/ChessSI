@@ -167,6 +167,8 @@ def options(argv):
     words(p,'target','checked','why')
     p.add_argument('--verdict',choices=('no-objection','objection'),required=True)
     p.add_argument('--head')
+    p.add_argument('--conflicting-log',metavar='SHA256',
+                   help='review the exact bytes of a contradictory log for another agent')
     scoring = sub('score').add_mutually_exclusive_group()
     scoring.add_argument('--trials')
     scoring.add_argument('--only',help='comma-separated test names')
