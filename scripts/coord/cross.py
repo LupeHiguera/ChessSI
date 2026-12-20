@@ -74,10 +74,43 @@ def windows():
     raise Refused('J requires COORD_WINDOWS_PYTHON pointing to Windows Python 3.10+')
 
 
-def writer(root, who, end):
+def native_cores(spec, allowed):
+    if not spec:
+        return [None, None]
+    require(re.fullmatch(r'[0-9]+,[0-9]+',spec),'give two Windows writer cores')
+    cores = list(map(int,spec.split(',')))
+    require(len(set(cores))==2 and all(c in allowed and c<64 for c in cores),
+            'choose two distinct cores inside the reservation')
+    return cores
+
+
+def pin_native(core):
+    # Restrict this disposable writer only. One processor group is supported.
+    import ctypes
+    from ctypes import wintypes
+    mask = ctypes.c_size_t
+    require(os.name=='nt' and 0<=core<8*ctypes.sizeof(mask),'invalid native CPU')
+    kernel = ctypes.WinDLL('kernel32',use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.SetProcessAffinityMask.argtypes = [wintypes.HANDLE,mask]
+    kernel.GetProcessAffinityMask.argtypes = [wintypes.HANDLE,ctypes.POINTER(mask),ctypes.POINTER(mask)]
+    me = kernel.GetCurrentProcess()
+    eligible, system = mask(),mask()
+    def read():
+        require(kernel.GetProcessAffinityMask(me,ctypes.byref(eligible),ctypes.byref(system)),
+                'cannot read own Windows affinity')
+        return eligible.value
+    bit = 1<<core
+    require(read() & bit,'Windows writer CPU unavailable')
+    require(kernel.SetProcessAffinityMask(me,bit) and read()==bit,'cannot pin Windows writer')
+
+
+def writer(root, who, end, core=None):
     require(root.name.startswith('chesssi-coord-') and (root/'fixture').is_file(),
             'writer expects a temporary test ledger')
     require((os.name=='nt')==who.startswith('windows'),'wrong writer platform')
+    if core is not None:
+        pin_native(core)
     ledger = Ledger(root,who,who)
     body = root/'body.txt'
     options = SimpleNamespace(to='reader',body_file=body,relay=False,verbatim_file=None,
@@ -100,6 +133,7 @@ def writer(root, who, end):
 
 def stress(case,end):
     check(end,75)
+    cores = native_cores(os.getenv('COORD_WINDOWS_CORES'),os.sched_getaffinity(0))
     exe = windows()
     root = case.path
     require(str(root).startswith('/mnt/'), 'J requires a checkout on a shared drive')
@@ -125,7 +159,10 @@ def stress(case,end):
             name = ('windows' if i<2 else 'ubuntu') + str(i%2)
             args = ([exe,'-I','-B',win(__file__),'write',win(root)] if i<2 else
                     [sys.executable,'-I','-B',__file__,'write',str(root)])
-            workers[name] = subprocess.Popen(args+[name,str(end)],text=True,
+            args.extend([name,str(end)])
+            if i<2 and cores[i] is not None:
+                args.append(str(cores[i]))
+            workers[name] = subprocess.Popen(args,text=True,
                                   stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         barrier('start')
         sample()
@@ -174,6 +211,7 @@ def run(letter,case,args):
 
 if __name__=='__main__':
     if sys.argv[1]=='write':
-        writer(Path(sys.argv[2]),sys.argv[3],float(sys.argv[4]))
+        writer(Path(sys.argv[2]),sys.argv[3],float(sys.argv[4]),
+               int(sys.argv[5]) if len(sys.argv)==6 else None)
     elif sys.argv[1]=='busy':
         busy_loop(int(sys.argv[2]),float(sys.argv[3]))

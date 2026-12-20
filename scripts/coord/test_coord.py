@@ -151,7 +151,7 @@ class Coordination(ReleaseCases, RecoveryCases, TestCase):
 
     def test_dead_pid_renewal_and_release(self):
         k = self.claim(self.a,'a','probe','19',1)
-        self.h.reject('key belongs',self.c,'claim','--kind','probe','--key','a','--cores','19',
+        self.h.reject('overlap',self.c,'claim','--kind','probe','--key','a','--cores','19',
                       '--until',future(),'--pid',8)
         self.h.reject('claimant',self.c,'release',k)
         self.h.reject('extend',self.a,'renew',k,'--until',future(1))

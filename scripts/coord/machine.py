@@ -112,7 +112,9 @@ def script(root, agent, supplied):
 
 def hook(ledger, claim, event, action):
     agent = claim['agent']
-    name, _, data = script_bytes(ledger.root,agent,claim['hooks'][action],claim['hook_hashes'][action])
+    hashes = claim.get('hook_hashes')
+    require(isinstance(hashes,dict) and hashes.get(action),'missing registered hook fingerprint')
+    name, _, data = script_bytes(ledger.root,agent,claim['hooks'][action],hashes[action])
     file = ledger.root / 'hooks' / agent / name
     # No event text, user messages, or log data are used as code.
     seconds = ledger.cfg['hook_timeout']

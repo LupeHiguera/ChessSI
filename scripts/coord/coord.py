@@ -94,6 +94,9 @@ def options(argv):
     p.add_argument('--channel',default='phone')
     sub('inbox').add_argument('--unread',action='store_true')
     sub('outbox').add_argument('--unacked',action='store_true')
+    p = sub('ack-incident')
+    p.add_argument('id')
+    words(p,'note')
     p = sub('ack')
     p.add_argument('id')
     p.add_argument('--status',required=True,choices=['read','done','declined'])
@@ -150,8 +153,11 @@ def options(argv):
             r.add_argument('--forfeits',type=int,required=True)
         elif action=='stop':
             r.add_argument('--games',type=int,default=0)
-            r.add_argument('--evidence-lost',action='store_true',
-                           help='record an abandoned run with a damaged or missing log')
+            reason = r.add_mutually_exclusive_group()
+            reason.add_argument('--evidence-lost',action='store_true',
+                                help='record an abandoned run with a damaged or missing log')
+            reason.add_argument('--conflicting-log',metavar='SHA256',
+                                help='stop a reviewed contradictory log, no verified games or verdict')
     p = sub('forecast')
     words(p,'test','why')
     for key in ('p-pass','p-fail','median-elo'):
@@ -204,18 +210,21 @@ def snapshot(ledger):
         if test['event']=='registered':
             s['registered'].append(test['name'])
         if test['event']=='started':
+            review_digest = None
             try:
                 evidence = matchlog.inspect(test['log'],matchlog.previous(rows,test['registration']))[0]
                 n = evidence['flags']
-                phase = ('review' if evidence['after_terminal'] else
+                if matchlog.conflict(evidence):
+                    review_digest = evidence['sha256']
+                phase = ('review' if review_digest else
                          'paused' if evidence['interrupted'] else
                          'awaiting receipt' if evidence['terminal'] else 'open')
             except (ValueError,MemoryError,OSError):
                 n,phase = None,'unverified'
-            s['tests'].append(dict(test,forfeits=n,phase=phase,
+            s['tests'].append(dict(test,forfeits=n,phase=phase,review_digest=review_digest,
                                    load=observer.load_summary(rows,test['registration'])))
     s['owner'] = research.pending(rows)
-    s['issues'] = observer.check_hooks(ledger)
+    s['issues'] = observer.issues(ledger,rows)
     s['incidents'] = items(rows,'incident')[-5:]
     s['records'] = len(rows)
     s['mode_pending'] = s['recorded_mode']!=s['mode']
@@ -260,6 +269,8 @@ def execute(ledger, args, emit):
         return ledger.commit(fix)
     if cmd=='send':
         return inbox.send(ledger,args)
+    if cmd=='ack-incident':
+        return observer.acknowledge(ledger,args)
     if cmd=='ack':
         return inbox.ack(ledger,args)
     if cmd in ('inbox','outbox'):
@@ -335,8 +346,11 @@ def summary(cmd, data):
                                        + (' OBJECTION' if r['objections'] else '') for r in s['owner']) or 'none')]
         for l in s['loans']:
             line.append(f"Loan {l['event']} {l['resource']} to {l['to']} return by {l['restart_by']}")
-        if s['issues']:
-            line.append('Hooks needing attention ' + ', '.join(r['id'] for r in s['issues']))
+        for issue in s['issues']:
+            if issue['type']=='incident':
+                line.append(f"Unconfirmed hold {issue['id']} for claim {issue['claims'][0]}")
+            else:
+                line.append(f"Hook needs attention {issue['id']}")
         if s['incidents']:
             x = s['incidents'][-1]
             line.append(f"Latest incident {x['kind']} {x['test'] or ''} {x['count']} {x['id']}")
@@ -356,7 +370,7 @@ def summary(cmd, data):
             line.append(f"{t['verdict']} {t['elo']:+g} +/- {t['err']} in {t['games']} games "
                         f"with {t['forfeits']} flags")
         return '\n'.join(line)
-    if cmd in ('claim','release','renew','cancel-resume','ack','send','review','test','correct','loan','merged',
+    if cmd in ('claim','release','renew','cancel-resume','ack','ack-incident','send','review','test','correct','loan','merged',
                'head','merge-ready','merge_ready'):
         return data['id']
     if cmd=='forecast':

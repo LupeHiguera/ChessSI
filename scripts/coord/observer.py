@@ -18,10 +18,11 @@ def retired(rows):
     ended = {r['claim'] for r in rows if r['type'] in ('release','resume-cancelled')}
     owners = {}
     for r in items(rows,'claim'):
-        previous = owners.get(r['key'])
+        key = r['agent'],r['key']
+        previous = owners.get(key)
         if previous:
             ended.add(previous)
-        owners[r['key']] = r['id']
+        owners[key] = r['id']
     return ended
 
 
@@ -166,7 +167,7 @@ def dispatch(ledger):
             try:
                 note = machine.hook(ledger,job,event,action) or ''
                 status = 'ok'
-            except (OSError,Refused,subprocess.SubprocessError) as error:
+            except (OSError,Refused,KeyError,subprocess.SubprocessError) as error:
                 note = str(error)[:800]
                 status = 'failed' if receipt['number']<3 else 'exhausted'
             done = dict(type='hook',key=key,claim=cid,event=event['id'],action=action,
@@ -186,9 +187,36 @@ def dispatch(ledger):
     return results
 
 
-def check_hooks(ledger):
-    return [r for r in latest(ledger.read(),'hook','key').values()
+def unresolved(rows):
+    """Unconfirmed holds survive retirement of the attempt and newer alerts."""
+    acknowledged = {r['incident'] for r in items(rows,'incident-ack')}
+    return [row for row in items(rows,'incident')
+            if row['kind']=='unconfirmed-hold' and row['id'] not in acknowledged]
+
+
+def acknowledge(ledger,args):
+    def record(rows):
+        alert = find(rows,args.id,'incident')
+        require(alert['kind']=='unconfirmed-hold' and len(alert['claims'])==1,
+                'expected an unconfirmed hold')
+        claim = find(rows,alert['claims'][0],'claim')
+        require(claim['agent']==ledger.agent,'only claimant may acknowledge '+args.id)
+        require(args.note.strip(),'record what was checked')
+        previous = latest(rows,'incident-ack','incident').get(args.id)
+        if previous:
+            return previous
+        return dict(type='incident-ack',incident=args.id,claim=claim['id'],note=args.note)
+    return ledger.commit(record)
+
+
+def check_hooks(ledger, rows=None):
+    return [r for r in latest(ledger.read() if rows is None else rows,'hook','key').values()
             if r['status'] in ('failed','running','exhausted')]
+
+
+def issues(ledger, rows=None):
+    rows = ledger.read() if rows is None else rows
+    return check_hooks(ledger,rows) + unresolved(rows)
 
 
 def set_mode(ledger,args):
@@ -214,7 +242,7 @@ def log_range(ledger, test, snap, observation, passive, compact=False):
         if not current or current['event']!='started':
             return None
         seen = [r for r in items(rows,'load') if r['test']==ref]
-        paused = observation.get('interrupted',False)
+        paused = observation.get('interrupted',False) or matchlog.conflict(observation)
         # Preserve the interrupted prefix, but never attribute another
         # match's load or claims to a paused session.
         claims = [] if paused else [r['id'] for r in snap['live']]
@@ -308,7 +336,9 @@ def observe_once(ledger, passive=False, memory=None):
                 missing.append(test['name']+' '+str(error)[:200])
                 incident('log-unavailable','log/'+test['registration'],claims,1,test['name'])
                 continue
-            if obs.get('interrupted'):
+            if matchlog.conflict(obs):
+                claims = []
+            elif obs.get('interrupted'):
                 active = [r for r in items(rows,'load') if r['test']==ref
                           and not r.get('paused') and r.get('passive') is False]
                 prior_ids = active[-1]['claims'] if active else []
@@ -338,7 +368,7 @@ def observe_once(ledger, passive=False, memory=None):
     if not passive and any(r.get('actions') and r['type']=='incident' for r in written):
         hooks.extend(dispatch(ledger))
     return dict(events=written,hooks=hooks,missing_logs=missing,passive=passive,flags=flags,
-                load=snap['measured'],cpu_equiv=snap['cpu_equiv'],issues=check_hooks(ledger))
+                load=snap['measured'],cpu_equiv=snap['cpu_equiv'],issues=issues(ledger))
 
 
 def watch(ledger, once, emit, passive=False):

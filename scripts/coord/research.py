@@ -69,6 +69,7 @@ def family_cost(tests):
         rate = sum(t['elo'] for t in passes)/hours if covered else None
         result[family] = dict(finished=len(finished),stopped=len(group)-len(finished),
                               evidence_lost=sum(bool(t.get('evidence_lost')) for t in group),
+                              conflicting_logs=sum(bool(t.get('conflicting_log')) for t in group),
                               passed=len(passes),games=sum(t.get('games',0) for t in group),
                               forfeits=sum(t.get('forfeits',0) for t in group),
                               pass_rate=len(passes)/len(finished) if finished else None,
@@ -117,9 +118,23 @@ def test(ledger, args):
             require(prev['event'] in ('registered','started'), 'already closed ' + prev['id'])
             require(args.note.strip(),'record why this trial stopped')
             require(prev['event']=='started' or args.games==0,'no games before test start')
-            require(prev['event']=='started' or not args.evidence_lost,'no started test to abandon')
+            require(prev['event']=='started' or (not args.evidence_lost and args.conflicting_log is None),
+                    'no started test to abandon')
             if prev['event']=='started':
                 prior = matchlog.previous(rows,data['registration'])
+                if args.conflicting_log is not None:
+                    # A complete log with incompatible end markers is neither
+                    # lost nor a valid verdict. Bind the manual review to the
+                    # exact bytes, keeping raw counts outside verified totals.
+                    evidence,_,_,size = matchlog.inspect(data['log'],prior)
+                    require(matchlog.conflict(evidence),'expected a contradictory end, review the finished result')
+                    require(evidence['bytes']==size and evidence['sha256']==args.conflicting_log,
+                            'review the complete current log hash')
+                    require(not args.games and args.core_hours is None,
+                            'conflicting evidence has no verified games or price')
+                    return dict(type='test',event='stopped',**data,note=args.note,games=0,
+                                conflicting_log=True,log_state=evidence,prior_observation=prior,
+                                forfeits=evidence['flags'])
                 try:
                     evidence = matchlog.inspect(data['log'],prior)[0]
                 except (ValueError,OSError) as error:

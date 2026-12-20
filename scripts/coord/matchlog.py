@@ -63,6 +63,11 @@ def inspect(path, prior=None):
             list(history),caps,size)
 
 
+def conflict(state):
+    """A purported finish followed by further play or an interruption."""
+    return bool(state.get('terminal') and (state.get('after_terminal') or state.get('interrupted')))
+
+
 def final(path, trial, args, bins, prior):
     state, lines, caps, size = inspect(path,prior)
     require(size==state['bytes'] and state['terminal'] and not state['after_terminal']

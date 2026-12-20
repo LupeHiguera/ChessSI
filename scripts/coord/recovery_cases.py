@@ -280,3 +280,115 @@ class RecoveryCases:
         self.assertEqual(self.do(self.a,'status')['tests'][0]['phase'],'review')
         self.h.reject('complete final',self.a,*args)
         self.h.reject('finished result',self.a,'test','stop','trial','--games',100,'--note','later')
+
+    def test_hold_incident_stays_visible_until_own_acknowledgment(self):
+        claim = self.claim(self.c,'check','probe',7,1,*self.h.hooks(self.c))
+        def stop(*_):
+            self.generation = 'gone'
+            raise Refused('receipt missing')
+        with patch.object(machine,'hook',side_effect=stop) as hook:
+            self.h.reject('check hooks',self.a,'mode','gaming-hold')
+            observer.dispatch(self.root)
+            notice = observer.unresolved(self.root.read())[0]
+            for i in range(6):
+                self.root.commit(lambda rows:dict(type='incident',kind='undeclared-load',
+                                                  count=1,test=None,claims=[],key='new/'+str(i)))
+            status = self.do(self.c,'status')
+            self.assertNotIn(notice,status['incidents'])
+            self.assertIn(notice,status['issues'])
+            import coord
+            self.assertIn('Unconfirmed hold '+notice['id'],coord.summary('status',status))
+            self.h.reject('only claimant',self.a,'ack-incident',notice['id'],'--note','checked')
+            self.h.reject('checked',self.c,'ack-incident',notice['id'],'--note',' ')
+            self.h.reject('unconfirmed',self.c,'ack-incident',status['incidents'][-1]['id'],
+                          '--note','different incident')
+            cmd = ('ack-incident',notice['id'],'--note','verified no job remains')
+            ack = self.do(self.c,*cmd)
+            self.assertEqual(self.do(self.c,*cmd),ack)
+            self.assertEqual(ack['claim'],claim)
+            self.assertFalse(self.do(self.a,'status')['issues'])
+            self.assertIn(notice,self.root.read())
+            self.h.clear(self.c,'clear')
+            self.assertEqual(hook.call_count,1)
+
+    def test_same_name_different_owners_preserve_both_live_claims(self):
+        one = self.claim(self.c,'shared','probe',0,1)
+        two = self.claim(self.a,'shared','probe',18,1)
+        self.assertNotEqual(one,two)
+        self.assertEqual(one,self.claim(self.c,'shared','probe',0,1))
+        self.assertEqual(two,self.claim(self.a,'shared','probe',18,1))
+        self.assertEqual({one,two},{r['id'] for r in self.do(self.c,'status')['live']})
+        self.assertNotIn(one,observer.retired(self.root.read()))
+
+    def test_same_key_from_peer_never_cancels_a_resume(self):
+        held = self.claim(self.c,'lane','probe',0,1,*self.h.hooks(self.c))
+        with patch.object(machine,'hook',return_value='fixture') as hook:
+            self.do(self.c,'mode','gaming-hold')
+            self.generation = 'old controller exited'
+            peer = self.claim(self.a,'lane','datagen',19,1,'--gpu',1)
+            self.assertIn(held,observer.held_claims(self.root.read()))
+            self.h.clear(self.a,'clear')
+            self.assertEqual([(a.args[1]['id'],a.args[3]) for a in hook.call_args_list],
+                             [(held,'hold'),(held,'resume')])
+        self.assertEqual([c['id'] for c in self.do(self.a,'status')['live']],[peer])
+
+    def test_missing_hook_hash_fails_closed_and_keeps_receipt(self):
+        claim = self.claim(self.c,'old','probe',0,1,*self.h.hooks(self.c))
+        job = dict(ledger.find(self.root.read(),claim))
+        del job['hook_hashes']
+        with self.assertRaisesRegex(Refused,'fingerprint'):
+            machine.hook(self.root,job,{},'hold')
+        with patch.object(machine,'hook',side_effect=KeyError('old hook')):
+            self.h.reject('check hooks',self.c,'mode','gaming-hold')
+        self.assertEqual(observer.check_hooks(self.root)[0]['status'],'failed')
+        self.assertNotIn(claim,observer.held_claims(self.root.read()))
+
+    def test_contradictory_end_needs_exact_review_and_only_a_nonpass(self):
+        self.h.register()
+        self.predict()
+        self.do(self.a,'test','start','trial')
+        self.h.final_log()
+        with self.h.log.open('ab') as f:
+            f.write(b'Tournament was interrupted. To resume the tournament, run: fastchess\n')
+            f.write(b'Finished match\n')
+        current = self.do(self.a,'status')['tests'][0]
+        self.assertEqual(current['phase'],'review')
+        digest = current['review_digest']
+        self.assertEqual(len(digest),64)
+        stop = ('test','stop','trial','--note','incompatible end markers')
+        self.h.reject('finished result',self.a,*stop)
+        self.h.reject('owner mismatch',self.c,*stop,'--conflicting-log',digest)
+        self.h.reject('no verified games',self.a,*stop,'--conflicting-log',digest,'--games',100)
+        with self.h.log.open('ab') as f:
+            f.write(b'appendix\n')
+        self.h.reject('current log hash',self.a,*stop,'--conflicting-log',digest)
+        review = self.do(self.c,'status')['tests'][0]['review_digest']
+        row = self.do(self.a,*stop,'--conflicting-log',review)
+        self.assertEqual((row['games'],row['log_state']['games']),(0,100))
+        self.assertEqual(row['log_state']['sha256'],review)
+        self.assertTrue(row['conflicting_log'])
+        self.assertNotIn('elo',row)
+        score = self.do(self.a,'score')
+        self.assertEqual(score['calls'][0]['outcome'],'STOPPED')
+        self.assertEqual(score['families']['eval']['conflicting_logs'],1)
+        self.assertFalse(self.do(self.c,'status')['tests'])
+
+    def test_review_cannot_erase_an_intact_finish_or_pause(self):
+        self.h.register()
+        stop = ('test','stop','trial','--note','questionable','--conflicting-log','f'*64)
+        self.h.reject('no started test',self.a,*stop)
+        self.do(self.a,'test','start','trial')
+        self.pause_log()
+        self.h.reject('contradictory',self.a,*stop)
+        self.h.final_log()
+        self.h.reject('contradictory',self.a,*stop)
+        self.assertEqual(self.do(self.a,'status')['tests'][0]['phase'],'awaiting receipt')
+
+    def test_windows_writer_cores_must_be_in_reserved_set(self):
+        import cross
+        reserved = {14,15,17,18}
+        self.assertEqual(cross.native_cores(None,reserved),[None,None])
+        self.assertEqual(cross.native_cores('14,15',reserved),[14,15])
+        for invalid in ('14','14,14','14,19','1,2,3','14,-1','14,64','14, 15'):
+            with self.assertRaises(Refused):
+                cross.native_cores(invalid,reserved|{64})

@@ -238,9 +238,9 @@ def admission(ledger, args, save):
         ledger.ready()
         snap = state(ledger,rows,True,proof)
         if save:
-            previous = next((c for c in snap['live'] if c['key']==args.key),None)
+            previous = next((c for c in snap['live']
+                             if c['agent']==who and c['key']==args.key),None)
             if previous:
-                require(previous['agent']==who, 'key belongs to another agent ' + previous['id'])
                 return find(rows,previous['id'])
         ledger.ready()
         room(ledger,snap,who,job,args.until if save else None)
