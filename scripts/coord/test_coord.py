@@ -18,9 +18,10 @@ import resources
 from ledger import Ledger, Refused, wire
 from selftest import Checks, future
 from review_cases import ReleaseCases
+from recovery_cases import RecoveryCases
 
 
-class Coordination(ReleaseCases, TestCase):
+class Coordination(ReleaseCases, RecoveryCases, TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -209,7 +210,7 @@ class Coordination(ReleaseCases, TestCase):
             self.h.reject('check hooks',self.c,'mode','gaming-hold')
             p.assert_not_called()
         self.assertEqual(observer.check_hooks(self.root)[0]['status'],'failed')
-        self.do(self.c,'mode','normal','--owner-words','fixture release')
+        self.h.clear(self.c,'fixture release')
         self.assertFalse(observer.check_hooks(self.root))
 
     def test_unread_not_authority(self):

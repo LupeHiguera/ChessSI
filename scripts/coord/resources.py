@@ -266,8 +266,21 @@ def lease(ledger, args):
     def edit(rows):
         original = find(rows,args.id,'claim')
         require(ledger.agent == original['agent'], 'only claimant may change ' + args.id)
-        if args.command=='release':
-            return latest(rows,'release','claim').get(args.id) or dict(type='release',claim=args.id)
+        if args.command in ('release','cancel-resume'):
+            kind = 'release' if args.command=='release' else 'resume-cancelled'
+            prior = latest(rows,kind,'claim').get(args.id)
+            if prior:
+                return prior
+            # A launched hook is an external side effect. Do not promise
+            # cancellation after dispatch has already reserved its start.
+            for h in latest(rows,'hook','key').values():
+                if h['claim']==args.id and h['action']=='resume' and h['status']=='running':
+                    require(timestamp()-iso(h['ts'])>=timedelta(seconds=ledger.cfg['hook_timeout']+20),
+                            'resume in progress, check job before cancellation '+h['id'])
+            if kind=='release':
+                return dict(type=kind,claim=args.id)
+            require(args.note.strip(),'explain why this claim must not resume')
+            return dict(type=kind,claim=args.id,note=args.note)
         snap = state(ledger,rows)
         c = next((r for r in snap['live'] if r['id']==args.id),None)
         require(c, 'cannot renew dead or released ' + args.id)

@@ -7,7 +7,7 @@ if exist "%LocalAppData%\Programs\Python\Python313\python.exe" (
 )
 where py.exe >nul 2>&1
 if errorlevel 1 goto ubuntu
-py -3 -c "import sys; sys.exit(sys.version_info[:2] < (3,10))" >nul 2>&1
+py -3 -I -B -c "import sys; sys.exit(sys.version_info[:2] < (3,10))" >nul 2>&1
 if errorlevel 1 goto ubuntu
 py -3 -I -B "%~dp0coord.py" %*
 exit /b %ERRORLEVEL%

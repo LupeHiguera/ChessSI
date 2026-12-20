@@ -68,6 +68,7 @@ def family_cost(tests):
         # transferable or additive Elo. Include failed, capped and stopped time.
         rate = sum(t['elo'] for t in passes)/hours if covered else None
         result[family] = dict(finished=len(finished),stopped=len(group)-len(finished),
+                              evidence_lost=sum(bool(t.get('evidence_lost')) for t in group),
                               passed=len(passes),games=sum(t.get('games',0) for t in group),
                               forfeits=sum(t.get('forfeits',0) for t in group),
                               pass_rate=len(passes)/len(finished) if finished else None,
@@ -116,14 +117,31 @@ def test(ledger, args):
             require(prev['event'] in ('registered','started'), 'already closed ' + prev['id'])
             require(args.note.strip(),'record why this trial stopped')
             require(prev['event']=='started' or args.games==0,'no games before test start')
+            require(prev['event']=='started' or not args.evidence_lost,'no started test to abandon')
             if prev['event']=='started':
+                prior = matchlog.previous(rows,data['registration'])
                 try:
-                    evidence, tail, _, _ = matchlog.inspect(data['log'],matchlog.previous(rows,data['registration']))
-                except FileNotFoundError:
-                    require(args.games==0 and not matchlog.previous(rows,data['registration']),
-                            'missing evidence for a started match')
+                    evidence = matchlog.inspect(data['log'],prior)[0]
+                except (ValueError,OSError) as error:
+                    # No unverified win, no silent erasure of a forecast,
+                    # and no conversion of an intact verdict into a stop.
+                    require(args.evidence_lost or
+                            (isinstance(error,FileNotFoundError) and args.games==0 and not prior),
+                            'missing evidence for a started match, review --evidence-lost')
+                    # A changed prefix may still contain a complete result.
+                    # Preserve conflicting evidence for review, never relabel it.
+                    try:
+                        now = matchlog.inspect(data['log'])[0]
+                    except (ValueError,OSError):
+                        now = None
+                    require(not any(s and s.get('terminal') for s in (prior,now)),
+                            'review the finished result instead of a stop')
+                    flags = max((s['flags'] for s in (prior,now) if s),default=0)
+                    data.update(evidence_lost=True,log_error=str(error)[:300],
+                                prior_observation=prior,remaining_observation=now,forfeits=flags)
                 else:
-                    require('Finished match' not in tail,'record the finished result instead of a stop')
+                    require(not evidence['terminal'],'record the finished result instead of a stop')
+                    require(not args.evidence_lost,'log intact, supply the recorded game count')
                     require(args.games==evidence['games'],'stopped game count differs from log')
                     data.update(log_state=evidence,forfeits=evidence['flags'])
             return dict(type='test',event='stopped',**data,note=args.note,games=args.games)

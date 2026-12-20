@@ -49,7 +49,7 @@ class ReleaseCases:
         self.assertEqual(self.do(self.c,'budget','--cores','0-13')['games'],0)
         self.h.reject('owner-words',self.c,'mode','normal')
         self.h.reject('direct listener',self.c,'mode','normal','--on-word-of',self.a,'--owner-words','fixture')
-        self.do(self.a,'mode','normal','--owner-words','direct fixture')
+        self.h.clear(self.a,'direct fixture')
         with patch.object(resources,'peak',lambda _:True):
             self.assertEqual(self.do(self.c,'budget','--cores','0-13')['games'],0)
             self.h.reject('clock',self.a,'mode','normal')
@@ -77,10 +77,10 @@ class ReleaseCases:
             self.do(self.a,'mode','gaming-hold')
             self.generation = 'boot2/unrelated'
             self.assertFalse(self.do(self.c,'status')['live'])
-            self.do(self.c,'release',job)
+            # No terminal release during a temporary pause.
             with patch.object(resources,'peak',lambda _:True):
                 self.do('monitor','watch','--once')
-                self.do(self.a,'mode','normal','--owner-words','fixture only')
+                self.h.clear(self.a,'fixture only')
                 self.assertEqual(hook.call_count,1)
             self.do('monitor','watch','--once')
             self.do('monitor','watch','--once')
@@ -96,7 +96,7 @@ class ReleaseCases:
             self.generation = 'stopped'
             now = ledger.timestamp()+timedelta(minutes=2)
             with patch.object(observer,'timestamp',lambda:now):
-                self.do(self.a,'mode','normal','--owner-words','direct fixture')
+                self.h.clear(self.a,'direct fixture')
                 self.do('monitor','watch','--once')
                 self.do('monitor','watch','--once')
             self.assertEqual(hook.call_count,1)
@@ -120,7 +120,7 @@ class ReleaseCases:
                 self.do(self.a,'mode','gaming-hold')
                 self.assertEqual(dispatch.call_args.args[3],'hold')
                 self.generation = 'boot2/stopped'
-                self.do(self.c,'mode','normal','--owner-words','direct owner release')
+                self.h.clear(self.c,'direct owner release')
                 self.assertEqual(dispatch.call_count,1)
             self.do('monitor','watch','--once')
             self.assertEqual(dispatch.call_count,2)
@@ -303,6 +303,8 @@ class ReleaseCases:
         self.assertEqual(bootstrap.select(self.path)[0],folder)
         self.assertFalse(self.root.pending_install())
         self.h.reject('pinned launcher',self.a,'preflight','--kind','analysis','--cores',19)
+        # Import decoy in the launcher directory must never execute.
+        (self.path/'hashlib.py').write_text('raise RuntimeError("imported local decoy")')
         cmd = [sys.executable,'-I','-B',str(self.path/'coord.py'),'mode','--json']
         result = subprocess.run(cmd,capture_output=True,timeout=15)
         self.assertEqual(result.returncode,0,result.stderr)

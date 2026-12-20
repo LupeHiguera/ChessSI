@@ -20,6 +20,7 @@ def inspect(path, prior=None):
     """Read a stable byte prefix. Only complete lines count. Verify the
     previous prefix, even if a replacement has already grown past its size."""
     flags = games = length = 0
+    terminal = interrupted = after_terminal = False
     history = deque(maxlen=24)
     caps = set()
     h = sha256()
@@ -39,6 +40,17 @@ def inspect(path, prior=None):
                         'match log prefix changed')
             length += len(line)
             history.append(line.strip().decode('utf-8',errors='replace'))
+            # Fastchess emits "Finished match" on an interrupted session
+            # as well. An appended restart must not inherit that end.
+            new_session = line.startswith((b'Loading config file',b'Started game '))
+            if terminal and (new_session or line.startswith((b'Finished game ',b'Results of '))):
+                after_terminal = True
+            if new_session:
+                interrupted = False
+            if line.startswith(b'Tournament was interrupted'):
+                interrupted = True
+            if history[-1]=='Finished match' and not interrupted:
+                terminal = True
             if line.startswith(b'Started game '):
                 m = re.search(rb' of (\d+) ',line)
                 if m:
@@ -46,16 +58,19 @@ def inspect(path, prior=None):
             games += line.startswith(b'Finished game ')
             flags += bool(FLAG.search(line))
     require(length>=known,'match log lost complete lines')
-    return (dict(bytes=length,sha256=h.hexdigest(),flags=flags,games=games),
+    return (dict(bytes=length,sha256=h.hexdigest(),flags=flags,games=games,terminal=terminal,
+                 interrupted=interrupted,after_terminal=after_terminal),
             list(history),caps,size)
 
 
 def final(path, trial, args, bins, prior):
     state, lines, caps, size = inspect(path,prior)
-    require(size==state['bytes'] and 'Finished match' in lines, 'no complete final match log')
+    require(size==state['bytes'] and state['terminal'] and not state['after_terminal']
+            and not state['interrupted'] and 'Finished match' in lines, 'no complete final match log')
     summary = [i for i,line in enumerate(lines) if line.startswith('Results of ')]
     require(summary,'missing fastchess summary')
     tail = lines[summary[-1]:]
+    require(tail.count('Finished match')==1,'missing end of final summary')
     require('('+trial['tc']+',' in tail[0] and caps=={trial['cap']},'log clock or cap differs')
     def match(pattern):
         found = [m for s in tail if (m:=re.match(pattern,s))]

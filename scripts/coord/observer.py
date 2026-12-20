@@ -5,14 +5,28 @@ import re
 import subprocess
 import time
 
+import inbox
 import machine
 import matchlog
 from ledger import (Refused, find, iso, items, latest, local_path, require, timestamp)
 from resources import blocked, denied, policy, state
 
 
+def retired(rows):
+    """Final releases, explicit cancellations and key reuse retire old resumes.
+    This still applies if a slow hold receipt arrives after the retirement."""
+    ended = {r['claim'] for r in rows if r['type'] in ('release','resume-cancelled')}
+    owners = {}
+    for r in items(rows,'claim'):
+        previous = owners.get(r['key'])
+        if previous:
+            ended.add(previous)
+        owners[r['key']] = r['id']
+    return ended
+
+
 def held_claims(rows, include_running=False):
-    """A successful hold creates an obligation independent of PID lifetime."""
+    """Successful temporary holds survive loss of liveness, until retirement."""
     held = {}
     for h in items(rows,'hook'):
         if h['status']=='ok':
@@ -24,6 +38,8 @@ def held_claims(rows, include_running=False):
         for h in latest(rows,'hook','key').values():
             if h['status']=='running' and h['action']=='hold':
                 held.setdefault(h['claim'],h)
+    for old in retired(rows):
+        held.pop(old,None)
     return held
 
 
@@ -38,6 +54,7 @@ def transition(ledger, args=None):
         original = reserved
         source = 'manual' if args else 'calendar'
         requested = args.mode if args else saved
+        relay = None
         if args:
             require(not args.until,'holds never expire automatically')
             require(requested!='peak','only the Arizona clock sets peak')
@@ -45,8 +62,9 @@ def transition(ledger, args=None):
             if requested=='normal':
                 require(args.reserved_gpu is None,'reserved GPU applies to gaming only')
                 if saved=='gaming-hold':
-                    require(args.owner_words and args.owner_words.strip(),
-                            'clearing a gaming hold requires direct --owner-words verbatim')
+                    last = next(r for r in reversed(items(rows,'mode')) if r['source']=='manual')
+                    inbox.direct_release(rows,ledger.agent,args.owner_words,args.relay,last)
+                    relay = args.relay
                 elif mode=='peak':
                     raise Refused('only the Arizona clock clears peak')
                 reserved = None
@@ -60,12 +78,15 @@ def transition(ledger, args=None):
             return None
         snap = state(ledger,rows)
         held = held_claims(rows,True)
+        confirmed = held_claims(rows)
         changed, covered = [], []
         for job in snap['live']:
             cid = job['id']
             if denied(ledger.cfg,mode,job,requested,reserved,now):
                 covered.append(cid)
-                if 'hold' in job['hooks'] and cid not in (previous or {}).get('covered',[]):
+                # A stronger restriction gets its own attempts if an
+                # earlier pause failed, including a peak masked by gaming.
+                if 'hold' in job['hooks'] and cid not in confirmed:
                     changed.append([cid,'hold'])
         # A paused trainer is no longer an uninterrupted pre-peak job.
         # Recheck as a *new* admission even if the old supervisor survives.
@@ -77,7 +98,8 @@ def transition(ledger, args=None):
         return dict(type='mode',mode=mode,requested=requested,previous=old,source=source,
                     reason=args.reason if args else 'Arizona clock',covered=covered,
                     until=None,on_word_of=args.on_word_of if args else 'calendar',
-                    owner_words=args.owner_words if args else None,reserved_gpu=reserved,actions=changed)
+                    owner_words=args.owner_words if args else None,release_relay=relay,
+                    reserved_gpu=reserved,actions=changed)
     return ledger.commit(update)
 
 
@@ -89,10 +111,18 @@ def dispatch(ledger):
     for event in events:
         for cid, action in event['actions']:
             key = event['id']+'/'+cid+'/'+action
+            def alert(rows,attempt,snap):
+                tag = 'unconfirmed/'+key
+                if any(r['key']==tag for r in items(rows,'incident')):
+                    return None
+                return dict(type='incident',key=tag,kind='unconfirmed-hold',test=None,
+                            count=1,claims=[cid],attempt=attempt['id'],busy_cores=[],
+                            measured=None,declared=snap['declared'],cpu_equiv=None,actions=[])
+
             def reserve(rows):
                 latest_hooks = latest(rows,'hook','key')
                 last = latest_hooks.get(key)
-                if last and last['status'] in ('ok','obsolete','exhausted'):
+                if last and last['status'] in ('ok','obsolete'):
                     return None
                 window = timedelta(seconds=ledger.cfg['hook_timeout']+20)
                 active = latest_hooks.values()
@@ -106,7 +136,7 @@ def dispatch(ledger):
                 if action=='resume':
                     obsolete |= cid not in held_claims(rows) or blocked(ledger.cfg,stable,dict(job,ts=None))
                 elif action=='hold':
-                    obsolete |= not blocked(ledger.cfg,stable,job)
+                    obsolete |= not blocked(ledger.cfg,stable,job) or cid in held_claims(rows)
                 if action!='flags':
                     obsolete |= any(r['seq']>event['seq'] and r['type']=='mode' and
                                     any(h[0]==cid for h in r['actions']) for r in rows)
@@ -117,12 +147,12 @@ def dispatch(ledger):
                 # its target disappeared or the mode cleared, do not guess
                 # whether the pause took effect. Warn its owner once before
                 # retiring the attempt, even across another interruption.
-                if obsolete and action=='hold' and last and last['status']=='running':
-                    alert = 'unconfirmed/'+last['id']
-                    if not any(r['key']==alert for r in items(rows,'incident')):
-                        return dict(type='incident',key=alert,kind='unconfirmed-hold',test=None,
-                                    count=1,claims=[cid],attempt=last['id'],busy_cores=[],
-                                    measured=None,declared=stable['declared'],cpu_equiv=None,actions=[])
+                if obsolete and action=='hold' and last and (not alive or last['status']=='running'):
+                    notice = alert(rows,last,stable)
+                    if notice:
+                        return notice
+                if not obsolete and last and last['status']=='exhausted':
+                    return None
                 status = 'obsolete' if obsolete else 'exhausted' if count>=3 else 'running'
                 return dict(type='hook',key=key,claim=cid,event=event['id'],action=action,
                             status=status,number=count+int(status=='running'))
@@ -141,7 +171,18 @@ def dispatch(ledger):
                 status = 'failed' if receipt['number']<3 else 'exhausted'
             done = dict(type='hook',key=key,claim=cid,event=event['id'],action=action,
                         status=status,note=note,attempt=receipt['id'],number=receipt['number'])
-            results.append(ledger.commit(lambda _:done))
+            final = ledger.commit(lambda _:done)
+            results.append(final)
+            if action=='hold' and status!='ok':
+                # A hook may have stopped the supervisor before failing.
+                # Record it now. A crash here is recovered by reserve().
+                def verify_failure(rows):
+                    snap = state(ledger,rows)
+                    if not any(c['id']==cid for c in snap['live']):
+                        return alert(rows,final,snap)
+                incident = ledger.commit(verify_failure)
+                if incident:
+                    results.append(incident)
     return results
 
 
@@ -153,9 +194,10 @@ def check_hooks(ledger):
 def set_mode(ledger,args):
     row = transition(ledger,args)
     outcomes = dispatch(ledger)
-    errors = check_hooks(ledger)
-    require(not errors, 'mode recorded, check hooks ' + ','.join(r['id'] for r in errors))
     mode,manual,entry = policy(ledger.read(),timestamp())
+    # A past failure stays auditable but cannot make every later command fail.
+    errors = [r for r in check_hooks(ledger) if entry and r['event']==entry['id']]
+    require(not errors, 'mode recorded, check hooks ' + ','.join(r['id'] for r in errors))
     return dict(mode=mode, requested=manual, changed=bool(row), record=entry, hooks=outcomes)
 
 
@@ -163,7 +205,7 @@ def count_flags(path, prior=None):
     return matchlog.inspect(path,prior)[0]['flags']
 
 
-def log_range(ledger, test, snap, observation, passive):
+def log_range(ledger, test, snap, observation, passive, compact=False):
     """Remember a growing prefix for truncation checks across restarts.
     Block caches amortize WSL reads, including on long matches."""
     ref = test['registration']
@@ -172,35 +214,53 @@ def log_range(ledger, test, snap, observation, passive):
         if not current or current['event']!='started':
             return None
         seen = [r for r in items(rows,'load') if r['test']==ref]
-        claims = [r['id'] for r in snap['live']]
-        n = snap['measured']
+        paused = observation.get('interrupted',False)
+        # Preserve the interrupted prefix, but never attribute another
+        # match's load or claims to a paused session.
+        claims = [] if paused else [r['id'] for r in snap['live']]
+        n = None if paused else snap['measured']
         if seen:
             prior = seen[-1]
-            if (prior.get('log_state')==observation and claims==prior['claims'] and
-                    prior.get('passive')==passive and min(r['measured'] for r in seen)<=n<=max(r['measured'] for r in seen)):
+            old = prior.get('log_state') or {}
+            if paused and old==observation and prior.get('paused'):
+                return None
+            recent = (not paused and not prior.get('paused') and
+                      timestamp()-iso(prior['ts'])<timedelta(minutes=10))
+            levels = [r['cpu_equiv'] for r in seen if r.get('cpu_equiv') is not None]
+            same = old==observation or (compact and recent and old.get('flags')==observation['flags']
+                                            and not observation['terminal'])
+            if (not paused and same and claims==prior['claims'] and prior.get('passive')==passive and
+                    levels and min(levels)<=n<=max(levels)):
                 return None
             if (prior.get('log_state') or {}).get('bytes',0)>observation['bytes']:
                 return None
-        return dict(type='load',test=ref,measured=n,declared=snap['declared'],
-                    busy_cores=snap['busy_cores'],cpu_equiv=snap['cpu_equiv'],claims=claims,
+        return dict(type='load',test=ref,measured=n,declared=None if paused else snap['declared'],
+                    busy_cores=[] if paused else snap['busy_cores'],paused=paused,
+                    cpu_equiv=None if paused else snap['cpu_equiv'],claims=claims,
                     log_state=observation,passive=passive)
     return ledger.commit(save)
 
 
 def load_summary(rows, ref):
-    seen = [r for r in items(rows,'load') if r['test']==ref]
+    seen = [r for r in items(rows,'load') if r['test']==ref and not r.get('paused')]
     if not seen:
         return None
-    return dict(min_busy=min(r['measured'] for r in seen),
-                max_busy=max(r['measured'] for r in seen),
+    # Pre-upgrade records counted >50% cores in measured. The fraction
+    # sum is comparable on both releases and must stay in one unit.
+    levels = [r['cpu_equiv'] for r in seen if r.get('cpu_equiv') is not None]
+    return dict(min_busy=min(levels,default=None),max_busy=max(levels,default=None),
+                unit='busy core equivalents',missing_equivalents=len(seen)-len(levels),
                 samples=[r['id'] for r in seen])
 
 
-def observe_once(ledger, passive=False):
+def observe_once(ledger, passive=False, memory=None):
     written = []
     mode = None if passive else transition(ledger)
     if mode:
         written.append(mode)
+    # Parking jobs must not wait behind a log read, even after a crash
+    # between a mode receipt and its registered control actions.
+    hooks = [] if passive else dispatch(ledger)
     rows = ledger.read()
     snap = state(ledger,rows,True)
     def incident(kind, key, claims, count=1, test=None):
@@ -227,10 +287,19 @@ def observe_once(ledger, passive=False):
         key = 'load/' + str(int(timestamp().timestamp()//60))
         incident('undeclared-load',key,snap['live'],gap)
     missing, flags = [], {}
-    for test in latest(rows,'test','name').values():
+    tests = latest(rows,'test','name').values()
+    if memory is not None:
+        active = {r['registration'] for r in tests if r['event']=='started'}
+        for key in memory.keys()-active:
+            del memory[key]
+    for test in tests:
         claims = snap['live']
         if test['event']=='started':
-            prior = matchlog.previous(rows,test['registration'])
+            ref = test['registration']
+            prior = matchlog.previous(rows,ref)
+            recalled = memory.get(ref) if memory is not None else None
+            if recalled and (not prior or recalled['bytes']>prior['bytes']):
+                prior = recalled
             try:
                 obs = matchlog.inspect(test['log'],prior)[0]
                 count = obs['flags']
@@ -239,12 +308,19 @@ def observe_once(ledger, passive=False):
                 missing.append(test['name']+' '+str(error)[:200])
                 incident('log-unavailable','log/'+test['registration'],claims,1,test['name'])
                 continue
-            log_range(ledger,test,snap,obs,passive)
+            if obs.get('interrupted'):
+                active = [r for r in items(rows,'load') if r['test']==ref
+                          and not r.get('paused') and r.get('passive') is False]
+                prior_ids = active[-1]['claims'] if active else []
+                claims = [c for c in claims if c['id'] in prior_ids]
+            log_range(ledger,test,snap,obs,passive,compact=bool(recalled))
+            if memory is not None:
+                memory[ref] = obs
         elif test['event']=='finished' and test['forfeits']:
             # A last-minute flag can land between the last tick and test finish.
             # Never send that incident to a job that started after this test.
             active = [r for r in items(rows,'load') if r['test']==test['registration']
-                      and r.get('passive') is False]
+                      and not r.get('paused') and r.get('passive') is False]
             if not active:
                 continue
             claims = [c for c in claims if c['seq'] < test['seq'] and c['id'] in active[-1]['claims']]
@@ -259,7 +335,8 @@ def observe_once(ledger, passive=False):
         previous = max([r['count'] for r in items(rows,'incident') if r['key'].startswith(prefix)] or [0])
         for i in range(previous+1,count+1):
             incident('time-forfeit',prefix+str(i),claims,i,test['name'])
-    hooks = [] if passive else dispatch(ledger)
+    if not passive and any(r.get('actions') and r['type']=='incident' for r in written):
+        hooks.extend(dispatch(ledger))
     return dict(events=written,hooks=hooks,missing_logs=missing,passive=passive,flags=flags,
                 load=snap['measured'],cpu_equiv=snap['cpu_equiv'],issues=check_hooks(ledger))
 
@@ -280,14 +357,16 @@ def watch(ledger, once, emit, passive=False):
         return dict(type='monitor',event='started',alive=proof,token=snap['token'])
     registration = ledger.commit(register)
     emit(registration)
+    memory = {}
     try:
         while True:
             start = time.monotonic()
             try:
-                result = observe_once(ledger)
+                result = observe_once(ledger,memory=memory)
                 if any(result[k] for k in ('events','hooks','missing_logs','issues')):
                     emit(result)
-            except (ValueError,OSError,MemoryError,subprocess.SubprocessError) as error:
+            except (ValueError,OSError,MemoryError,KeyError,TypeError,IndexError,OverflowError,
+                    RuntimeError,subprocess.SubprocessError) as error:
                 emit({'error':str(error)[:500]})
             time.sleep(max(1.,60.-(time.monotonic()-start)))
     finally:

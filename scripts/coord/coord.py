@@ -71,6 +71,9 @@ def options(argv):
     p = sub('budget')
     words(p,'cores')
     p.add_argument('--replace',help='preview after this own match ends')
+    p = sub('cancel-resume')
+    words(p,'note')
+    p.add_argument('id')
     for k in ('release','renew','correct'):
         p = sub(k)
         p.add_argument('id')
@@ -107,6 +110,7 @@ def options(argv):
     p.add_argument('--until')
     p.add_argument('--on-word-of')
     p.add_argument('--owner-words',help='direct verbatim instruction to clear a hold')
+    p.add_argument('--relay',help='receipt ID for the fresh direct instruction')
     p.add_argument('--reserved-gpu',type=int,help='card used for gaming')
     p = sub('watch')
     p.add_argument('--once',action='store_true')
@@ -146,6 +150,8 @@ def options(argv):
             r.add_argument('--forfeits',type=int,required=True)
         elif action=='stop':
             r.add_argument('--games',type=int,default=0)
+            r.add_argument('--evidence-lost',action='store_true',
+                           help='record an abandoned run with a damaged or missing log')
     p = sub('forecast')
     words(p,'test','why')
     for key in ('p-pass','p-fail','median-elo'):
@@ -199,10 +205,15 @@ def snapshot(ledger):
             s['registered'].append(test['name'])
         if test['event']=='started':
             try:
-                n = observer.count_flags(test['log'],matchlog.previous(rows,test['registration']))
+                evidence = matchlog.inspect(test['log'],matchlog.previous(rows,test['registration']))[0]
+                n = evidence['flags']
+                phase = ('review' if evidence['after_terminal'] else
+                         'paused' if evidence['interrupted'] else
+                         'awaiting receipt' if evidence['terminal'] else 'open')
             except (ValueError,MemoryError,OSError):
-                n = None
-            s['tests'].append(dict(test,forfeits=n,load=observer.load_summary(rows,test['registration'])))
+                n,phase = None,'unverified'
+            s['tests'].append(dict(test,forfeits=n,phase=phase,
+                                   load=observer.load_summary(rows,test['registration'])))
     s['owner'] = research.pending(rows)
     s['issues'] = observer.check_hooks(ledger)
     s['incidents'] = items(rows,'incident')[-5:]
@@ -239,7 +250,7 @@ def execute(ledger, args, emit):
     if cmd in ('claim','preflight'):
         require(args.kind in KINDS,'choose kind '+','.join(KINDS))
         return resources.admission(ledger,args,cmd=='claim')
-    if cmd in ('release','renew'):
+    if cmd in ('release','renew','cancel-resume'):
         return resources.lease(ledger,args)
     if cmd=='correct':
         def fix(rows):
@@ -318,7 +329,7 @@ def summary(cmd, data):
         for c in s['dead'][-5:]:
             line.append(f"{c['reason']} {c['key']} {c['id']}")
         line += [f"Undeclared cores {s['undeclared_cores']} | unread {s['unread']} | replies owed {s['owe_reply']}",
-                 'Running ' + (', '.join(f"{t['name']} ({t['forfeits']} flags)" for t in s['tests']) or 'none'),
+                 'Open trials ' + (', '.join(f"{t['name']} ({t['phase']}, {t['forfeits']} flags)" for t in s['tests']) or 'none'),
                  'Registered ' + (', '.join(s['registered']) or 'none'),
                  'Owner ' + (', '.join(f"#{r['pr']} " + ('HEAD CHANGED' if r['changed'] else r['head_source'])
                                        + (' OBJECTION' if r['objections'] else '') for r in s['owner']) or 'none')]
@@ -345,7 +356,7 @@ def summary(cmd, data):
             line.append(f"{t['verdict']} {t['elo']:+g} +/- {t['err']} in {t['games']} games "
                         f"with {t['forfeits']} flags")
         return '\n'.join(line)
-    if cmd in ('claim','release','renew','ack','send','review','test','correct','loan','merged',
+    if cmd in ('claim','release','renew','cancel-resume','ack','send','review','test','correct','loan','merged',
                'head','merge-ready','merge_ready'):
         return data['id']
     if cmd=='forecast':

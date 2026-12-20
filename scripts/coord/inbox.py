@@ -38,6 +38,22 @@ def send(ledger, args):
     return ledger.commit(put)
 
 
+def direct_release(rows,listener,words,reference,start):
+    """Bind an explicit release to the same direct listener's recent receipt.
+    No mailbox data is sufficient on its own to change machine state."""
+    require(words and words.strip(),'clearing a gaming hold requires direct --owner-words verbatim')
+    require(reference,'clearing a gaming hold requires --relay ID from the direct listener')
+    msg = find(rows,reference,'msg')
+    relay = msg.get('relay')
+    require(relay and msg['agent']==relay['heard_by']==listener and
+            words==relay['verbatim'],'relay must match direct listener and verbatim release')
+    seen = iso(relay['heard_at'])
+    require(msg['seq']>start['seq'] and seen>=iso(start['ts']) and
+            0<=(timestamp()-seen).total_seconds()<600,'record a fresh relay after this hold')
+    require(not any(r.get('release_relay')==reference for r in items(rows,'mode')),
+            'release relay already used')
+
+
 def ack(ledger, args):
     def confirm(rows):
         message = find(rows,args.id,'msg')

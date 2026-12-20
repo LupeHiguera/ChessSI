@@ -161,6 +161,14 @@ def valid_row(row, number):
 CHUNK = 128
 
 
+def block_digest(rows):
+    # The immutable last record attests to this exact block. Its digest
+    # omits only the attestation itself. No extra publication slot needed.
+    last = dict(rows[-1])
+    last.pop('block_sha256',None)
+    return hashlib.sha256(wire([*rows[:-1],last]).encode()).hexdigest()
+
+
 class Ledger:
     """Order dependent decisions by publication, never by two machines' clocks."""
 
@@ -275,7 +283,19 @@ class Ledger:
                 return None
             rows = json.loads(data)
             if type(rows) is list and len(rows)==CHUNK:
-                return [valid_row(x,n) for n,x in enumerate(rows,start+1)]
+                checked = [valid_row(x,n) for n,x in enumerate(rows,start+1)]
+                anchor = load(self.path(start+CHUNK))
+                if anchor!=checked[-1]:
+                    return None
+                if 'block_sha256' in anchor:
+                    if block_digest(checked)!=anchor['block_sha256']:
+                        return None
+                else:
+                    # Older writers did not bind their block. Read
+                    # those bounded legacy records, never trust a self-hash.
+                    if any(load(self.path(i))!=r for i,r in enumerate(checked[:-1],start+1)):
+                        return None
+                return checked
         except (OSError,ValueError,KeyError,TypeError,IndexError,AttributeError,RecursionError):
             pass
         return None
@@ -342,6 +362,8 @@ class Ledger:
             seq = len(rows) + 1
             record = dict(id=f'{seq:012d}-' + uuid4().hex[:12], seq=seq,
                           ts=timestamp().isoformat(), agent=self.agent, session=self.session, **fields)
+            if seq%CHUNK==0:
+                record['block_sha256'] = block_digest([*rows[seq-CHUNK:],record])
             body = (wire(record) + '\n').encode('utf-8')
             require(len(body) <= 256*1024, 'record larger than 256 KiB')
             if install(self.path(seq), body):

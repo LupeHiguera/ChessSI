@@ -51,6 +51,15 @@ class Checks:
         expect(args.home==str(self.path),'wrong temporary directory')
         return coord.execute(Ledger(self.path,who,args.session),args,lambda _:None)
 
+    def heard(self,who,words):
+        direct = self.path/'direct.txt'
+        direct.write_bytes(words.encode())
+        other = self.a if who==self.c else self.c
+        return self.run(who,'send','--to',other,'--body-file',direct,'--relay')['id']
+
+    def clear(self,who,words):
+        return self.run(who,'mode','normal','--owner-words',words,'--relay',self.heard(who,words))
+
     def reject(self, rule, who, *args):
         try:
             self.run(who,*args)
@@ -231,7 +240,7 @@ class Checks:
         expect([c['id'] for c in self.run(self.a,'status')['live'] if c['gpu']==1]==[gpu],
                'gaming GPU exception')
         self.reject('owner-words',self.c,'mode','normal')
-        self.run(self.c,'mode','normal','--owner-words','fixture only')
+        self.clear(self.c,'fixture only')
         expect(self.markers()==[f'{key} {act}' for act in ('hold','resume') for key in (a,b)],
                'mode transitions or GPU exception')
         self.reject('clock',self.a,'mode','peak')
