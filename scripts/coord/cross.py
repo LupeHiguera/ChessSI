@@ -138,7 +138,10 @@ def stress(case,end):
             platform = 'nt' if name.startswith('windows') else 'posix'
             require(out.strip()==f'{platform} {name} 500', 'unexpected writer output '+out[:90])
         sample()
-        data = case.root.read()
+        # Read every published file independently of both writers and
+        # snapshots. A valid cache alone cannot prove source parseability.
+        data = Ledger(root,'reader','audit').read(use_cache=False)
+        require(data==case.root.read(),'cached view diverged from source records')
         require(samples==sorted(samples) and samples[0]<2000 and samples[-1]==len(data)==2000,
                 'inconsistent cross-system snapshots')
         actual = {(r['agent'],int(r['thread'])) for r in data}

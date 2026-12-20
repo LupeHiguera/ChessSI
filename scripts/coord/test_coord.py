@@ -17,9 +17,10 @@ import research
 import resources
 from ledger import Ledger, Refused, wire
 from selftest import Checks, future
+from review_cases import ReleaseCases
 
 
-class Coordination(TestCase):
+class Coordination(ReleaseCases, TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -87,7 +88,8 @@ class Coordination(TestCase):
         pool = Ledger(scratch,self.a,'preflight')
         import coord
         args = coord.options(['preflight','--kind','build','--cores','0'])
-        self.assertTrue(resources.admission(pool,args,False)['allowed'])
+        with self.assertRaisesRegex(Refused,'uninitialized'):
+            resources.admission(pool,args,False)
         self.assertFalse(scratch.exists())
 
     def test_counter_boundary_and_guest_time(self):
@@ -107,7 +109,8 @@ class Coordination(TestCase):
     def test_load_including_unclaimed_and_fractional(self):
         self.claim(self.c,'lane','match','0-13',12)
         self.claim(self.a,'replay','analysis','19',.15)
-        self.assertEqual(self.do(self.a,'budget','--cores','0-18')['games'],3)
+        self.assertEqual(self.do(self.a,'budget','--cores','0-18')['games'],0)
+        self.assertEqual(self.do(self.a,'budget','--cores','14-18')['games'],3)
         self.busy = set(range(16))
         self.h.reject('budget',self.a,'preflight','--kind','probe','--cores','18','--busy','.01')
         s = self.do(self.a,'status')
@@ -135,7 +138,7 @@ class Coordination(TestCase):
         self.do(self.a,'test','start','trial')
         self.claim(self.a,'replay','analysis','19',.15,*self.h.hooks(self.a))
         self.h.log.write_bytes(b'Player loses on time\n')
-        with patch.object(machine,'hook') as hook:
+        with patch.object(machine,'hook',return_value='fixture') as hook:
             one = self.do('monitor','watch','--once','--observe-only')
             hook.assert_not_called()
             self.assertEqual(one['flags'],{'trial':1})
@@ -172,7 +175,9 @@ class Coordination(TestCase):
         self.h.reject('loan',self.c,'renew',client['id'],'--until',future(6))
         later = ledger.timestamp()+timedelta(minutes=3)
         with patch.object(resources,'timestamp',lambda:later):
-            self.assertEqual(self.do(self.a,'status')['dead'][0]['reason'],'lease-expired')
+            self.assertEqual(self.do(self.a,'status')['overdue'],[client['id']])
+            self.h.reject('release before',self.c,'loan','return',start['id'])
+            self.do(self.c,'release',client['id'])
             self.do(self.c,'loan','return',start['id'])
         self.assertFalse(self.do(self.c,'status')['loans'])
 
@@ -180,7 +185,8 @@ class Coordination(TestCase):
         self.assertTrue(ledger.peak(datetime.fromisoformat('2026-12-18T23:00:00+00:00')))
         self.assertFalse(ledger.peak(datetime.fromisoformat('2026-12-19T02:00:00+00:00')))
         self.assertFalse(ledger.peak(datetime.fromisoformat('2026-12-19T23:00:00+00:00')))
-        self.do(self.a,'mode','gaming-hold','--until',future(4))
+        self.h.reject('never expire',self.a,'mode','gaming-hold','--until',future(4))
+        self.do(self.a,'mode','gaming-hold')
         self.h.reject('gaming-hold',self.c,'preflight','--kind','train','--cores','1-4','--gpu',1)
         with patch.object(resources,'peak',lambda _:True):
             self.assertEqual(self.do(self.c,'mode')['mode'],'peak')
@@ -188,7 +194,7 @@ class Coordination(TestCase):
             self.h.reject('peak',self.a,'preflight','--kind','datagen','--cores','19','--gpu',1)
         self.do('monitor','watch','--once')
         self.assertEqual(self.do(self.c,'mode')['mode'],'gaming-hold')
-        self.assertEqual(resources.policy(self.root.read(),ledger.timestamp()+timedelta(minutes=5))[0],'normal')
+        self.assertEqual(resources.policy(self.root.read(),ledger.timestamp()+timedelta(days=1))[0],'gaming-hold')
 
     def test_script_integrity_and_scope(self):
         self.h.hooks(self.c)
@@ -203,7 +209,7 @@ class Coordination(TestCase):
             self.h.reject('check hooks',self.c,'mode','gaming-hold')
             p.assert_not_called()
         self.assertEqual(observer.check_hooks(self.root)[0]['status'],'failed')
-        self.do(self.c,'mode','normal')
+        self.do(self.c,'mode','normal','--owner-words','fixture release')
         self.assertFalse(observer.check_hooks(self.root))
 
     def test_unread_not_authority(self):
@@ -228,7 +234,7 @@ class Coordination(TestCase):
         prior = self.predict()
         duplicate = self.predict()
         self.assertEqual(duplicate['duplicate'],prior['id'])
-        self.h.log.write_text('Started game 1 of 8\n')
+        self.h.log.write_text('Started game 1 of 200 (A vs B)\n')
         self.assertTrue(self.predict(self.c)['late'])
         self.do(self.a,'test','start','trial')
         self.h.finish()
@@ -246,11 +252,12 @@ class Coordination(TestCase):
         args = ['test','finish','trial','--games',200,'--llr',2,'--elo',2,'--err',5,
                 '--ptnml','0,20,55,25,0','--forfeits',0,'--core-hours',1]
         self.h.reject('LLR',self.a,*args,'--verdict','H1')
+        self.h.final_log('CAP',200,2,5,2,'0,20,55,25,0',55,50)
         self.do(self.a,*args,'--verdict','CAP')
         self.do(self.c,'test','register','other','--log',self.h.log,'--family','eval',
                 '--new','aaaaaaa,ddddddd,10','--base','aaaaaaa,ccccccc,11',
                 '--tc','10+0.1','--bounds','-5,0','--cap',200)
-        self.do(self.c,'test','stop','other','--core-hours',.5)
+        self.do(self.c,'test','stop','other','--core-hours',.5,'--note','cancelled before play')
         score = self.do(self.c,'score')
         self.assertEqual(score['calls'][0]['brier'],.5625)
         self.assertEqual(score['families']['eval']['stopped'],1)
@@ -268,6 +275,7 @@ class Coordination(TestCase):
         self.do('monitor','watch','--once')
         with self.h.log.open('ab') as stream:
             stream.write(b'me\n')
+        self.h.final_log('H0',100,-2,5,-3,'0,20,20,10,0',20,30)
         row = self.do(self.a,'test','finish','trial','--games',100,'--llr',-3,'--elo',-2,
                       '--err',5,'--ptnml','0,20,20,10,0','--forfeits',1,'--verdict','H0')
         self.assertEqual(row['load']['max_busy'],4)
@@ -299,7 +307,7 @@ class Coordination(TestCase):
         self.assertFalse(self.do(self.a,'owner-queue','--offline')[0]['objections'])
         obj = self.do(self.c,*review,'--head',head)
         self.assertEqual(self.do(self.a,'read',obj['id']),obj)
-        with patch.object(research,'remote',return_value=head):
+        with patch.object(research,'remote',return_value=dict(headRefOid=head,state='OPEN')):
             ticket, = self.do(self.a,'owner-queue')
             self.assertTrue(ticket['verified'])
             self.assertEqual(ticket['objections'],[obj['id']])
@@ -327,7 +335,6 @@ class Coordination(TestCase):
             self.do(self.a,'owner-queue','--offline')
         self.assertEqual(self.root.path(1).read_bytes(),before)
         self.assertEqual(json.loads(before)['event'],'registered')
-
 
 if __name__=='__main__':
     main()

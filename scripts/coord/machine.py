@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+from tempfile import TemporaryFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ledger import Refused, require, wire, wsl_path
@@ -114,14 +115,23 @@ def hook(ledger, claim, event, action):
     name, _, data = script_bytes(ledger.root,agent,claim['hooks'][action],claim['hook_hashes'][action])
     file = ledger.root / 'hooks' / agent / name
     # No event text, user messages, or log data are used as code.
+    seconds = ledger.cfg['hook_timeout']
+    # The primary timer runs inside Ubuntu and covers the hook's process
+    # group even when the caller is wsl.exe. The outer timer bounds a hung
+    # transport. Hooks must run in the foreground and be idempotent.
     cmd = ubuntu(['env', '-u', 'BASH_ENV', '-u', 'ENV', 'COORD_HOME=' + wsl_path(ledger.root), 'COORD_CLAIM=' + claim['id'],
                   'COORD_EVENT=' + event['id'], 'COORD_ACTION=' + action,
                   'COORD_SCRIPT=' + wsl_path(file), 'COORD_AGENT=' + agent,
+                  'timeout','--signal=TERM','--kill-after=2s',str(seconds)+'s',
                   'bash', '--noprofile', '--norc', '-s', '--'])
     # Execute the exact bytes checked above. A file replacement cannot substitute a new script.
-    result = subprocess.run(cmd, input=data, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, timeout=ledger.cfg['hook_timeout'])
-    require(result.returncode == 0, f'{action} hook exit {result.returncode}')
+    with TemporaryFile() as result_log:
+        result = subprocess.run(cmd, input=data, stdout=result_log,
+                                stderr=subprocess.STDOUT, timeout=seconds+10)
+        result_log.seek(0)
+        note = ' '.join(result_log.read(640).decode('utf-8',errors='replace').splitlines())
+    require(result.returncode == 0, f'{action} hook exit {result.returncode} {note}')
+    return note
 
 
 if __name__ == '__main__':

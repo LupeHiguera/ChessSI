@@ -69,7 +69,25 @@ class Checks:
                         '--new','aaaaaaa,bbbbbbb,12','--base','aaaaaaa,ccccccc,11',
                         '--tc','10+0.1','--bounds','0,5','--cap',200)
 
+    def final_log(self, verdict='H1', games=100, elo=5.8, error=2.2, llr=2.99,
+                  bins='0,10,28,12,0', wins=31, losses=29):
+        # Synthetic fastchess log matching the declared fixture. Keep any
+        # previously observed bytes to exercise append-only prefix checks.
+        accepted = '' if verdict=='CAP' else f'SPRT ([0.00, 5.00]) completed - {verdict} was accepted\n'
+        content = self.log.read_bytes() if self.log.exists() else b''
+        with self.log.open('ab') as f:
+            f.write(b'Started game 1 of 200 (A vs B)\n')
+            for i in range(content.count(b'Finished game '),games):
+                f.write(f'Finished game {i+1} (A vs B): 1/2-1/2 {{Draw}}\n'.encode())
+            f.write((f'Results of A vs B (10+0.1, 1t, 16MB, fixture):\n'
+                     f'Elo: {elo} +/- {error}, nElo: 0.00 +/- 0.00\n'
+                     f'Games: {games}, Wins: {wins}, Losses: {losses}, Draws: {games-wins-losses}, Points: 0\n'
+                     f'Ptnml(0-2): [{bins}], WL/DD Ratio: 0\n'
+                     f'LLR: {llr} (0%) (-2.94, 2.94) [0.00, 5.00]\n'
+                     f'{accepted}Finished match\n').encode())
+
     def finish(self):
+        self.final_log()
         return self.run(self.a,'test','finish','trial','--games',100,'--llr',2.99,'--elo',5.8,
                         '--err',2.2,'--ptnml','0,10,28,12,0','--verdict','H1','--forfeits',0)
 
@@ -106,7 +124,13 @@ class Checks:
         msg, = self.run(self.a,'inbox','--unread')
         expect(msg['relay']['verbatim'].encode()==self.b.read_bytes() and
                msg['relay']['heard_by']==self.c,'verbatim relay')
-        command = self.run(self.a,'wait','--codex','--dry-run','--timeout',0)
+        # The installed release is outside Git. Exercise the workspace
+        # validation against a disposable checkout-shaped fixture.
+        workspace = self.path/'workspace'
+        (workspace/'.git').mkdir(parents=True)
+        (workspace/'scripts/coord').mkdir(parents=True)
+        (workspace/'scripts/coord/coord.py').touch()
+        command = self.run(self.a,'wait','--codex','--dry-run','--timeout',0,'--workspace',workspace)
         expect(word['id']==command['message'] and 'read-only' in command['would_start'] and
                'Bb3' not in str(command['would_start']),'Codex wake passes no mail as arguments')
         expect([r['type'] for r in self.root.read()]==['msg'],'relay changed another state')
@@ -140,8 +164,13 @@ class Checks:
         self.run(self.c,'head','--pr',142,'--head','b'*40)
         q = self.run(self.a,'owner-queue','--offline')
         expect(len(q)==1 and q[0]['changed'] and not q[0]['verified'],'changed PR head')
-        self.run(self.a,'merged','--pr',142,'--commit','c'*40,'--heard-by',self.a,
-                 '--owner-words','fixture only')
+        merged = ['merged','--pr',142,'--commit','c'*40,'--heard-by',self.a,'--owner-words','fixture only']
+        proof = dict(state='MERGED',headRefOid='b'*40,mergeCommit={'oid':'c'*40})
+        with patch.object(research,'remote',return_value=proof):
+            self.reject('cannot verify',self.a,*merged)
+        proof['headRefOid'] = 'a'*40
+        with patch.object(research,'remote',return_value=proof):
+            self.run(self.a,*merged)
         expect(not self.run(self.a,'owner-queue','--offline'),'merged receipt')
 
     def A(self):
@@ -199,15 +228,18 @@ class Checks:
         self.run(self.c,'mode','gaming-hold')
         self.run(self.a,'mode','gaming-hold')
         self.reject('gaming-hold',self.c,'preflight','--kind','build','--cores',18)
-        expect(self.run(self.a,'preflight','--kind','datagen','--cores','19','--gpu','1')['allowed'],
+        expect([c['id'] for c in self.run(self.a,'status')['live'] if c['gpu']==1]==[gpu],
                'gaming GPU exception')
-        self.run(self.c,'mode','normal')
+        self.reject('owner-words',self.c,'mode','normal')
+        self.run(self.c,'mode','normal','--owner-words','fixture only')
         expect(self.markers()==[f'{key} {act}' for act in ('hold','resume') for key in (a,b)],
                'mode transitions or GPU exception')
-        self.run(self.a,'mode','peak')
-        self.reject('peak',self.a,'preflight','--kind','datagen','--cores','19','--gpu','1')
-        expect(self.markers()[-1]==gpu+' hold','peak covers both cards')
-        self.run(self.c,'mode','normal')
+        self.reject('clock',self.a,'mode','peak')
+        with patch.object(resources,'peak',lambda _:True):
+            self.run('monitor','watch','--once')
+            self.reject('peak',self.a,'preflight','--kind','datagen','--cores','19','--gpu','1')
+            expect(self.markers()[-1]==gpu+' hold','peak covers both cards')
+        self.run('monitor','watch','--once')
         self.run(self.a,'release',gpu)
         deal = self.run(self.a,'loan','offer','--resource','gpu:1','--to',self.c,
                         '--start',future(-1),'--minutes',12)
@@ -262,7 +294,7 @@ def run(args):
         if load and not args.load:
             output[letter] = 'SKIP (use --load only in an idle interval)'
             continue
-        folder = HERE if letter=='J' else None
+        folder = HERE.parent if letter=='J' else None
         with TemporaryDirectory(prefix='chesssi-coord-',dir=folder) as temp:
             case = Checks(Path(temp).resolve())
             if load:

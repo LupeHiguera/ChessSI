@@ -11,6 +11,7 @@ import subprocess
 
 from ledger import HERE, iso, items, latest, local_path, require, wsl_path
 from observer import load_summary
+import matchlog
 
 FAMILIES = ('recipe','net-arch','data','search','eval','speed','repair','tooling')
 
@@ -113,6 +114,18 @@ def test(ledger, args):
         data['load'] = load_summary(rows,data['registration'])
         if args.action=='stop':
             require(prev['event'] in ('registered','started'), 'already closed ' + prev['id'])
+            require(args.note.strip(),'record why this trial stopped')
+            require(prev['event']=='started' or args.games==0,'no games before test start')
+            if prev['event']=='started':
+                try:
+                    evidence, tail, _, _ = matchlog.inspect(data['log'],matchlog.previous(rows,data['registration']))
+                except FileNotFoundError:
+                    require(args.games==0 and not matchlog.previous(rows,data['registration']),
+                            'missing evidence for a started match')
+                else:
+                    require('Finished match' not in tail,'record the finished result instead of a stop')
+                    require(args.games==evidence['games'],'stopped game count differs from log')
+                    data.update(log_state=evidence,forfeits=evidence['flags'])
             return dict(type='test',event='stopped',**data,note=args.note,games=args.games)
         require(prev['event']=='started', 'not a running test ' + prev['id'])
         bins = numbers(args.ptnml,5,int)
@@ -127,7 +140,8 @@ def test(ledger, args):
         else:
             require(llr>=hi-.005 if args.verdict=='H1' else llr<=lo+.005,
                     'LLR has not crossed the registered boundary')
-        return dict(type='test',event='finished',**data,elo=finite(args.elo),err=args.err,
+        evidence = matchlog.final(data['log'],data,args,bins,matchlog.previous(rows,data['registration']))
+        return dict(type='test',event='finished',**data,log_state=evidence,elo=finite(args.elo),err=args.err,
                     games=args.games,llr=llr,verdict=args.verdict,ptnml=bins,
                     forfeits=args.forfeits,note=args.note)
     return ledger.commit(transition)
@@ -172,7 +186,8 @@ def paired(calls):
 
 
 def score(rows, only=None):
-    """Pass by budget. H0 and a cap are non-passes. A stop has no label."""
+    """Pass by budget. Started stops are non-passes, identified separately.
+    A cancellation before any start is excluded. Neither is an H0."""
     end = latest(rows,'test','name')
     if only is not None:
         names = set(only.split(','))
@@ -190,15 +205,16 @@ def score(rows, only=None):
             reason = 'late'
         elif f['duplicate']:
             reason = 'duplicate'
-        elif not start or t['event']!='finished':
+        elif not start or t['event'] not in ('finished','stopped'):
             reason = t['event']
         else:
             require(t['registration']==f['test'] and start['seq']<t['seq'], 'mismatched test')
             source = f['agent']+'/'+f['basis']
-            loss = (f['p_pass']-int(t['verdict']=='H1'))**2
+            outcome = t.get('verdict','STOPPED')
+            loss = (f['p_pass']-int(outcome=='H1'))**2
             losses[source][t['family']].append(loss)
             calls.append(dict(forecast=f['id'],name=f['name'],source=source,family=t['family'],
-                              outcome=t['verdict'],brier=loss))
+                              outcome=outcome,brier=loss))
             continue
         exclusions.append(dict(forecast=f['id'],reason=reason))
     def summary(values):
@@ -284,21 +300,32 @@ def owner(ledger, args):
                         candidates=[t['new'] for t in matches],tests=tests,note=args.note)
         require(ledger.agent==args.heard_by and args.owner_words.strip(),
                 'merged is a receipt from the direct listener only')
-        return dict(type='merged',pr=args.pr,commit=sha(args.commit),
-                    owner_words=args.owner_words,heard_by=args.heard_by)
+        ticket = latest(rows,'merge_ready','pr').get(args.pr)
+        require(ticket and not any(r.get('ticket')==ticket['id'] for r in items(rows,'merged')),
+                'a current pending merge-ready ticket is required')
+        actual = remote(args.pr)
+        require(actual and actual['headRefOid']==ticket['head'] and actual.get('state')=='MERGED' and
+                (actual.get('mergeCommit') or {}).get('oid')==sha(args.commit),
+                'cannot verify exact merged head and commit with GitHub')
+        return dict(type='merged',pr=args.pr,commit=sha(args.commit),head=ticket['head'],
+                    ticket=ticket['id'],verified=True,owner_words=args.owner_words,heard_by=args.heard_by)
     return ledger.commit(record)
 
 
 def remote(pr):
-    """Optional read only. Send a numeric PR number, never any local records."""
+    """Read only. Installed wrappers set GH_REPO outside a checkout."""
     for tool in ('gh','gh.exe'):
         try:
-            p = subprocess.run([tool,'pr','view',str(pr),'--json','headRefOid','--jq','.headRefOid'],
+            repository = os.getenv('GH_REPO')
+            option = ['--repo',repository] if repository else []
+            p = subprocess.run([tool,'pr','view',str(pr),*option,'--json','headRefOid,state,mergeCommit'],
                                cwd=HERE, env=dict(os.environ,GH_PROMPT_DISABLED='1'),
                                timeout=8,capture_output=True,text=True)
-            if not p.returncode and re.fullmatch('[0-9a-f]{40}',p.stdout.strip()):
-                return p.stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
+            if not p.returncode:
+                data = json.loads(p.stdout)
+                if isinstance(data,dict) and re.fullmatch('[0-9a-f]{40}',data.get('headRefOid','')):
+                    return data
+        except (OSError,ValueError,TypeError,subprocess.TimeoutExpired):
             pass
     return None
 
@@ -308,9 +335,12 @@ def pending(rows, refresh=False):
     observed = latest(rows,'head','pr')
     queue = []
     for pr,item in latest(rows,'merge_ready','pr').items():
-        if pr in merged and merged[pr]['seq']>item['seq']:
+        receipt = merged.get(pr,{})
+        if (receipt.get('ticket')==item['id'] and receipt.get('head')==item['head'] and
+                receipt.get('verified') and receipt['seq']>item['seq']):
             continue
-        head = remote(pr) if refresh else None
+        checked = remote(pr) if refresh else None
+        head = checked['headRefOid'] if checked else None
         source = 'live' if head else 'unknown'
         if not head and pr in observed and observed[pr]['seq']>item['seq']:
             head,source = observed[pr]['head'],'local observation'
@@ -325,5 +355,6 @@ def pending(rows, refresh=False):
         checks = [r for r in items(rows,'review') if r['target'] in {'test:'+t['name'] for t in tests}]
         queue.append(dict(item,current_head=head,head_source=source,changed=changed,
                           reviews=reviews,objections=objections,test_reviews=checks,
-                          verified=source=='live' and changed is False and head==actual))
+                          pr_state=checked.get('state') if checked else None,
+                          verified=source=='live' and head==actual and checked.get('state')=='OPEN'))
     return queue

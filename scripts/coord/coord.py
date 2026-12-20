@@ -11,10 +11,11 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import inbox
 import machine
+import matchlog
 import observer
 import research
 import resources
-from ledger import (HERE,KINDS,MODES,Ledger,Refused,agent_name,find,home,items,latest,
+from ledger import (HERE,KINDS,MODES,Ledger,Refused,agent_name,find,home,items,latest,load,
                     require,timestamp,wire,wsl_path)
 
 
@@ -47,6 +48,8 @@ def options(argv):
             cmd.add_argument('--'+name,required=True)
 
     sub('init')
+    sub('rebuild')
+    words(sub('config-record'),'sha256','reason')
     sub('status')
     sub('read').add_argument('id')
     for kind in ('preflight','claim'):
@@ -65,7 +68,9 @@ def options(argv):
             for k in ('hold','resume','flags'):
                 p.add_argument('--'+k)
             p.add_argument('--note',default='')
-    words(sub('budget'),'cores')
+    p = sub('budget')
+    words(p,'cores')
+    p.add_argument('--replace',help='preview after this own match ends')
     for k in ('release','renew','correct'):
         p = sub(k)
         p.add_argument('id')
@@ -101,6 +106,8 @@ def options(argv):
     p.add_argument('--reason',default='manual')
     p.add_argument('--until')
     p.add_argument('--on-word-of')
+    p.add_argument('--owner-words',help='direct verbatim instruction to clear a hold')
+    p.add_argument('--reserved-gpu',type=int,help='card used for gaming')
     p = sub('watch')
     p.add_argument('--once',action='store_true')
     p.add_argument('--observe-only',action='store_true',help='one sample without dispatch or mode changes')
@@ -175,6 +182,13 @@ def options(argv):
 def snapshot(ledger):
     rows = ledger.read()
     s = resources.state(ledger,rows,True)
+    s.update(ledger.config_status())
+    s['release'] = HERE.name if HERE.parent.name=='releases' else 'source'
+    installed = next((r for r in reversed(rows) if r['type']=='install'),None)
+    s['installed'] = installed['release'] if installed else None
+    s['activating'] = (ledger.pending_install() or {}).get('id')
+    s['held'] = list(observer.held_claims(rows))
+    s['resume_missing'] = [cid for cid in s['held'] if 'resume' not in find(rows,cid,'claim')['hooks']]
     mail = inbox.boxes(rows)
     s['unread'] = dict(Counter(x['to'] for x in mail if x['unread']))
     s['owe_reply'] = dict(Counter(x['to'] for x in mail if x['outstanding']))
@@ -185,8 +199,8 @@ def snapshot(ledger):
             s['registered'].append(test['name'])
         if test['event']=='started':
             try:
-                n = observer.count_flags(test['log'])
-            except OSError:
+                n = observer.count_flags(test['log'],matchlog.previous(rows,test['registration']))
+            except (ValueError,MemoryError,OSError):
                 n = None
             s['tests'].append(dict(test,forfeits=n,load=observer.load_summary(rows,test['registration'])))
     s['owner'] = research.pending(rows)
@@ -202,7 +216,19 @@ def execute(ledger, args, emit):
     cmd = args.command
     if cmd=='init':
         ledger.init()
-        return dict(home=str(ledger.root),config=ledger.cfg)
+        return dict(home=str(ledger.root),config=ledger.cfg,**ledger.config_status())
+    if ledger and (ledger.root/'active.json').is_file():
+        # A development checkout must not become a second production
+        # entry point, even when someone exports COORD_HOME globally.
+        active = load(ledger.root/'active.json')
+        require(HERE==ledger.root/'releases'/active['release'],
+                'use the pinned launcher in '+str(ledger.root))
+    if cmd=='rebuild':
+        return ledger.rebuild()
+    if ledger:
+        ledger.read()
+    if cmd=='config-record':
+        return ledger.record_config(args.sha256,args.reason)
     if cmd=='status':
         return snapshot(ledger)
     if cmd=='read':
@@ -264,7 +290,22 @@ def summary(cmd, data):
     if cmd=='status':
         s = data
         line = [f"Monitor {'running' if s['monitor'] else 'OFF'} | {s['mode']} | "
-                f"measured {s['measured']} (sum {s['cpu_equiv']}), claimed {s['declared']}, free {s['free']}/{s['max_busy']}"]
+                f"measured {s['measured']:.3f}, claimed {s['declared']}, free {s['free']:.3f}/{s['max_busy']}"]
+        line.append(f"Release {s['release']} | config {s['config_sha256']} ({s['config_record']})")
+        if s['release']!=s['installed']:
+            line.append('Source checkout or release mismatch. Last install '+str(s['installed']))
+        if s['activating']:
+            line.append('Release change pending '+s['activating'])
+        if s['held']:
+            line.append('Held jobs '+', '.join(s['held']))
+        if s['resume_missing']:
+            line.append('No automatic resume '+', '.join(s['resume_missing']))
+        if s['config_pending']:
+            line.append('Settings file changed or missing. Admissions blocked pending review. File '+str(s['file_sha256']))
+        if s['rollback']:
+            line.append('Trial limit withdrawn after '+s['rollback'])
+        if s['overdue']:
+            line.append('Overdue claims still protecting jobs '+', '.join(s['overdue']))
         if s['uncovered']:
             line.append('Manual hold required for claims without hooks ' + ', '.join(s['uncovered']))
         if s['measured']-s['declared']>=1:

@@ -4,25 +4,64 @@ import math
 import re
 
 import machine
-from ledger import agent_name, cores, find, iso, items, latest, peak, require, timestamp, wire
+from ledger import AZ, Refused, agent_name, cores, find, iso, items, latest, peak, require, timestamp, wire
 
 
 def policy(rows, now):
-    # A clock transition must never forget a manual gaming hold.
+    # A gaming hold never times out. A peak can mask it on screen, but
+    # never grants a running trainer an exception while gaming.
     modes = items(rows,'mode')
     manual = next((e for e in reversed(modes) if e['source']=='manual'), None)
-    requested = 'normal'
-    if manual and (not manual['until'] or iso(manual['until']) > now):
-        requested = manual['requested']
+    requested = manual['requested'] if manual else 'normal'
+    require(requested in ('normal','gaming-hold'), 'invalid manual mode, inspect history')
     return ('peak' if peak(now) else requested), requested, (modes[-1] if modes else None)
 
 
-def denied(cfg, mode, job):
-    if mode == 'gaming-hold' and job['gpu'] == cfg['gaming_gpu']:
-        # A GPU tag must not turn an ordinary build or a full CPU job into a feeder.
-        if job['kind'] in ('datagen','train','probe','analysis') and len(job['cores']) == 1:
-            return False
+def denied(cfg, mode, job, requested=None, reserved_gpu=None, now=None):
+    if mode=='peak':
+        # Only a live pre-window trainer may finish. A new admission has
+        # no timestamp. A hold still covers this job, on either device.
+        if job['kind']=='train' and job.get('ts') and requested!='gaming-hold':
+            start = (now or timestamp()).astimezone(AZ).replace(hour=16,minute=0,second=0,microsecond=0)
+            if iso(job['ts']) < start:
+                return False
+        return True
+    if mode=='gaming-hold':
+        gpu = cfg['gaming_gpu']
+        core = cfg.get('feeder_share',{}).get('core')
+        exempt = (gpu!=reserved_gpu and job['gpu']==gpu and len(job['cores'])==1 and
+                  (core is None or job['cores']==[core]) and job['kind'] in ('datagen','train','probe','analysis'))
+        return not exempt
     return job['kind'] in cfg['modes'][mode]
+
+
+def blocked(cfg, snap, job):
+    return denied(cfg,snap['mode'],job,snap['requested'],snap.get('reserved_gpu'))
+
+
+def effective_limits(cfg, rows):
+    """Never raise the portable default implicitly. A local trial budget
+    reverts on a flag, even when its context is incomplete."""
+    limit = cfg['max_busy']
+    if limit<=16:
+        return limit, None
+    trial = cfg['trial']
+    since = find(rows,trial['after'])
+    flag = next((r for r in reversed(rows) if r['seq']>since['seq'] and
+                 ((r['type']=='incident' and r['kind']=='time-forfeit') or
+                  (r['type']=='test' and r.get('forfeits',0)))),None)
+    return (16,flag['id']) if flag else (limit,None)
+
+
+def game_ceiling(snap, live):
+    # The trial cap is shared by all games. Enforce it in either order,
+    # including a multi-core trainer joining an existing match.
+    if not snap['trial']:
+        return math.inf
+    trainers = sum(len(c['cores']) for c in live if c['kind']=='train')
+    occupied = sum(int(c['busy']) for c in live if c['kind'] in ('match','gauntlet'))
+    maximum = 12 if trainers>1 else 14 if snap['rollback'] else 15
+    return maximum - occupied
 
 
 def targets(rows):
@@ -46,28 +85,31 @@ def state(ledger, rows, measure=False, extra=None):
     now = timestamp()
     live, dead = [], []
     for row in current:
-        if iso(row['until']) <= now:
-            dead.append(dict(row,reason='lease-expired'))
-        elif not row['token'] or tokens[wire(row['alive'])] != row['token']:
+        if not row['token'] or tokens[wire(row['alive'])] != row['token']:
             dead.append(dict(row,reason='dead-claim'))
         else:
-            live.append(row)
+            live.append(dict(row,overdue=iso(row['until'])<=now))
     declared = round(sum(r['busy'] for r in live),6)
     active = sorted(int(i) for i,f in facts['usage'].items() if f > .5)
     undeclared = sorted(set(active).difference(*(r['cores'] for r in live)))
-    occupied = max(declared, len(active))
-    total = round(sum(facts['usage'].values()),3) if measure else None
+    total = round(sum(facts['usage'].values()),6) if measure else None
+    occupied = max(declared, total or 0)
     mode, requested, prior = policy(rows,now)
+    reserved = (prior or {}).get('reserved_gpu')
+    limit, rollback = effective_limits(cfg,rows)
     running = bool(monitor and monitor['event']=='started' and
                    tokens.get(wire(monitor['alive'])) == monitor['token'])
     return dict(live=live, dead=dead, mode=mode, requested=requested,
                 mode_record=prior['id'] if prior else None,
                 recorded_mode=prior['mode'] if prior else 'normal',
-                declared=declared, measured=len(active) if measure else None, cpu_equiv=total,
-                uncovered=[r['id'] for r in live if denied(cfg,mode,r) and 'hold' not in r['hooks']],
+                declared=declared, measured=total, cpu_equiv=total, usage=facts['usage'],
+                overdue=[r['id'] for r in live if r['overdue']], reserved_gpu=reserved,
+                uncovered=[r['id'] for r in live if denied(cfg,mode,r,requested,reserved,now)
+                           and 'hold' not in r['hooks']],
                 busy_cores=active, undeclared_cores=undeclared, in_use=occupied,
-                max_busy=cfg['max_busy'], free=round(max(0,cfg['max_busy']-occupied),6),
-                overload=round(max(0,occupied-cfg['max_busy']),6), monitor=running,
+                max_busy=limit, trial=cfg['max_busy']>16, rollback=rollback,
+                free=round(max(0,limit-occupied),6),
+                overload=round(max(0,occupied-limit),6), monitor=running,
                 token=tokens.get(wire(extra)) if extra else None,
                 loans=[x for x in latest(rows,'loan','resource').values() if x['event']!='returned'])
 
@@ -103,14 +145,15 @@ def conflicts(cfg, live, who, job):
                 and {shared_role(cfg,job),shared_role(cfg,other)}=={'analysis','feeder'}
                 and job['busy']+other['busy']<=1):
             return []
-    return [r for r in touching if r['agent']!=who or r.get('share_with') or job.get('share_with')]
+    return [r for r in touching if r['agent']!=who or r.get('share_with') or job.get('share_with')
+            or r['timing_sensitive'] or job['timing_sensitive'] or job['gpu'] is not None]
 
 
 def room(ledger, snap, who, job, until=None):
     live = snap['live']
     quiet = [r for r in live if r['quiet']]
     require(not quiet, 'quiet window ' + references(quiet))
-    require(not denied(ledger.cfg,snap['mode'],job),
+    require(not blocked(ledger.cfg,snap,job),
             f"mode {snap['mode']} forbids {job['kind']} ({snap['mode_record'] or 'Arizona clock'})")
     overlap = conflicts(ledger.cfg,live,who,job)
     require(not overlap, 'core/GPU overlap ' + references(overlap))
@@ -124,17 +167,52 @@ def room(ledger, snap, who, job, until=None):
                 f"{snap['busy_cores']}, " + references(live))
     if job['kind'] in ('gauntlet','match'):
         require(job['busy'] <= len(job['cores']) - 1, 'game slots require one spare core on the match set')
+        require(job['busy'] <= game_ceiling(snap,live), 'game slots exceed local trial ceiling')
+    elif job['kind']=='train':
+        require(game_ceiling(snap,live+[job])>=0, 'trainer exceeds local trial ceiling '+references(live))
 
 
 def slots(ledger, args):
-    snap = state(ledger,ledger.read())
+    """A budget is a preview after the named lane stops. Claim again
+    before starting work. A preview never releases or renews a claim."""
+    who = agent_name(ledger.agent)
+    snap = state(ledger,ledger.read(),True)
+    ledger.ready()
     selected = cores(args.cores,ledger.cfg['cores'])
-    allowance = min(len(selected)-1, max(0,math.floor(snap['max_busy']-snap['declared']+1e-9)))
+    matches = [r for r in snap['live'] if r['kind']=='match' and r['agent']==who]
+    previous = None
+    if args.replace:
+        previous = next((r for r in matches if r['id']==args.replace),None)
+        require(previous, 'replace requires own live match ' + args.replace)
+    else:
+        exact = [r for r in matches if r['cores']==selected]
+        if len(exact)==1:
+            previous = exact[0]
+    others = [r for r in snap['live'] if r!=previous]
+    # Do not subtract the full predecessor from a low sample. Subtract
+    # at most what we saw on its pinned cores, capped at its declaration.
+    credit = min(previous['busy'],sum(snap['usage'][str(i)] for i in previous['cores'])) if previous else 0
+    used = max(sum(c['busy'] for c in others),snap['measured']-credit)
+    allowance = min(len(selected)-1,max(0,game_ceiling(snap,others)),
+                    max(0,math.floor(snap['max_busy']-used+1e-9)))
+    why = None
+    if allowance:
+        job = dict(kind='match',timing_sensitive=True,quiet=False,gpu=None,cores=selected,busy=allowance)
+        try:
+            room(ledger,dict(snap,live=others,in_use=used),who,job)
+        except Refused as error:
+            allowance, why = 0, str(error)
+    else:
+        why = 'no spare game slot after measured and declared load'
     return dict(games=allowance, cores=selected, declared=snap['declared'], max_busy=snap['max_busy'],
-                mode=snap['mode'], claims=[c['id'] for c in snap['live']])
+                mode=snap['mode'], claims=[c['id'] for c in snap['live']], reason=why,
+                replace=previous['id'] if previous else None, measured=snap['measured'],
+                considered=round(used,6), rollback=snap['rollback'])
 
 
 def admission(ledger, args, save):
+    ledger.read()
+    ledger.ready()
     cfg = ledger.cfg
     who = agent_name(ledger.agent)
     selected = cores(args.cores, cfg['cores'])
@@ -156,12 +234,15 @@ def admission(ledger, args, save):
         proof = None
 
     def decide(rows):
+        require(ledger.cfg==cfg,'config changed, repeat admission')
+        ledger.ready()
         snap = state(ledger,rows,True,proof)
         if save:
             previous = next((c for c in snap['live'] if c['key']==args.key),None)
             if previous:
                 require(previous['agent']==who, 'key belongs to another agent ' + previous['id'])
                 return find(rows,previous['id'])
+        ledger.ready()
         room(ledger,snap,who,job,args.until if save else None)
         if not save:
             return dict(allowed=True, in_use=snap['in_use'], measured=snap['measured'],
@@ -175,7 +256,8 @@ def admission(ledger, args, save):
             if path:
                 hooks[name], hashes[name] = machine.script(ledger.root,who,path)
         return dict(type='claim',key=args.key,**job,until=args.until,alive=proof,token=snap['token'],
-                    hooks=hooks,hook_hashes=hashes,note=args.note,observed=snap['measured'])
+                    hooks=hooks,hook_hashes=hashes,note=args.note,observed=snap['measured'],
+                    config_sha256=ledger.settings['config_sha256'])
 
     return ledger.commit(decide) if save else decide(ledger.read())
 
@@ -188,7 +270,8 @@ def lease(ledger, args):
             return latest(rows,'release','claim').get(args.id) or dict(type='release',claim=args.id)
         snap = state(ledger,rows)
         c = next((r for r in snap['live'] if r['id']==args.id),None)
-        require(c, 'cannot renew dead, released or expired ' + args.id)
+        require(c, 'cannot renew dead or released ' + args.id)
+        require(iso(args.until)>timestamp(),'renew must end in the future')
         require(iso(args.until) > iso(c['until']), 'renew must extend ' + args.id)
         for loan in snap['loans']:
             if loan['event']=='started' and loan['resource'] in resources(c):
