@@ -62,6 +62,8 @@ struct Network {
     NNUE::Vector<int16_t> ftBias;     // [hidden]
     NNUE::Vector<int16_t> threatWeights; // [threatVocab * threatHidden] (CSNT)
     NNUE::Vector<int16_t> threatBias;   // [threatHidden] (CSNT)
+    bool fullThreats = false;            // magic "CSNF": 60,144 threat inputs in the first layer
+    NNUE::Vector<int8_t> fullWeights;    // [ThreatInputs][hidden] (CSNF)
     NNUE::Vector<int16_t> outWeights; // [outBuckets * (pairwise ? hidden + threatHidden : 2 * hidden)] (non-MLP)
     NNUE::Vector<int32_t> outBias;    // [outBuckets] (non-MLP)
     // CSNL MLP head weights (aligned & transposed [OB][H/4][16][4] for vpdpbusd + NNZ skip)
@@ -74,6 +76,7 @@ struct Network {
 };
 
 Network net;
+void init_threat_index();
 int loadedGeneration = 0;
 
 // What `persp` sees on square s is s ^ orientation: ranks flipped for Black, and with a mirrored network
@@ -119,9 +122,10 @@ bool parse(const char* data, size_t size) {
     bool isPlain = std::memcmp(magic, "CSNN", 4) == 0;
     bool isMirrored = std::memcmp(magic, "CSNM", 4) == 0;
     bool isKing = std::memcmp(magic, "CSNK", 4) == 0;
-    bool isPairOut = std::memcmp(magic, "CSNO", 4) == 0;
+    bool isPairOut = std::memcmp(magic, "CSNO", 4) == 0 || std::memcmp(magic, "CSNF", 4) == 0;
     bool isMlp = std::memcmp(magic, "CSNL", 4) == 0;
     bool isThreat = std::memcmp(magic, "CSNT", 4) == 0;
+    n.fullThreats = std::memcmp(magic, "CSNF", 4) == 0;
     if ((!isPlain && !isMirrored && !isKing && !isPairOut && !isMlp && !isThreat) || !read(data, size, pos, &n.hidden, 1) || n.hidden <= 0
         || n.hidden > 4096 || n.hidden % 32 != 0)
         return false;
@@ -156,6 +160,11 @@ bool parse(const char* data, size_t size) {
     if (!read(data, size, pos, n.ftWeights.data(), n.ftWeights.size())
         || !read(data, size, pos, n.ftBias.data(), n.ftBias.size()))
         return false;
+    if (n.fullThreats) {
+        n.fullWeights.resize(size_t(60144) * n.hidden);
+        if (!read(data, size, pos, n.fullWeights.data(), n.fullWeights.size()))
+            return false;
+    }
     if (isMlp) {
         n.l1Weights.resize(size_t(n.outBuckets) * size_t(n.hidden) * 16);
         n.l1Bias.resize(size_t(n.outBuckets) * 16);
@@ -195,6 +204,7 @@ bool parse(const char* data, size_t size) {
                 return false;
     }
     net = std::move(n);
+    init_threat_index();
     ++loadedGeneration;
     return true;
 }
@@ -234,7 +244,7 @@ int NNUE::generation() {
 }
 
 int NNUE::hidden() {
-    return net.hidden;
+    return net.hidden * (net.fullThreats ? 2 : 1);
 }
 
 namespace {
@@ -408,6 +418,219 @@ void apply_delta(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, const 
     apply_delta<true>(prev, acc, d, pos);
 }
 
+// Full threat inputs (magic "CSNF"): one input for each (attacker, its square, attacked piece, its square) on the
+// board, as Stockfish, PlentyChess, Reckless and others feed the first layer. Kings neither attack nor are attacked
+// here; a pair that attacks each other with the same piece type counts once; an attack a queen, bishop or rook
+// already implies from the other end is left to that end.
+constexpr int ThreatInputs = 60144;
+constexpr uint8_t ThreatTargets[6] = {0b001011, 0b011111, 0b001111, 0b001111, 0b011111, 0}; // by attacker: P N B R Q
+
+struct ThreatIndex {
+    int base[2][6][2][6];       // [attacker is theirs][type][target is theirs][type]
+    uint16_t edge[7][64][64];   // [type, 6 = their pawn][from][to]: the attack's rank among that piece's attacks
+    int total = 0;
+    void init() {
+        int edges[7] = {};
+        for (int t = 0; t < 7; ++t) {
+            if (t == KING)
+                continue;
+            for (Square from = 0; from < 64; ++from) {
+                const bool pawn = t == PAWN || t == 6;
+                if (pawn && (rank_of(from) == 0 || rank_of(from) == 7))
+                    continue;
+                for (Bitboard b = pawn ? PawnAttacks[t == 6][from] : attacks_bb(PieceType(t), from, 0); b;)
+                    edge[t][from][pop_lsb(b)] = uint16_t(edges[t]++);
+            }
+        }
+        for (int side = 0; side < 2; ++side)
+            for (int t = 0; t < 6; ++t)
+                for (int ts = 0; ts < 2; ++ts)
+                    for (int tt = 0; tt < 6; ++tt) {
+                        base[side][t][ts][tt] = total;
+                        if (ThreatTargets[t] >> tt & 1)
+                            total += edges[t];
+                    }
+    }
+};
+ThreatIndex threatIndex;
+
+// The rows one perspective gains and loses in a move.
+struct ThreatRows {
+    int adds = 0, subs = 0;
+    const int8_t* add[128];
+    const int8_t* sub[128];
+};
+
+inline const int8_t* threat_row(Color persp, int orient, Piece a, Square from, Piece t, Square to) {
+    const int at = type_of(a), tt = type_of(t);
+    const int side = color_of(a) != persp, tside = color_of(t) != persp;
+    from ^= orient;
+    to ^= orient;
+    if (at == tt && (at != PAWN || side != tside) && from < to)
+        return nullptr;
+    const int row = threatIndex.base[side][at][tside][tt] + threatIndex.edge[at == PAWN && side ? 6 : at][from][to];
+    return &net.fullWeights[size_t(row) * net.hidden];
+}
+
+inline Bitboard threat_attacks(Piece p, Square s, Bitboard occ) {
+    return type_of(p) == PAWN ? PawnAttacks[color_of(p)][s] : attacks_bb(type_of(p), s, occ);
+}
+
+inline Bitboard threat_target_mask(const Position& pos, PieceType a) {
+    Bitboard m = pos.pieces(PAWN) | pos.pieces(KNIGHT) | pos.pieces(ROOK);
+    if (a != PAWN)
+        m |= pos.pieces(BISHOP);
+    if (a == KNIGHT || a == QUEEN)
+        m |= pos.pieces(QUEEN);
+    return m;
+}
+
+void add_threat_rows(int16_t* out, const int16_t* in, const ThreatRows& r) {
+    const int h = net.hidden;
+#if defined(__AVX2__)
+    for (int lane = 0; lane < h; lane += 128) {
+        __m256i v[8];
+        const int regs = std::min(8, (h - lane) / 16);
+        for (int j = 0; j < regs; ++j)
+            v[j] = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + lane + 16 * j));
+        auto row = [&](const int8_t* p, int j) {
+            return _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(p + lane + 16 * j)));
+        };
+        for (int k = 0; k < r.adds; ++k)
+            for (int j = 0; j < regs; ++j)
+                v[j] = _mm256_add_epi16(v[j], row(r.add[k], j));
+        for (int k = 0; k < r.subs; ++k)
+            for (int j = 0; j < regs; ++j)
+                v[j] = _mm256_sub_epi16(v[j], row(r.sub[k], j));
+        for (int j = 0; j < regs; ++j)
+            _mm256_store_si256(reinterpret_cast<__m256i*>(out + lane + 16 * j), v[j]);
+    }
+#else
+    std::copy(in, in + h, out);
+    for (int k = 0; k < r.adds; ++k)
+        for (int i = 0; i < h; ++i)
+            out[i] += r.add[k][i];
+    for (int k = 0; k < r.subs; ++k)
+        for (int i = 0; i < h; ++i)
+            out[i] -= r.sub[k][i];
+#endif
+}
+
+void refresh_threats(const Position& pos, Color persp, int16_t* half) {
+    const int o = orientation(pos, persp, true);
+    const Bitboard occ = pos.pieces();
+    ThreatRows r;
+    alignas(64) static const int16_t zero[4096] = {};
+    std::copy(zero, zero + net.hidden, half);
+    for (Bitboard b = occ & ~pos.pieces(KING); b;) {
+        const Square from = pop_lsb(b);
+        const Piece a = pos.piece_on(from);
+        for (Bitboard t = threat_attacks(a, from, occ) & threat_target_mask(pos, type_of(a)); t;) {
+            const Square to = pop_lsb(t);
+            if (const int8_t* row = threat_row(persp, o, a, from, pos.piece_on(to), to))
+                r.add[r.adds++] = row;
+            if (r.adds == 128) {
+                add_threat_rows(half, half, r);
+                r.adds = 0;
+            }
+        }
+    }
+    add_threat_rows(half, half, r);
+}
+
+// acc = prev with the threats the move d created and ended. An attack changes only if one of its ends moved, or a
+// slider's line opened or closed, so only pieces on the changed squares or seeing one of them are looked at.
+void apply_threats(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, const Position& pos) {
+    const int h = net.hidden;
+    bool fresh[2];
+    int orient[2];
+    for (Color c : {WHITE, BLACK}) {
+        fresh[c] = false;
+        for (int k = 0; k < d.subs; ++k)
+            if (d.subPiece[k] == make_piece(c, KING))
+                fresh[c] = ((d.subSq[k] ^ pos.king_square(c)) & 4) != 0;
+        orient[c] = orientation(pos, c, true);
+    }
+    ThreatRows rows[2];
+    const Bitboard occNew = pos.pieces();
+    Bitboard changed = 0, left = 0;
+    for (int k = 0; k < d.subs; ++k)
+        left |= square_bb(d.subSq[k]);
+    for (int k = 0; k < d.adds; ++k)
+        changed |= square_bb(d.addSq[k]);
+    changed |= left;
+    const Bitboard occOld = (occNew & ~changed) | left, kept = occNew & ~changed;
+    auto old_piece = [&](Square s) {
+        if (!(changed & square_bb(s)))
+            return pos.piece_on(s);
+        for (int k = 0; k < d.subs; ++k)
+            if (d.subSq[k] == s)
+                return d.subPiece[k];
+        return Piece(NO_PIECE);
+    };
+    auto note = [&](bool added, Piece a, Square from, Bitboard targets) {
+        while (targets) {
+            const Square to = pop_lsb(targets);
+            const Piece t = added ? pos.piece_on(to) : old_piece(to);
+            if (!(ThreatTargets[type_of(a)] >> type_of(t) & 1))
+                continue;
+            for (Color c : {WHITE, BLACK})
+                if (!fresh[c])
+                    if (const int8_t* row = threat_row(c, orient[c], a, from, t, to)) {
+                        ThreatRows& r = rows[c];
+                        (added ? r.add[r.adds++] : r.sub[r.subs++]) = row;
+                    }
+        }
+    };
+    const Bitboard diagonal = (pos.pieces(BISHOP) | pos.pieces(QUEEN)) & kept;
+    const Bitboard straight = (pos.pieces(ROOK) | pos.pieces(QUEEN)) & kept;
+    Bitboard sliders = 0, leapers = 0;
+    for (Bitboard b = changed; b;) {
+        const Square s = pop_lsb(b);
+        if (diagonal)
+            sliders |= (bishop_attacks(s, occOld) | bishop_attacks(s, occNew)) & diagonal;
+        if (straight)
+            sliders |= (rook_attacks(s, occOld) | rook_attacks(s, occNew)) & straight;
+        leapers |= (PawnAttacks[BLACK][s] & pos.pieces(WHITE, PAWN)) | (PawnAttacks[WHITE][s] & pos.pieces(BLACK, PAWN))
+                 | (KnightAttacks[s] & pos.pieces(KNIGHT));
+    }
+    for (Bitboard b = leapers & kept; b;) {
+        const Square from = pop_lsb(b);
+        const Piece a = pos.piece_on(from);
+        const Bitboard hit = threat_attacks(a, from, 0) & changed;
+        note(false, a, from, hit & occOld);
+        note(true, a, from, hit & occNew);
+    }
+    for (; sliders;) {
+        const Square from = pop_lsb(sliders);
+        const Piece a = pos.piece_on(from);
+        const Bitboard before = threat_attacks(a, from, occOld) & occOld, after = threat_attacks(a, from, occNew) & occNew;
+        const Bitboard same = before & after & ~changed;
+        note(false, a, from, before & ~same);
+        note(true, a, from, after & ~same);
+    }
+    for (int k = 0; k < d.subs; ++k)
+        if (type_of(d.subPiece[k]) != KING)
+            note(false, d.subPiece[k], d.subSq[k], threat_attacks(d.subPiece[k], d.subSq[k], occOld) & occOld);
+    for (int k = 0; k < d.adds; ++k)
+        if (type_of(d.addPiece[k]) != KING)
+            note(true, d.addPiece[k], d.addSq[k], threat_attacks(d.addPiece[k], d.addSq[k], occNew) & occNew);
+    for (Color c : {WHITE, BLACK}) {
+        if (fresh[c])
+            refresh_threats(pos, c, acc + c * h);
+        else
+            add_threat_rows(acc + c * h, prev + c * h, rows[c]);
+    }
+}
+
+void init_threat_index() {
+    if (net.fullThreats && !threatIndex.total) {
+        threatIndex.init();
+        if (threatIndex.total != ThreatInputs)
+            std::abort();
+    }
+}
+
 #ifdef CHECK_ACC
 // With -DCHECK_ACC added to CXXFLAGS, every updated accumulator is compared with one built from scratch, and the
 // counts print at exit, so a run shows how many updates it checked and how many halves were rebuilt. Every
@@ -428,6 +651,15 @@ void check(const int16_t* acc, const NNUE::Delta& d, const Position& pos) {
     for (int persp = 0; persp < 2; ++persp) {
         refresh_half(pos, Color(persp), fresh.data() + persp * h);
         checkedRebuilds += net.mirrored && reoriented(d, pos, Color(persp));
+    }
+    if (net.fullThreats) {
+        NNUE::Vector<int16_t> threats(2 * size_t(h));
+        for (int persp = 0; persp < 2; ++persp)
+            refresh_threats(pos, Color(persp), threats.data() + persp * h);
+        if (!std::equal(threats.begin(), threats.end(), acc + 2 * h)) {
+            std::fprintf(stderr, "threat accumulator differs after a move to %s\n", pos.fen().c_str());
+            std::abort();
+        }
     }
     if (!std::equal(fresh.begin(), fresh.end(), acc)) {
         std::fprintf(stderr, "accumulator differs from a full refresh after a move to %s\n", pos.fen().c_str());
@@ -646,6 +878,9 @@ int64_t threat_leaf_128(const ThreatList& list, const int16_t* weightsW, const i
 void NNUE::refresh(const Position& pos, int16_t* acc) {
     refresh_half(pos, WHITE, acc);
     refresh_half(pos, BLACK, acc + net.hidden);
+    if (net.fullThreats)
+        for (Color c : {WHITE, BLACK})
+            refresh_threats(pos, c, acc + (2 + c) * net.hidden);
 }
 
 void NNUE::apply(const int16_t* prev, int16_t* acc, const Delta& d, const Position& pos) {
@@ -653,6 +888,8 @@ void NNUE::apply(const int16_t* prev, int16_t* acc, const Delta& d, const Positi
         apply_mirrored(prev, acc, d, pos);
     else
         apply_delta<false>(prev, acc, d, pos);
+    if (net.fullThreats)
+        apply_threats(prev + 2 * net.hidden, acc + 2 * net.hidden, d, pos);
 #ifdef CHECK_ACC
     check(acc, d, pos);
 #endif
@@ -661,9 +898,9 @@ void NNUE::apply(const int16_t* prev, int16_t* acc, const Delta& d, const Positi
 int NNUE::evaluate(const Position& pos) {
     const int h = net.hidden;
     const int16_t* acc = pos.accumulator();
-    std::vector<int16_t> fresh;
+    Vector<int16_t> fresh;
     if (!acc) {
-        fresh.resize(2 * size_t(h));
+        fresh.resize((net.fullThreats ? 4 : 2) * size_t(h));
         refresh(pos, fresh.data());
         acc = fresh.data();
     }
@@ -903,6 +1140,15 @@ int NNUE::evaluate(const Position& pos) {
         ThreatList threats;
         if (ht > 0)
             threat_features(pos, threats);
+        alignas(64) int16_t joined[2][4096];
+        if (net.fullThreats)
+            for (int half = 0; half < 2; ++half) {
+                for (int i = 0; i < h; i += 16)
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(joined[half] + i),
+                                       _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(halves[half] + i)),
+                                                        _mm256_load_si256(reinterpret_cast<const __m256i*>(halves[half] + 2 * h + i))));
+                halves[half] = joined[half];
+            }
         for (int half = 0; half < 2; ++half)
             sum += pw_sum(halves[half], halves[half] + halfH, owBase + size_t(half) * halfTotal, halfH);
         // Each half's threat weights follow its own; the side to move has the first half.
