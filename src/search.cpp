@@ -132,14 +132,17 @@ constexpr int DeeperMargin = 45;
 constexpr int ProbCutMargin = 280; // raw eval units above beta
 
 // The network's evaluation times MatScale[pieces on the board] / 1024. A given evaluation wins less often with
-// fewer pieces: in 20 million self-play positions of generation 30 the scale S that best fits
-// result = sigmoid(score / S) is 285 with 27 or more pieces, 305 at 19 to 22, 335 at 11 to 14, 380 at 7 to 10
-// and 470 at 6 or fewer (generation 28: 285 up to 405). The table is 1 - 0.535 * exp(-pieces / 9.13), fitted to
-// the mean of the two batches' 285 / S and set to 1024 at 32 pieces, so middlegame evaluations do not change.
+// few pieces. The first table (2026-12-19) was fitted to generations 28 and 30, whose teachers were trained mostly
+// on search scores: there the scale S that best fits result = sigmoid(score / S) grew from 285 with 27 or more
+// pieces to 470 with 6 or fewer. Networks trained on game results have learned most of that themselves: on 16
+// million positions of generation 32 (teacher net45t) S is 370 +/- 10 from 32 pieces down to 9, then 390 at 8,
+// 410 at 7, 440 at 6 and 565 at 5 (370 / S: 0.95, 0.90, 0.84, 0.66). So the table is 1024 from 12 pieces up and
+// follows 370 / S below that. With 4 or fewer pieces the samples are small and mixed (S 1005 at 4, 445 at 3), so
+// those entries keep the first table's values, and 5 pieces is held at the value for 4 (681, against 0.66 * 1024).
 constexpr int MatScale[33] = {
-    484, 542, 593, 640, 681, 719, 752, 782, 809, 833, 855,
-    874, 891, 907, 921, 933, 944, 954, 963, 971, 978, 985,
-    991, 996, 1001, 1005, 1008, 1012, 1015, 1017, 1020, 1022, 1024};
+    484, 542, 593, 640, 681, 681, 861, 924, 972, 997, 1011,
+    1011, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024,
+    1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024};
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
