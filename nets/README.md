@@ -7,6 +7,38 @@ here can also be loaded with `setoption name EvalFile value <path>`.
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
 
+## net45-csnt-k12-h1024-ht128-ep24-cur.nnue
+
+Net45 keeps net44's architecture and changes two things.
+
+**Data.** Two batches are added. g30s: 609,786,321 positions of generation 30, played on the GPUs on 2026-12-17 and 2026-12-18 at 5,000 nodes a move with net44 as the teacher (files `gpu0-5101` to `gpu0-5107` and `gpu1-5001` to `gpu1-5005`). g29d2s: 29,162,090 positions, the rest of the 20,000-node batch labelled by net42 (files `gpu0-4104`, `gpu1-4004` and `gpu1-4005`). The wide stage used 6,772,366,357 training positions and the final stage, from g17s on, 4,025,084,066. The seed is 45.
+
+**Recipe.** The final stage gives the game result 80% of the target instead of 25% (`--lambda 0.20` for the default 0.75). Astra proposed a higher result weight (issue #21). On net44 alone, 40% gained +11.39 ± 7.79 Elo over 2,198 games (net44lam, below). Net45's final stage was then trained five times from one wide-stage checkpoint with the same seed, data and command. Each network played the best one before it, in one binary (`b32c8cb4`) at 10+0.1:
+
+| Result weight | `--lambda` | Against | Elo | Games | Verdict | Games lost on time |
+| --- | --- | --- | --- | --- | --- | --- |
+| 40% | 0.60 | net44 | +17.08 ± 9.87 | 1,344 | H1 | 12 |
+| 50% | 0.50 | 40% | +7.89 ± 5.95 | 3,478 | H1 | 45 |
+| 60% | 0.40 | 50% | +9.86 ± 7.03 | 2,680 | H1 | 29 |
+| 70% | 0.30 | 60% | +3.00 ± 4.00 | 8,000 | none at the cap | 106 |
+| 80% | 0.20 | 60% | +12.30 ± 8.07 | 1,922 | H1 | 2 |
+
+The file in the repository is the 80% network. The wide stage still uses 0.75. The matches of 2026-12-19 between 06:36 and 17:40 lost 0.6% to 1.7% of their games on time, both engines alike, because the PC had no free core. Later matches ran with free cores and lost none.
+
+Use the net42 training commands with g28bs, g29s, g29ds, g29d2s and g30s appended to both shard lists, `--seed 45`, the net45 prefix on both output paths, and `--lambda 0.20` on the final stage. The wide stage crashed at the end of epoch 17: the trainer failed on a group of shards with no training rows, which happens when an epoch's last group is a single validation shard (fixed in the repository's trainer since). It was resumed from the epoch-16 checkpoint with `--group 7 --resume`, so epochs 17 to 24 mixed seven shards at a time instead of six.
+
+The final validation loss was 0.03721 with EMA weights (0.03720 without). It does not compare with earlier networks or with the other result weights: the loss is measured against the run's own target. The SHA-256 of the export is `912de167acaf511f12920d5e5b3b45667af706f97df48f8f08ce881a0c3cadf7`.
+
+Against net44 in main's binary, at 10+0.1 with one thread and 16 MB hash, 15 games at once: **+19.87 ± 10.94 Elo** over 1,138 games, normalized SPRT [0, 10] accepted at LLR 2.96, pentanomial [3, 122, 257, 181, 6], no game lost on time. Bench with main's search: 42,427. Both engines were built from `8f37ab44`, whose engine sources are those of main `a3f4d59b`.
+
+On the code before the material scale (`b32c8cb4`) the same two networks gave +32.36 ± 13.99 over 646 games (H1, pentanomial [1, 54, 157, 106, 5]). The four passed steps above sum to +47.13, so a sum of passed steps over-reads. The gain on main is smaller by 12.5 ± 17.8 (95%, treating the two matches as independent), which includes zero. The material scale and a network trained on results may partly overlap.
+
+In the CCRL-style gauntlet of 2026-12-19 (seven engines rated 3375 to 3720, 80.71+0.673, 1,260 games) main's code with this network rated **3654 ± 21**. Main before the material scale, with net44, rated 3634 ± 21 on 2026-12-18. The second run used the first run's seed, so every opponent and round had the same opening. Paired that way the score rose by 2.58 percentage points (60.04% to 62.62%), with a 95% interval of +1.07 to +4.13 from a bootstrap over opening lines (Astra's review). Against Koivisto 9, Stormphrax 6 and Halogen 16 the result went from 8 wins, 419 draws and 113 losses to 25 wins, 424 draws and 91 losses. Both runs used the same PC, but the first played 17 games at once and the second 15. At the first White move after the book, the unchanged opponents searched 0.375 plies deeper in the second run, so the conditions were not equal. The 1,260-game endpoint was fixed beforehand. The paired figures were looked at once, at 819 games, and nothing was changed.
+
+- **net44lam**: net44's final stage again with `--lambda 0.60`, from net44's wide-stage checkpoint with the same seed and data. SHA-256 prefix `d3386f62b37f5784`. Against net44 in the same binary at 10+0.1: +11.39 ± 7.79 over 2,198 games (H1). Not added to the repository: net45 uses the same setting on newer data.
+- **net44deep**: net44's final stage again with the 20,000-node batch g29ds listed twice, so it is sampled twice as often. Validation 0.00728 with EMA. SHA-256 prefix `013c05bd345ce89b`. Against net44: −8.65 ± 8.62 over 1,648 games (H0). Not adopted.
+- **net45 at 40%, 50%, 60% and 70%**: SHA-256 prefixes `3eb2883b08bd039a`, `d0aa988e486b1099`, `670a21ae91f4250e` and `076d6c82028fcdde`. Not added to the repository.
+
 ## net44-csnt-k12-h1024-ht128-ep24-cur.nnue
 
 Net44 keeps net43's architecture and two-stage recipe and adds two batches of data, both labelled by net42. g29s: 258,044,071 positions of generation 29, played on the GPUs before 2026-12-17 at 5,000 nodes a move (files `gpu0-2951`, `gpu0-2952`, `gpu0-3051`, `gpu0-3052` and `gpu1-2921` to `gpu1-2924`). g29ds: 64,628,016 positions played from 2026-12-15 to 2026-12-17 at 20,000 nodes a move, the deep arm of a label-depth experiment (files `gpu0-4101` to `gpu0-4103` and `gpu1-4001` to `gpu1-4003`). The wide stage used 6,133,417,946 training positions and the recent stage, from g17s on, 3,386,135,655. The seed is 44. The final validation loss was 0.00728 with EMA weights (0.00731 without); the validation set includes the new batches, so it does not compare with net43's figure. The SHA-256 of the export is `b811bfc632f723d2abe1ba4e850a56e93f191545a430ee400ffeea88b18cfd89`.
