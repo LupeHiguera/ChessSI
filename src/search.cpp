@@ -134,12 +134,14 @@ constexpr int ProbCutMargin = 280; // raw eval units above beta
 // The network's evaluation times MatScale[pieces on the board] / 1024. A given evaluation wins less often with
 // fewer pieces: in 20 million self-play positions of generation 30 the scale S that best fits
 // result = sigmoid(score / S) is 285 with 27 or more pieces, 305 at 19 to 22, 335 at 11 to 14, 380 at 7 to 10
-// and 470 at 6 or fewer (generation 28: 285 up to 405). The table is 1 - 0.535 * exp(-pieces / 9.13), fitted to
-// the mean of the two batches' 285 / S and set to 1024 at 32 pieces, so middlegame evaluations do not change.
+// and 470 at 6 or fewer (generation 28: 285 up to 405). The fit was 1 - 0.535 * exp(-pieces / 9.13). The table
+// discounts more than that, 1 - 0.65 * exp(-pieces / 9.13), set to 1024 at 32 pieces: with net45t a table that
+// discounts less than the fit lost 9.73 +/- 9.02 Elo (2026-12-21), so the search wants smaller evaluations away from
+// the middlegame than the calibration alone gives.
 constexpr int MatScale[33] = {
-    484, 542, 593, 640, 681, 719, 752, 782, 809, 833, 855,
-    874, 891, 907, 921, 933, 944, 954, 963, 971, 978, 985,
-    991, 996, 1001, 1005, 1008, 1012, 1015, 1017, 1020, 1022, 1024};
+    366, 436, 499, 556, 606, 652, 693, 729, 762, 791, 817,
+    841, 862, 881, 898, 913, 927, 939, 950, 960, 968, 976,
+    983, 990, 995, 1000, 1005, 1009, 1013, 1016, 1019, 1022, 1024};
 
 // Late move reduction in plies, by depth and move number (both capped at 63).
 struct ReductionTable {
