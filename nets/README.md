@@ -7,6 +7,37 @@ here can also be loaded with `setoption name EvalFile value <path>`.
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
 
+## net45t-csnt-k12-h1024-ht128.nnue
+
+Net45t has net45's architecture, data and wide stage. Only the final stage changes, in two steps.
+
+**Result weight 100%.** The final stage trains on game results only (`--lambda 0.00` for net45's 0.20). Everything else is net45's final stage: 3 epochs at a learning rate of 0.0002 with EMA 0.999 from net45's wide-stage checkpoint, the same shards and seed.
+
+**One more epoch.** Then one more epoch at a learning rate of 0.00001, still on results only, from that network's checkpoint. The file is the raw export of that epoch (`.e01`), not the EMA copy.
+
+Each step was tested on its own, then the whole network against the default it replaces:
+
+| Network | Against | Engine code | Elo | Games | Verdict | Games lost on time |
+| --- | --- | --- | --- | --- | --- | --- |
+| 100% result weight | net45 (80%) | before the material scale (`b32c8cb4`) | +7.35 ± 5.67 | 3,922 | H1 | 0 |
+| 100% result weight | net45 (80%) | main (`8f37ab44`) | +2.52 ± 3.90 | 8,000 | none at the cap | 0 |
+| 100% + one more epoch | 100% | main | +7.22 ± 5.53 | 3,852 | H1 | 1 |
+| **100% + one more epoch (this file)** | **net45 (80%), the default it replaces** | **main** | **+13.67 ± 8.49** | **1,628** | **H1** | **1** |
+
+All at 10+0.1, Threads 1, Hash 16, SPRT with normalized bounds [0, 10]. Astra's offline screen picked the extra epoch on the 100% network before any game: it was the only variant that improved the prediction of game results on two separate sets of positions. The same extra epoch on the 80% network ended without a verdict (+3.56 ± 3.92 over 8,000 games).
+
+Final-stage command, from net45's wide-stage checkpoint, on net45's final shard list (g17s, g172s, g18s, g19s, g19bs, g20s, g20bs, g21s, g21bs, g22s, g23s, g28s, g28bs, g29s, g29ds, g29d2s, g30s):
+
+```
+python nnue/train.py <final shards> net45l00-csnt-k12-h1024-ht128-cur.nnue --hidden 1024 --king-buckets 12 --pairwise \
+  --out-buckets 8 --threat-hidden 128 --batch 32768 --seed 45 --aux-weight 1.0 --future-plies 4 --group 6 \
+  --epochs 3 --lr 0.0002 --ema 0.999 --init-pt net45-csnt-k12-h1024-ht128-ep24.nnue.pt --lambda 0.00
+python nnue/train.py <final shards> net45l00tail-csnt-k12-h1024-ht128-cur.nnue <same architecture and options> \
+  --epochs 1 --lr 0.00001 --ema 0.999 --init-pt net45l00-csnt-k12-h1024-ht128-cur.nnue.pt --lambda 0.00
+```
+
+The trainer was Gemini's CSNT trainer, unchanged (SHA-256 prefix `f0648e89`). The file's SHA-256 is `a356290013b18e826f8232adf21e3e9679bb27f794bb156ce3865aa8b47f2a8a`.
+
 ## net45-csnt-k12-h1024-ht128-ep24-cur.nnue
 
 Net45 keeps net44's architecture and changes two things.
