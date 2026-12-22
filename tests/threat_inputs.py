@@ -48,6 +48,7 @@ for h, t in ((64, 64), (64, 32), (768, 256)):
     lut = torch.tensor(T.KING_BUCKET_MAPS[12], dtype=torch.int32, device=dev)
     board, _ = T.decode_views_cuda(occ, pcs, white, lut, True, 8)
     ws = [torch.randn(12 * 768, h, device=dev) * 0.12, torch.rand(h, device=dev) * 0.5, torch.randn(T.THREAT_INPUTS, t, device=dev) * 0.12]
+    ws = [x.half().float() for x in ws]  # the forward pass reads its weights in half precision
     a = [x.clone().requires_grad_() for x in ws]
     b = [x.clone().requires_grad_() for x in ws]
     out = T.ThreatPairwiseFT.apply(board, a[0], a[1], ids, a[2])
