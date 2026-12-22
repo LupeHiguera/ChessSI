@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "nnue.h"
 #include "types.h"
 
 enum Bound : uint8_t { BOUND_NONE, BOUND_UPPER, BOUND_LOWER, BOUND_EXACT };
@@ -40,7 +41,7 @@ public:
 
 private:
     size_t index(uint64_t key) const { return size_t((__uint128_t(key) * table.size()) >> 64); }
-    std::vector<TTBucket> table;
+    NNUE::Vector<TTBucket> table;
     uint8_t generation = 0;
 };
 
