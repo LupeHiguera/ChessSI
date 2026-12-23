@@ -618,10 +618,6 @@ void apply_threats(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, cons
     for (int k = 0; k < d.adds; ++k)
         if (type_of(d.addPiece[k]) != KING)
             made(d.addPiece[k], d.addSq[k], threat_attacks(d.addPiece[k], d.addSq[k], occNew) & occNew);
-#ifdef LIST_ONLY // timing aid, right only with zero weights
-    asm volatile("" : : "r"(&rows) : "memory");
-    rows.adds = rows.subs = 0;
-#endif
     for (Color c : {WHITE, BLACK}) {
         if (fresh[c])
             refresh_threats(pos, c, acc + c * w);
