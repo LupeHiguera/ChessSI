@@ -11,25 +11,27 @@ Updated 2026-12-23.
 
 | | |
 | --- | --- |
-| **Rating** | **3654 ± 21** on the CCRL Blitz scale, measured 2026-12-19. This is our own estimate, not an official CCRL rating |
-| **Since then** | `main` gained +24.0 ± 12.3 Elo over the version before it (912 games). Gains against ourselves usually shrink against other engines |
+| **Rating** | **3676 ± 21** on the CCRL Blitz scale, measured 2026-12-23. This is our own estimate, not an official CCRL rating |
+| **Last step** | Against the same opponents and openings as on 2026-12-19 (3654), it lost 74 games of 1,260 where it had lost 106 |
 | **Default network** | net47, which also sees which pieces attack which ("threat inputs") |
 | **Goal** | Beat Stockfish. The top of the CCRL Blitz list was about 3790 to 3804 in late November |
 | **Who does what** | Claude leads, builds and tests. Astra (GPT-6) researches new ideas. The owner approves merges |
 
 ### Happening now
 
-1. **Rating run.** `main`'s engine is playing 1,260 games against seven other engines to replace the 3654 figure.
-2. **Faster training games.** We are retesting Astra's quicker way to work out attacks on the graphics card.
-3. **Better training games.** The program that makes our training games uses an older search. It is missing
-   nine later improvements, and those are being added.
-4. **New ideas.** Astra is looking for ideas that no other engine has published.
+1. **Matches on the processor.** Six changes are queued against `main`, one after another. The first uses
+   more of the clock on each move.
+2. **Better training games.** The program that makes our training games now has the engine's current search, and net47
+   plays them on both graphics cards. The code waits for approval in pull requests #149 and #150.
+3. **The next network.** Two changes to the training recipe failed a quick check, so net49 keeps net47's
+   recipe. It needs new games: the cards are making them now.
+4. **Why we lose.** Astra will take the games lost to the strongest opponents and check whether a longer
+   search or a better evaluation would have saved them.
 
 ### Next
 
-- Test a smaller, faster version of net47 against net47. That match is part-way through.
-- Test a second version of the evaluation scaling.
-- Check whether replaying the same position several times gives better training data.
+- Decide whether to train net49 in full, at about one billion new positions.
+- Finish the match of a smaller, faster version of net47 against net47.
 
 ## Rating history
 
@@ -49,6 +51,7 @@ All on the CCRL Blitz scale.
 | 2026-12-07 | `870318d6`: net41, looser LMR, negative extension, pin-aware SEE, under CCRL-style conditions | **3582 ± 20** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-17) |
 | 2026-12-18 | `177930b1`: net44, ProbCut, null-move depth/3, node-based time management, eval-difference history, a faster threat stream and search, under CCRL-style conditions | **3634 ± 21** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-15, 17, 18) |
 | 2026-12-19 | Material scale and net45 trained mostly on game results, under CCRL-style conditions | **3654 ± 21** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-15, 17, 18) |
+| 2026-12-23 | `46e86512`: net47 (full threat inputs), under CCRL-style conditions | **3676 ± 21** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-14, 17, 18) |
 
 Runs marked "CCRL-style" copy CCRL Blitz's conditions as far as one PC can: 2'+1" scaled to this machine
 (about 80.7 s + 0.67 s), Hash 128, and opponents with known CCRL ratings above and below ChessSI. Earlier
@@ -110,6 +113,6 @@ make test         # move generation correctness
 | 2 · Classical engine, 2800-3000 | Months 1-2 | Its search work was done on 2026-10-22; the network replaced PeSTO on 2026-10-23, so this band was passed with NNUE |
 | 3 · Neural evaluation, 3200-3400 | Months 2-5 | 2026-10-23: 3150, measured; 2026-10-24: 3284, measured |
 | 4 · Refinement, 3400-3500+ | Months 6-12+ | 2026-10-30: 3452, measured; 2026-10-31: 3499, measured; CCRL-style estimates: 3420 on 2026-11-01, 3482 on 2026-11-03 |
-| 5 · The final gap, Stockfish level | A year or more | Under way: 3654 on 2026-12-19 |
+| 5 · The final gap, Stockfish level | A year or more | Under way: 3676 on 2026-12-23 |
 
 </details>

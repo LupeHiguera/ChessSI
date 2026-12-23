@@ -57,7 +57,7 @@ double play_game(std::mt19937_64& rng, uint64_t nodes, int randomPlies, std::vec
     for (int ply = 0; ply < MaxPlies; ++ply) {
         if (legal_moves(pos).empty())
             return pos.in_check() ? (pos.side_to_move() == WHITE ? 0.0 : 1.0) : 0.5;
-        if (pos.is_draw())
+        if (pos.is_draw(0)) // the position's third occurrence, as the search counts them before its root
             return 0.5;
 
         SearchLimits limits;
