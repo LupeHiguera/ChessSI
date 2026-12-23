@@ -1,13 +1,39 @@
 # ChessSI
+
 My own personal benchmark of AGI, building the best possible chess engine.
 
-AI writes most of the code. Every idea is tested with thousands of games and logged, so the log measures
-what each AI model can actually do in research.
+AI writes most of the code. Every idea is tested and logged, pass or fail, so the log measures what each
+AI model can actually do in research. The engine learns only from its own games.
 
-## Status
+## Where things stand
 
-Phase 4 of 5 (refinement: tuning, more data and bigger networks). The project started on
-2026-10-22. Measured rating estimates, on the CCRL Blitz scale:
+Updated 2026-12-23.
+
+| | |
+| --- | --- |
+| **Rating** | **3654 ± 21** on the CCRL Blitz scale, measured 2026-12-19. This is our own estimate, not an official CCRL rating |
+| **Since then** | `main` gained +24.0 ± 12.3 Elo over the version before it (912 games). Gains against ourselves usually shrink against other engines |
+| **Default network** | net47, which also sees which pieces attack which ("threat inputs") |
+| **Goal** | Beat Stockfish. The top of the CCRL Blitz list was about 3790 to 3804 in late November |
+| **Who does what** | Claude leads, builds and tests. Astra (GPT-6) researches new ideas. The owner approves merges |
+
+### Happening now
+
+1. **Rating run.** `main`'s engine is playing 1,260 games against seven other engines to replace the 3654 figure.
+2. **Faster training games.** We are retesting Astra's quicker way to work out attacks on the graphics card.
+3. **Better training games.** The program that makes our training games uses an older search. It is missing
+   nine later improvements, and those are being added.
+4. **New ideas.** Astra is looking for ideas that no other engine has published.
+
+### Next
+
+- Test a smaller, faster version of net47 against net47. That match is part-way through.
+- Test a second version of the evaluation scaling.
+- Check whether replaying the same position several times gives better training data.
+
+## Rating history
+
+All on the CCRL Blitz scale.
 
 | Date | Engine | Rating | Games |
 | --- | --- | --- | --- |
@@ -22,76 +48,41 @@ Phase 4 of 5 (refinement: tuning, more data and bigger networks). The project st
 | 2026-11-26 | `06c5d46`: net28-h1536, minor/major correction history, the corrected adjudication and score scale, under CCRL-style conditions | **3550 ± 20** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (1-4, 12-18) |
 | 2026-12-07 | `870318d6`: net41, looser LMR, negative extension, pin-aware SEE, under CCRL-style conditions | **3582 ± 20** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-17) |
 | 2026-12-18 | `177930b1`: net44, ProbCut, null-move depth/3, node-based time management, eval-difference history, a faster threat stream and search, under CCRL-style conditions | **3634 ± 21** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-15, 17, 18) |
+| 2026-12-19 | Material scale and net45 trained mostly on game results, under CCRL-style conditions | **3654 ± 21** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-15, 17, 18) |
 
-Until 2026-10-31, gauntlets were played at 10+0.1 against Stash versions with known CCRL ratings, the
-strongest of them 3417, so the figures were extrapolations. The 2026-11-01 gauntlet copies CCRL Blitz's
-conditions as far as one PC can: 2'+1" scaled to this machine by CCRL's Stockfish 10 benchmark (80.7 s
-+ 0.67 s here), Hash 128, and single-CPU opponents with CCRL ratings above and below ChessSI (Stash 36
-and 37, Stockfish 10, Viridithas 10, Koivisto 9, Stormphrax 6, Halogen 16). It is an estimate under
-those conditions, not a CCRL rating: CCRL also gives its engines endgame tablebases, which ChessSI does
-not use. The 2026-11-01 build rated 79 points lower at the longer time control than at 10+0.1.
-On 2026-11-03, main `014dd979` reached 3482 ± 21 against the same pool on PC2, at 80.65+0.672,
-with no time forfeits. These runs estimate a 62-point improvement against outside engines. Details are in
-[docs/IDEAS.md](docs/IDEAS.md).
+Runs marked "CCRL-style" copy CCRL Blitz's conditions as far as one PC can: 2'+1" scaled to this machine
+(about 80.7 s + 0.67 s), Hash 128, and opponents with known CCRL ratings above and below ChessSI. Earlier
+runs were played at 10+0.1 and read higher: the 2026-11-01 engine rated 79 points lower at the longer time
+control. CCRL also gives its engines endgame tablebases, which ChessSI does not use.
 
-Against the [original plan](docs/PLAN.md), which expected this level after six months to a year:
+## How it works
 
-| Phase | Planned | Reached |
-| --- | --- | --- |
-| 1 · Working engine, ~2000 | Weeks 1-2 | 2026-10-22: 2440, measured |
-| 2 · Classical engine, 2800-3000 | Months 1-2 | Its search work was done on 2026-10-22; the network replaced PeSTO on 2026-10-23, so this band was passed with NNUE |
-| 3 · Neural evaluation, 3200-3400 | Months 2-5 | 2026-10-23: 3150, measured; 2026-10-24: 3284, measured |
-| 4 · Refinement, 3400-3500+ | Months 6-12+ | 2026-10-30: 3452, measured; 2026-10-31: 3499, measured; CCRL-style estimates: 3420 on 2026-11-01, 3482 on 2026-11-03 |
-| 5 · The final gap, Stockfish level | A year or more | Not started |
+- **Search** looks ahead through possible moves. It uses principal variation search with a transposition
+  table, and skips or shortens lines that are unlikely to matter: null-move, futility and late-move pruning,
+  ProbCut, late move reductions and singular extensions. `Threads` runs Lazy SMP.
+- **Evaluation** is a neural network (NNUE) that scores each position. net47 has a 1,024-unit first layer that
+  reads the pieces and the attacks between them. The weights are built into the program.
+  [Networks and training recipes](nets/README.md)
+- **Training data** comes from ChessSI playing itself on two graphics cards (`gpu/`).
+- **Testing** decides everything. A change to how the engine plays is accepted only after it passes a statistical match
+  (SPRT) on the processor. [How we test](AGENTS.md)
 
-The plan expected compute to set the pace from phase 3 on. The GPU tools below expand training-data
-generation and screen candidate networks. Search changes are tested by CPU SPRT; GPU SPSA is paused.
+The engine speaks UCI, so it plays in any chess GUI. `./chesssi bench` prints `35838` nodes.
 
-The engine:
+## What we have learned
 
-- **Moves:** magic-bitboard move generation, verified against known perft counts.
-- **Interface:** UCI, so it plays in any chess GUI. `Threads` runs Lazy SMP.
-- **Search:** iterative deepening, principal variation search with aspiration windows, a
-  transposition table (prefetched; entries replaced by depth and age), check extension, singular
-  extensions with multi-cut, and quiescence search with SEE pruning. The time limit adapts to how
-  stable the best move is.
-- **Pruning and reductions:** null-move pruning (reduced more the further the eval is above beta),
-  reverse futility pruning, futility pruning, late
-  move pruning, late move reductions, internal iterative reductions and SEE pruning near the leaves,
-  with constants tuned by SPSA.
-- **Move ordering:** killer moves, a history heuristic with continuation history (how a move fared
-  after the previous move and the one before), and losing captures after the quiet moves.
-- **Evaluation:** The default net41 network combines a 1,024-unit positional layer with a separate
-  128-unit threat layer. The engine embeds the weights at build time. Correction history adjusts the
-  evaluation during search. ChessSI trained net41 on its own games and search scores.
-  [Weights and training recipe](nets/README.md) · [Timed match evidence](docs/results/net41-2026-12/)
-  - The output layer is vectorized by hand (AVX2 and AVX-VNNI).
-  - PeSTO tables are the fallback.
-- **GPU tools:** a CUDA search port (`gpu/`), checked against its CPU reference, generates self-play
-  data and plays fixed-node matches between candidate networks. CPU SPRTs decide whether a network
-  becomes the default. GPU search-change testing and SPSA were paused after calibration disagreed
-  with CPU results; their earlier measurements remain in the benchmark log.
-- **Bench:** `41553` nodes with net41 and pin-aware static exchange evaluation.
+- **New: tuning the search on a graphics card.** It gained +40.4 ± 11.7 Elo. We found no earlier example of
+  tuning games played on a card.
+- **New: many shallow training games beat fewer deep ones.** With equal computing, the deeper set lost by
+  71 to 84 Elo.
+- **Partly new: an extra training target,** dropped before play. It gained +53.2 ± 15.6 Elo, and +34.6 ± 12.2 on
+  other data. The Go program KataGo had done something similar.
+- **Known, but large: trusting game results more in training.** In four separate matches, raising
+  their weight in the final training stage gained 8 to 12 Elo each time.
+- **Most purely new ideas have failed.** All four logged as Novel for the engine or its training did. They are in the
+  log with the rest.
 
-The rating table gives historical estimates for the builds listed. The [net41 match records](docs/results/net41-2026-12/) measure improvements over named ChessSI versions.
-
-Research so far:
-
-- **A novel method passed: search tuning on the GPU.** SPSA on the CUDA search port tuned 17 search
-  constants in 90 minutes of games at 50,000 nodes a move, worth **+40.4 ± 11.7** Elo in CPU games
-  at 10+0.1. Logged as Novel: the prior-art check found no tuning games run on a GPU, and no GPU port
-  of an engine's search checked byte for byte against the CPU.
-- **An idea from Go transferred.** A training-only auxiliary head, dropped when the network is
-  exported, gained **+53.2 ± 15.6** Elo and **+34.6 ± 12.2** on a second data snapshot. Ablations
-  show it works as an extra low-noise target for the network (the search score), not as lookahead.
-  First logged as Novel, it was relabelled Partially known on 2026-10-25: KataGo has trained
-  auxiliary value heads since 2020, though no strong chess engine was found using one.
-- **Newer data beat more data.** net12 trained only on net11's games, on 19% fewer positions than
-  net11, and still gained **+32.1 ± 10.8** Elo over it. It changed both the data's age and its
-  teacher, so it does not isolate recency.
-- **Every idea is logged, pass or fail,** with the AI model that proposed it. Claude Code and Astra
-  (GPT-6) have tested ideas side by side on the same PC, and Grok 4.7 (via Cursor) reviews plans
-  on the coordination issue.
+[The full log](docs/IDEAS.md) has every idea, its result and the AI model behind it.
 
 ## Quick start
 
@@ -104,7 +95,21 @@ make test         # move generation correctness
 
 ## Docs
 
-- [AGENTS.md](AGENTS.md): how AI agents work on this repo (commands, layout, the test-and-log loop)
-- [docs/PLAN.md](docs/PLAN.md): goals, roadmap, hardware, testing method
-- [docs/IDEAS.md](docs/IDEAS.md): the benchmark log and the queue of ideas to try
-- [docs/SETUP.md](docs/SETUP.md): setting up a machine to build, test and play
+- [docs/IDEAS.md](docs/IDEAS.md): every idea tested, and the queue
+- [nets/README.md](nets/README.md): every network and how it was trained
+- [AGENTS.md](AGENTS.md): how AI agents work on this repo
+- [docs/PLAN.md](docs/PLAN.md): goals, roadmap and testing method
+- [docs/SETUP.md](docs/SETUP.md): setting up a machine
+
+<details>
+<summary>Progress against the original plan</summary>
+
+| Phase | Planned | Reached |
+| --- | --- | --- |
+| 1 · Working engine, ~2000 | Weeks 1-2 | 2026-10-22: 2440, measured |
+| 2 · Classical engine, 2800-3000 | Months 1-2 | Its search work was done on 2026-10-22; the network replaced PeSTO on 2026-10-23, so this band was passed with NNUE |
+| 3 · Neural evaluation, 3200-3400 | Months 2-5 | 2026-10-23: 3150, measured; 2026-10-24: 3284, measured |
+| 4 · Refinement, 3400-3500+ | Months 6-12+ | 2026-10-30: 3452, measured; 2026-10-31: 3499, measured; CCRL-style estimates: 3420 on 2026-11-01, 3482 on 2026-11-03 |
+| 5 · The final gap, Stockfish level | A year or more | Under way: 3654 on 2026-12-19 |
+
+</details>
