@@ -111,16 +111,17 @@ def main():
             points.setdefault(pair, []).append(r[s] / 2 if color == 0 else 1 - r[s] / 2)
             if len(points[pair]) == 2:
                 finished[pair] = sum(points.pop(pair))
-        grew = False
-        while len(scores) + 1 in finished:
+        done = False
+        while not done and len(scores) + 1 in finished:  # tested after every pair: many can join the prefix at once
             scores.append(finished.pop(len(scores) + 1))
-            grew = True
-        if grew and len(scores) >= 20:
-            _, _, llr = pentanomial_stats(scores, elo0, elo1)
-            if llr >= UPPER or llr <= LOWER or len(scores) >= max_pairs:
-                verdict = "H1 accepted (the change gains)" if llr >= UPPER else (
-                    "H0 accepted (no gain)" if llr <= LOWER else "max pairs, no verdict")
-                break
+            if len(scores) >= 20:
+                _, _, llr = pentanomial_stats(scores, elo0, elo1)
+                if llr >= UPPER or llr <= LOWER or len(scores) >= max_pairs:
+                    verdict = "H1 accepted (the change gains)" if llr >= UPPER else (
+                        "H0 accepted (no gain)" if llr <= LOWER else "max pairs, no verdict")
+                    done = True
+        if done:
+            break
         if free:
             fill(free)
         now = time.perf_counter()
