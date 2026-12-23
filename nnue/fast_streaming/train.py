@@ -1258,12 +1258,14 @@ def fast_nnue_module():
         *e = a;
     }
 
+    __device__ __forceinline__ float4 scale4(float4 a, float s) { return make_float4(a.x * s, a.y * s, a.z * s, a.w * s); }
+
     // One pass over a weight table instead of six (gradient zeroing and summing, Adam, clip, EMA, half conversion).
     __global__ void update_factorized(
         float4* __restrict__ base, float4* __restrict__ base_m, float4* __restrict__ base_v, float4* base_ema,
         float4* __restrict__ res, float4* __restrict__ res_m, float4* __restrict__ res_v, float4* res_ema,
         float4* __restrict__ grad, uint2* __restrict__ half,
-        int K, int n4, float step_size, float beta1, float beta2, float root_bias2, float eps, float lim, float ema
+        int K, int n4, float shrink, float step_size, float beta1, float beta2, float root_bias2, float eps, float lim, float ema
     ) {
         const Adam c = {step_size, beta1, beta2, root_bias2, eps, lim, ema};
         int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1274,13 +1276,13 @@ def fast_nnue_module():
             grad[(size_t)k * n4 + i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             sum.x += g[k].x; sum.y += g[k].y; sum.z += g[k].z; sum.w += g[k].w;
         }
-        float4 b = adam4(base[i], sum, base_m + i, base_v + i, c);
+        float4 b = adam4(scale4(base[i], shrink), sum, base_m + i, base_v + i, c);
         b.x = clampf(b.x, lim); b.y = clampf(b.y, lim); b.z = clampf(b.z, lim); b.w = clampf(b.w, lim);
         base[i] = b;
         if (base_ema) ema4(base_ema + i, b, c);
         for (int k = 0; k < K; ++k) {
             size_t j = (size_t)k * n4 + i;
-            float4 r = adam4(res[j], g[k], res_m + j, res_v + j, c);
+            float4 r = adam4(scale4(res[j], shrink), g[k], res_m + j, res_v + j, c);
             r.x = clampf(r.x + b.x, lim) - b.x; r.y = clampf(r.y + b.y, lim) - b.y;
             r.z = clampf(r.z + b.z, lim) - b.z; r.w = clampf(r.w + b.w, lim) - b.w;
             res[j] = r;
@@ -1348,10 +1350,13 @@ class ThreatTrainer:
     Checkpoints keep torch's format: `opt` holds the Adam state, and the parameters other than the two weight tables, with
     their state and EMA, become views of one flat array each (`small`: the heads' weights, their biases, the first layer's
     bias). Gradients live here, zero between steps. So do the half-precision weights the forward pass reads: they are
-    current only while nothing else writes the parameters, so call refresh() after anything that does."""
+    current only while nothing else writes the parameters, so call refresh() after anything that does.
 
-    def __init__(self, net, opt, ema_params, decay, head_weights):
+    `ft_decay` is AdamW's decoupled decay, on the piece weights only (base_ft and bucket_ft)."""
+
+    def __init__(self, net, opt, ema_params, decay, head_weights, ft_decay=0.0):
         self.net, self.opt, self.ema_weight, self.dev = net, opt, 1.0 - decay, net.ft_bias.device
+        self.ft_decay = ft_decay
         heads = [x for x in (net.out, net.aux, net.teach) if x is not None]
         self.head_weights = [w for w, x in zip(head_weights, (net.out, net.aux, net.teach)) if x is not None]
         self.h, self.t = net.ft_bias.shape[0], net.full_threats.shape[1]
@@ -1457,7 +1462,8 @@ class ThreatTrainer:
         base, residual, threats, small = self.state
         n4 = net.base_ft.numel() // 4
         run["update_factorized"](((n4 + 255) // 256,), (256,), (
-            *base, *residual, ptr(self.grad), ptr(self.half), net.king_buckets, n4, *scalars, np.float32(1.98), ema))
+            *base, *residual, ptr(self.grad), ptr(self.half), net.king_buckets, n4, np.float32(1 - group["lr"] * self.ft_decay),
+            *scalars, np.float32(1.98), ema))
         n4 = net.full_threats.numel() // 4
         run["update_table"](((n4 + 255) // 256,), (256,), (
             *threats, ptr(self.threat_grad), ptr(self.threat_half), n4, n4, *scalars, np.float32(THREAT_CLIP), ema))
@@ -1972,6 +1978,29 @@ def shard_rows(stem, n, val, need_teacher=False):
     return {c: col(c)[idx] for c in cols}
 
 
+def shard_order(dir_of, seed, epoch, spread):
+    """The order in which an epoch reads the shards. In a plain shuffle the last few shards can all be old or all be new, and
+    the network leans toward them. With `spread`, shards sorted by directory (list them oldest first), random inside each,
+    are visited in golden-ratio steps, so every stretch of the epoch holds each age in about its share."""
+    rng = np.random.default_rng([seed, epoch])
+    order = rng.permutation(len(dir_of))
+    if not spread:
+        return order
+    order = order[np.argsort(dir_of[order], kind="stable")]
+    return order[np.argsort((np.arange(len(order)) * 0.6180339887498949 + rng.random()) % 1.0)]
+
+
+def thin_decided(rows, keep, limit, rng):
+    """Drops all but the share `keep` of the rows whose score is at least `limit` for either side."""
+    take = (np.abs(rows["scores"]) < limit) | (rng.random(len(rows["scores"])) < keep)
+    return {c: a[take] for c, a in rows.items()}
+
+
+def cosine_lr(start, final, done):
+    """The learning rate after the share `done` of the run."""
+    return final + (start - final) * (1 + math.cos(math.pi * min(done, 1.0))) / 2
+
+
 def concat_shuffled(parts, rng):
     n = sum(len(p["white"]) for p in parts)
     perm = rng.permutation(n)
@@ -1991,6 +2020,7 @@ def train_streaming(args):
     t0 = time.time()
     torch.manual_seed(args.seed)
     items = shard_items(args.shards)
+    dir_of = np.repeat(np.arange(len(args.shards)), [len(shard_items([d])) for d in args.shards])
     for d in args.shards:
         with open(os.path.join(d, "FUTURE_PLIES")) as f:
             if int(f.read()) != args.future_plies:
@@ -2011,6 +2041,16 @@ def train_streaming(args):
         got += len(p["white"])
     val = {c: np.concatenate([p[c] for p in val_parts])[:args.val_max] for c in val_parts[0]}
     del val_parts
+    val_recent = None
+    if args.val_recent:
+        parts, got = [], 0
+        for stem, n in reversed(items):
+            if got >= args.val_recent:
+                break
+            parts.append(shard_rows(stem, n, val=True, need_teacher=need_t))
+            got += len(parts[-1]["white"])
+        val_recent = {c: np.concatenate([p[c] for p in parts])[:args.val_recent] for c in parts[0]}
+        del parts
     print(f"{len(items)} shards: {ntrain} training positions, {nval} validation ({len(val['white'])} used), "
           f"{sum(n for _, n in items)} before deduplication; set up in {time.time() - t0:.0f}s", flush=True)
 
@@ -2067,7 +2107,7 @@ def train_streaming(args):
     if args.ema > 0 and not args.resume:
         ema_params = [p.detach().clone() for p in net.parameters()]
 
-    trainer = ThreatTrainer(net, opt, ema_params, args.ema, (1.0, args.aux_weight, args.teacher_col_weight)) if args.threat_inputs > 0 else None
+    trainer = ThreatTrainer(net, opt, ema_params, args.ema, (1.0, args.aux_weight, args.teacher_col_weight), args.ft_decay) if args.threat_inputs > 0 else None
 
     def forward(occ, pcs, w, target, future, teach):
         ids, bucket = decode_views_cuda(occ, pcs, w, bucket_lut_i32, args.mirror, args.out_buckets)
@@ -2111,7 +2151,7 @@ def train_streaming(args):
         return main_loss, aux_loss, t_loss
 
     @torch.no_grad()
-    def validation_losses():
+    def validation_losses(val=val):
         net.eval()
         total_main = total_aux = 0.0
         nv = len(val["white"])
@@ -2135,17 +2175,23 @@ def train_streaming(args):
 
     block = 256 * args.batch  # ~4.19M rows = ~155 MB VRAM per chunk (fits easily even alongside Windows desktop!)
 
+    def load(i, epoch):
+        rows = shard_rows(*items[i], val=False, need_teacher=need_t)
+        if args.decided_keep < 1:
+            rows = thin_decided(rows, args.decided_keep, args.decided_score, np.random.default_rng([args.seed, epoch, int(i)]))
+        return rows
+
     def prefetch_gpu_blocks(epoch):
         # Parallel CPU shard reads, then contiguous 1/n_chunks slice from each of the 6 shards (pure
         # sequential memcpy, zero strided gather, mixes all 6 shards uniformly!) streamed on copy_stream.
-        order = np.random.default_rng([args.seed, epoch]).permutation(len(items))
+        order = shard_order(dir_of, args.seed, epoch, args.spread_order)
         raw_q = queue.Queue(maxsize=1)
         gpu_q = queue.Queue(maxsize=2)
 
         def reader():
             try:
                 for g_i, s in enumerate(range(0, len(order), args.group)):
-                    parts = list(io_pool.map(lambda i: shard_rows(*items[i], val=False, need_teacher=need_t), order[s:s + args.group]))
+                    parts = list(io_pool.map(lambda i: load(i, epoch), order[s:s + args.group]))
                     raw_q.put((g_i, parts))
                 raw_q.put(None)
             except BaseException as e:
@@ -2216,6 +2262,8 @@ def train_streaming(args):
             del perm, gpu_chunk
             for i in range(0, m, args.batch):
                 b = [t[i:i + args.batch] for t in shuffled]
+                if args.lr_final is not None:
+                    opt.param_groups[0]["lr"] = cosine_lr(args.lr, args.lr_final, (epoch - 1 + (seen + i) / ntrain) / args.epochs)
                 if trainer is not None:
                     trainer.backward(*forward(*b))
                     trainer.update()
@@ -2239,6 +2287,8 @@ def train_streaming(args):
         raw_val, aux_val = validation_losses()
         aux_text = f" aux {aux_val:.5f}" if args.aux_weight > 0 else ""
         print(f"epoch {epoch:3d} train {total.item() / seen:.5f} val {raw_val:.5f}{aux_text}  ({time.time() - t0:.0f}s)", flush=True)
+        if val_recent is not None:
+            print(f"  epoch {epoch}: recent val {validation_losses(val_recent)[0]:.6f} on {len(val_recent['white'])} positions; {seen} trained", flush=True)
         export(net, f"{args.out}.e{epoch:02d}", args.mirror, args.king_buckets, bucket_map, args.pairwise, args.out_buckets, args.mlp, args.threat_hidden, args.threat_vocab)
         torch.save({"net": net.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "epoch": epoch,
                     **({"ema": ema_params} if ema_params is not None else {}), "args": vars(args)}, state_path + ".tmp")
@@ -2259,6 +2309,8 @@ def train_streaming(args):
                 trainer.refresh()
             ema_val, _ = validation_losses()
             print(f"EMA check: ema_val {ema_val:.5f} vs raw_val {raw_val:.5f}", flush=True)
+            if args.export_ema:
+                export(net, args.out + ".ema", args.mirror, args.king_buckets, bucket_map, args.pairwise, args.out_buckets, args.mlp, args.threat_hidden, args.threat_vocab)
             if ema_val <= raw_val:
                 export(net, args.out, args.mirror, args.king_buckets, bucket_map, args.pairwise, args.out_buckets, args.mlp, args.threat_hidden, args.threat_vocab)
                 print(f"wrote {args.out} (EMA weights, -{raw_val - ema_val:.5f} val)")
@@ -2279,6 +2331,18 @@ def main():
     ap.add_argument("--shards", action="append", help="train streaming from a shard directory (see shards.py); repeatable")
     ap.add_argument("--group", type=int, default=8, help="with --shards: shards shuffled together in memory at once")
     ap.add_argument("--val-max", type=int, default=20_000_000, help="with --shards: validation positions kept")
+    ap.add_argument("--val-recent", type=int, default=0,
+                    help="with --shards: also report the loss on this many validation rows of the last shards (list directories oldest first)")
+    ap.add_argument("--spread-order", action="store_true",
+                    help="with --shards: spread every directory's shards evenly over the epoch (see shard_order)")
+    ap.add_argument("--decided-keep", type=float, default=1.0,
+                    help="with --shards: train on this share of the rows whose score is at least --decided-score")
+    ap.add_argument("--decided-score", type=float, default=1000.0)
+    ap.add_argument("--ft-decay", type=float, default=0.0,
+                    help="with --threat-inputs: AdamW's decoupled weight decay on the first layer's piece weights")
+    ap.add_argument("--lr-final", type=float,
+                    help="with --shards: step the cosine every batch, down to this learning rate, instead of every epoch")
+    ap.add_argument("--export-ema", action="store_true", help="with --shards and --ema: always write the EMA weights to <out>.ema")
     ap.add_argument("--resume", action="store_true", help="with --shards: continue from <out>.pt")
     ap.add_argument("--stop-after", type=int, help="with --shards: stop after this epoch (the schedule still spans --epochs)")
     ap.add_argument("--ft", choices=("dense", "bag"), default="dense",
@@ -2326,6 +2390,10 @@ def main():
     if args.shards:
         if args.data or args.policy_weight > 0 or args.teacher:
             ap.error("--shards takes no data files, --policy-weight or --teacher")
+        if args.ft_decay and not args.threat_inputs:
+            ap.error("--ft-decay needs --threat-inputs")
+        if args.lr_final is not None and args.decided_keep < 1:
+            ap.error("--lr-final counts the positions of an epoch, which --decided-keep makes unknown")
         return train_streaming(args)
     if not args.data:
         ap.error("give data files or --shards")
