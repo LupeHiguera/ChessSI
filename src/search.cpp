@@ -598,8 +598,12 @@ struct Searcher {
         bool root = ply == 0;
         bool pvNode = beta - alpha > 1;
         if (!root) {
-            if (pos.is_draw(ply))
+            if (pos.is_draw(ply)) {
+                // Checkmate on the hundredth half-move ends the game before the fifty-move rule does.
+                if (inCheck && pos.rule50() >= 100 && first_legal_move() == MOVE_NONE)
+                    return -VALUE_MATE + ply;
                 return 0;
+            }
             if (ply >= MAX_PLY - 1)
                 return evaluate(pos);
         }
