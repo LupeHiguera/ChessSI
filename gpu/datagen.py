@@ -102,16 +102,48 @@ def make_params(values=None):
     return p
 
 
+FULL_THREAT_INPUTS = 60144  # the threat_vocab that stands for full threat inputs ("CSNF"); threat_hidden is their width
+
+
+def full_threat_index():
+    """src/nnue.cpp's ThreatIndex as one uint16 table: edge[7][64][64], then base[2][6][2][6]."""
+    steps = {1: [(1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2)],
+             2: [(1, 1), (1, -1), (-1, 1), (-1, -1)], 3: [(1, 0), (-1, 0), (0, 1), (0, -1)]}
+    steps[4] = steps[2] + steps[3]
+    edge, counts = np.zeros((7, 64, 64), np.uint16), [0] * 7
+    for t in (0, 1, 2, 3, 4, 6):
+        for s in range(64):
+            rank, file = s >> 3, s & 7
+            if t in (0, 6):
+                moves, reach = ([(1 if t == 0 else -1, d) for d in (-1, 1)] if 0 < rank < 7 else []), 1
+            else:
+                moves, reach = steps[t], 1 if t == 1 else 7
+            to = sorted((rank + dr * k) * 8 + file + df * k for dr, df in moves for k in range(1, reach + 1)
+                        if 0 <= rank + dr * k < 8 and 0 <= file + df * k < 8)
+            for x in to:
+                edge[t, s, x] = counts[t]
+                counts[t] += 1
+    targets, base, total = (0b001011, 0b011111, 0b001111, 0b001111, 0b011111, 0), [], 0
+    for _ in range(2):
+        for t in range(6):
+            for _ in range(2):
+                for tt in range(6):
+                    base.append(total)
+                    total += counts[t] if targets[t] >> tt & 1 else 0
+    assert total == FULL_THREAT_INPUTS
+    return np.concatenate((edge.reshape(-1), np.array(base, np.uint16)))
+
+
 def load_net_spec(path):
     """Read the network and both compile-time threat dimensions."""
     ht = vocab = 0
     with open(path, "rb") as f:
         magic = f.read(4)
-        if magic not in (b"CSNN", b"CSNM", b"CSNK", b"CSNO", b"CSNL", b"CSNT"):
+        if magic not in (b"CSNN", b"CSNM", b"CSNK", b"CSNO", b"CSNL", b"CSNT", b"CSNF"):
             raise ValueError(f"unknown network magic {magic!r}")
         (h,) = struct.unpack("<i", f.read(4))
-        mirror = magic in (b"CSNM", b"CSNK", b"CSNO", b"CSNL", b"CSNT")
-        pairwise = magic in (b"CSNO", b"CSNL", b"CSNT")
+        mirror = magic in (b"CSNM", b"CSNK", b"CSNO", b"CSNL", b"CSNT", b"CSNF")
+        pairwise = magic in (b"CSNO", b"CSNL", b"CSNT", b"CSNF")
         mlp = None
         if magic == b"CSNK":
             (kb,) = struct.unpack("<i", f.read(4))
@@ -130,6 +162,14 @@ def load_net_spec(path):
             bmap = np.frombuffer(f.read(32), dtype=np.uint8).copy()
             if np.any(bmap >= kb):
                 raise ValueError("CSNT has an invalid king bucket")
+        elif magic == b"CSNF":
+            kb, ob, ht = struct.unpack("<iii", f.read(12))
+            vocab = FULL_THREAT_INPUTS
+            if h % 512 or ht != 256:
+                raise ValueError(f"unsupported CUDA CSNF layout H={h}, T={ht}")
+            if os.fstat(f.fileno()).st_size != 52 + 2 * (kb * 768 * h + h + ob * h) + vocab * ht + 4 * ob:
+                raise ValueError("incorrect CSNF file length")
+            bmap = np.frombuffer(f.read(32), dtype=np.uint8).copy()
         elif magic == b"CSNL":
             kb, ob, l1, l2 = struct.unpack("<iiii", f.read(16))
             assert l1 == 16 and l2 == 32, f"unsupported CSNL head {l1}->{l2}"
@@ -152,10 +192,14 @@ def load_net_spec(path):
             outb = np.zeros(ob, dtype="<i4")
             mlp = (l1b, l2w.reshape(-1), l2b, l3w, l3b)
         else:
-            if ht:
+            full = magic == b"CSNF"
+            if full:
+                # int8 rows; a lane reads units 4l..4l+3 of both halves at once, so they lie together
+                threat_w = np.frombuffer(f.read(vocab * ht), dtype="<i4").reshape(vocab, 2, ht // 8).transpose(0, 2, 1).reshape(-1).view("<i2")
+            elif ht:
                 threat_w = np.frombuffer(f.read(vocab * ht * 2), dtype="<i2")
                 threat_b = np.frombuffer(f.read(ht * 2), dtype="<i2")
-            out_len = ob * (h + ht) if pairwise else 2 * h
+            out_len = ob * (h if full else h + ht) if pairwise else 2 * h
             outw = np.frombuffer(f.read(out_len * 2), dtype="<i2").copy()
             outb = np.frombuffer(f.read(ob * 4), dtype="<i4").copy()
             if ht:
@@ -163,7 +207,7 @@ def load_net_spec(path):
                     raise ValueError("CSNT output weight outside native range")
                 # One device allocation per net. The leaf kernel derives the two
                 # threat pointers from the end of the bucketed output weights.
-                outw = np.concatenate((outw, threat_w, threat_b))
+                outw = np.concatenate((outw, threat_w, full_threat_index().view("<i2") if full else threat_b))
     return (h, mirror, kb, pairwise, ob, bmap, ftw, ftb, outw, outb, mlp), ht, vocab
 
 
@@ -286,10 +330,12 @@ def auto_capacity(resident, game_bytes, free_bytes):
 
 
 def build_module(h, mirror=False, kb=1, pairwise=False, ob=1, bmap=None, mlp=None, threat_hidden=0, threat_vocab=3072):
-    """datagen.cu compiled for CSNN/CSNM/CSNK/CSNO/CSNL/CSNT, with Zobrist keys and king bucket map loaded."""
+    """datagen.cu compiled for CSNN/CSNM/CSNK/CSNO/CSNL/CSNT/CSNF, with Zobrist keys and king bucket map loaded."""
     src = open(os.path.join(HERE, "datagen.cu")).read()
     options = ("--std=c++17", f"-DH={h}", f"-DTT_BITS={TT_BITS}", f"-DKING_BUCKETS={kb}", f"-DOUT_BUCKETS={ob}")
-    if threat_hidden:
+    if threat_vocab == FULL_THREAT_INPUTS:
+        options += (f"-DFULL_THREATS={threat_hidden}",)
+    elif threat_hidden:
         options += (f"-DTHREAT_HIDDEN={threat_hidden}", f"-DTHREAT_VOCAB={threat_vocab}")
     if mirror:
         options += ("-DMIRROR",)
