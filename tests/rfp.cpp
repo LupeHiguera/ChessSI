@@ -9,7 +9,7 @@ void UCI::send(const std::string&) {}
 namespace {
 int passed = 0;
 int failed = 0;
-enum Expected { Cut, SearchTree, Draw, Stop };
+enum Expected { Cut, SearchTree, Draw, Mated, Stop };
 
 void check(const char* name, const std::string& fen, int depth, int alpha, int beta,
            Expected expected, int ply = 1, bool requirePV = false,
@@ -126,6 +126,14 @@ int main() {
     check("draw exit precedes pruning", "4k3/8/2K5/8/8/8/8/R7 w - - 100 1",
           3, 0, 1, Draw);
     check("stop exit precedes pruning", rook, 3, 0, 1, Stop);
+    check("mate on the hundredth half-move", "7k/6Q1/5K2/8/8/8/8/8 b - - 100 95",
+          3, -VALUE_INF, VALUE_INF, Mated, 1, false, -VALUE_MATE + 1);
+    check("a check with an escape there is a draw", "7k/8/5K2/8/8/8/r7/7R b - - 100 95",
+          3, 0, 1, Draw);
+    // The last two are from ChessSI's own games, drawn by the move played.
+    for (const char* fen : {"7k/8/5KQ1/8/8/8/8/8 w - - 99 95", "6r1/k7/8/8/1R4P1/6K1/6R1/7r w - - 99 122",
+                            "3k4/7R/3K4/8/8/1B6/8/1r6 w - - 99 148"})
+        check("mate in one at 99 half-moves", fen, 4, -VALUE_INF, VALUE_INF, SearchTree, 0, true, VALUE_MATE - 1);
     check_context("real predecessor enables RFP before NMP", false);
     check_context("null descendant retains RFP eligibility", true);
     std::cout << passed << " passed, " << failed << " failed\n";

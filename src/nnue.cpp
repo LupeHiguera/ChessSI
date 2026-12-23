@@ -77,7 +77,7 @@ struct Network {
 };
 
 Network net;
-void init_threat_index();
+void sort_threat_rows(Network& n);
 int loadedGeneration = 0;
 
 // What `persp` sees on square s is s ^ orientation: ranks flipped for Black, and with a mirrored network
@@ -206,8 +206,9 @@ bool parse(const char* data, size_t size) {
             if (w < -128 || w > 128)
                 return false;
     }
+    if (n.fullThreats)
+        sort_threat_rows(n);
     net = std::move(n);
-    init_threat_index();
     ++loadedGeneration;
     return true;
 }
@@ -428,50 +429,34 @@ void apply_delta(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, const 
 constexpr int ThreatInputs = 60144;
 constexpr uint8_t ThreatTargets[6] = {0b001011, 0b011111, 0b001111, 0b001111, 0b011111, 0}; // by attacker: P N B R Q
 
+// One word names a threat's row for both perspectives: White's in the low half, Black's in the high half. The rows are
+// numbered so that a view's number is the threat's own number XOR 1 if the view mirrors the files, XOR 2 if it is
+// Black's (GPT-6's design). Loading a network puts its rows in this order.
 struct ThreatIndex {
-    int base[2][6][2][6];       // [attacker is theirs][type][target is theirs][type]
-    uint16_t edge[7][64][64];   // [type, 6 = their pawn][from][to]: the attack's rank among that piece's attacks
-    int total = 0;
-    void init() {
-        int edges[7] = {};
-        for (int t = 0; t < 7; ++t) {
-            if (t == KING)
-                continue;
-            for (Square from = 0; from < 64; ++from) {
-                const bool pawn = t == PAWN || t == 6;
-                if (pawn && (rank_of(from) == 0 || rank_of(from) == 7))
-                    continue;
-                for (Bitboard b = pawn ? PawnAttacks[t == 6][from] : attacks_bb(PieceType(t), from, 0); b;)
-                    edge[t][from][pop_lsb(b)] = uint16_t(edges[t]++);
-            }
-        }
-        for (int side = 0; side < 2; ++side)
-            for (int t = 0; t < 6; ++t)
-                for (int ts = 0; ts < 2; ++ts)
-                    for (int tt = 0; tt < 6; ++tt) {
-                        base[side][t][ts][tt] = total;
-                        if (ThreatTargets[t] >> tt & 1)
-                            total += edges[t];
-                    }
-    }
+    uint32_t group[12][12];   // [attacker][attacked]: first number << 16 | the edge bit that drops the threat
+    uint16_t edge[5][64][64]; // [type][from][to], seen from the attacker's side: 4 * rank + (from on files e-h) + drop bits
+    std::vector<int32_t> fileRow; // the file's row for each number, -1 if no board reaches it
+    void init();
 };
 ThreatIndex threatIndex;
 
-// The rows one perspective gains and loses in a move. Entries are written before the count moves on, so a feature
-// that does not count costs a store and no branch.
+// The threats a move creates and ends. An entry is written before the count moves on, so a threat that does not count
+// costs a store and no branch.
 struct ThreatRows {
     int adds = 0, subs = 0;
     uint32_t add[136], sub[136];
 };
 
-// The feature's row, and in `counts` whether it is one: pairs of one type that attack each other count once.
-inline uint32_t threat_row(Color persp, int orient, Piece a, Square from, Piece t, Square to, bool& counts) {
-    const int at = type_of(a), tt = type_of(t);
-    const int side = color_of(a) != persp, tside = color_of(t) != persp;
-    from ^= orient;
-    to ^= orient;
-    counts = !((at == tt) & ((at != PAWN) | (side != tside)) & (from < to));
-    return uint32_t(threatIndex.base[side][at][tside][tt] + threatIndex.edge[at == PAWN && side ? 6 : at][from][to]);
+// The bits that turn a threat's number into White's row (low half) and Black's (high half).
+inline uint32_t threat_views(int orientWhite, int orientBlack) {
+    return uint32_t(orientWhite & 1) | uint32_t(2 | (orientBlack & 1)) << 16;
+}
+
+// Lists the attack from one square of piece a on t; two pieces of one type that attack each other count once.
+inline void put_threat(uint32_t* list, int& n, uint32_t views, const uint32_t* group, const uint16_t* edge, Piece t, Square to) {
+    const uint32_t g = group[t], e = edge[to];
+    list[n] = ((g >> 16) + (e & 4095)) * 65537 ^ views;
+    n += (g & e) == 0;
 }
 
 inline Bitboard threat_attacks(Piece p, Square s, Bitboard occ) {
@@ -488,7 +473,7 @@ inline Bitboard threat_target_mask(const Position& pos, PieceType a) {
 }
 
 template <int Regs>
-void add_threat_rows_n(int16_t* out, const int16_t* in, const ThreatRows& r) {
+void add_threat_rows_n(int16_t* out, const int16_t* in, const ThreatRows& r, int shift) {
     const int w = net.fullWidth;
     const int8_t* base = net.fullWeights.data();
 #if defined(__AVX2__)
@@ -497,12 +482,12 @@ void add_threat_rows_n(int16_t* out, const int16_t* in, const ThreatRows& r) {
         for (int j = 0; j < Regs; ++j)
             v[j] = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + lane + 16 * j));
         for (int k = 0; k < r.adds; ++k) {
-            const int8_t* p = base + size_t(r.add[k]) * w + lane;
+            const int8_t* p = base + size_t(uint16_t(r.add[k] >> shift)) * w + lane;
             for (int j = 0; j < Regs; ++j)
                 v[j] = _mm256_add_epi16(v[j], _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(p + 16 * j))));
         }
         for (int k = 0; k < r.subs; ++k) {
-            const int8_t* p = base + size_t(r.sub[k]) * w + lane;
+            const int8_t* p = base + size_t(uint16_t(r.sub[k] >> shift)) * w + lane;
             for (int j = 0; j < Regs; ++j)
                 v[j] = _mm256_sub_epi16(v[j], _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(p + 16 * j))));
         }
@@ -513,35 +498,35 @@ void add_threat_rows_n(int16_t* out, const int16_t* in, const ThreatRows& r) {
     std::copy(in, in + w, out);
     for (int k = 0; k < r.adds; ++k)
         for (int i = 0; i < w; ++i)
-            out[i] += base[size_t(r.add[k]) * w + i];
+            out[i] += base[size_t(uint16_t(r.add[k] >> shift)) * w + i];
     for (int k = 0; k < r.subs; ++k)
         for (int i = 0; i < w; ++i)
-            out[i] -= base[size_t(r.sub[k]) * w + i];
+            out[i] -= base[size_t(uint16_t(r.sub[k] >> shift)) * w + i];
 #endif
 }
 
-void add_threat_rows(int16_t* out, const int16_t* in, const ThreatRows& r) { add_threat_rows_n<8>(out, in, r); }
+void add_threat_rows(int16_t* out, const int16_t* in, const ThreatRows& r, Color persp) { add_threat_rows_n<8>(out, in, r, 16 * persp); }
 
 void refresh_threats(const Position& pos, Color persp, int16_t* half) {
     const int o = orientation(pos, persp, true);
+    const uint32_t views = threat_views(o, o);
     const Bitboard occ = pos.pieces();
     ThreatRows r;
     std::fill(half, half + net.fullWidth, 0);
     for (Bitboard b = occ & ~pos.pieces(KING); b;) {
         const Square from = pop_lsb(b);
         const Piece a = pos.piece_on(from);
+        const int side = color_of(a) ? 56 : 0;
         for (Bitboard t = threat_attacks(a, from, occ) & threat_target_mask(pos, type_of(a)); t;) {
             const Square to = pop_lsb(t);
-            bool counts;
-            r.add[r.adds] = threat_row(persp, o, a, from, pos.piece_on(to), to, counts);
-            r.adds += counts;
+            put_threat(r.add, r.adds, views, threatIndex.group[a], threatIndex.edge[type_of(a)][from ^ side], pos.piece_on(to), to ^ side);
             if (r.adds == 128) {
-                add_threat_rows(half, half, r);
+                add_threat_rows(half, half, r, persp);
                 r.adds = 0;
             }
         }
     }
-    add_threat_rows(half, half, r);
+    add_threat_rows(half, half, r, persp);
 }
 
 // acc = prev with the threats the move d created and ended. An attack changes only if one of its ends moved, or a
@@ -557,7 +542,8 @@ void apply_threats(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, cons
                 fresh[c] = ((d.subSq[k] ^ pos.king_square(c)) & 4) != 0;
         orient[c] = orientation(pos, c, true);
     }
-    ThreatRows rows[2];
+    const uint32_t views = threat_views(orient[WHITE], orient[BLACK]);
+    ThreatRows rows;
     const Bitboard occNew = pos.pieces();
     Bitboard changed = 0, left = 0;
     for (int k = 0; k < d.subs; ++k)
@@ -582,26 +568,23 @@ void apply_threats(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, cons
     const Bitboard noKingNew = ~kings, noQueenNew = ~(kings | queensNew), pawnNew = ~(kings | queensNew | bishopsNew);
     const Bitboard maskOld[6] = {pawnOld, noKingOld, noQueenOld, noQueenOld, noKingOld, 0};
     const Bitboard maskNew[6] = {pawnNew, noKingNew, noQueenNew, noQueenNew, noKingNew, 0};
-    auto put = [&](uint32_t* list, int& n, Color c, Piece a, Square from, Piece t, Square to) {
-        bool counts;
-        const uint32_t row = threat_row(c, orient[c], a, from, t, to, counts);
-        list[n] = row;
-        n += counts;
-    };
     auto gone = [&](Piece a, Square from, Bitboard targets) {
+        const int side = color_of(a) ? 56 : 0;
+        const uint32_t* group = threatIndex.group[a];
+        const uint16_t* edge = threatIndex.edge[type_of(a)][from ^ side];
         for (targets &= maskOld[type_of(a)]; targets;) {
             const Square to = pop_lsb(targets);
             const Piece t = to == d.subSq[0] ? before[0] : d.subs > 1 && to == d.subSq[1] ? before[1] : pos.piece_on(to);
-            put(rows[0].sub, rows[0].subs, WHITE, a, from, t, to);
-            put(rows[1].sub, rows[1].subs, BLACK, a, from, t, to);
+            put_threat(rows.sub, rows.subs, views, group, edge, t, to ^ side);
         }
     };
     auto made = [&](Piece a, Square from, Bitboard targets) {
+        const int side = color_of(a) ? 56 : 0;
+        const uint32_t* group = threatIndex.group[a];
+        const uint16_t* edge = threatIndex.edge[type_of(a)][from ^ side];
         for (targets &= maskNew[type_of(a)]; targets;) {
             const Square to = pop_lsb(targets);
-            const Piece t = pos.piece_on(to);
-            put(rows[0].add, rows[0].adds, WHITE, a, from, t, to);
-            put(rows[1].add, rows[1].adds, BLACK, a, from, t, to);
+            put_threat(rows.add, rows.adds, views, group, edge, pos.piece_on(to), to ^ side);
         }
     };
     const Bitboard diagonal = (bishopsNew | queensNew) & kept;
@@ -635,24 +618,136 @@ void apply_threats(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, cons
     for (int k = 0; k < d.adds; ++k)
         if (type_of(d.addPiece[k]) != KING)
             made(d.addPiece[k], d.addSq[k], threat_attacks(d.addPiece[k], d.addSq[k], occNew) & occNew);
-#ifdef LIST_ONLY // timing aid, right only with zero weights
-    asm volatile("" : : "r"(rows) : "memory");
-    rows[0].adds = rows[0].subs = rows[1].adds = rows[1].subs = 0;
-#endif
     for (Color c : {WHITE, BLACK}) {
         if (fresh[c])
             refresh_threats(pos, c, acc + c * w);
         else
-            add_threat_rows(acc + c * w, prev + c * w, rows[c]);
+            add_threat_rows(acc + c * w, prev + c * w, rows, c);
     }
 }
 
-void init_threat_index() {
-    if (net.fullThreats && !threatIndex.total) {
-        threatIndex.init();
-        if (threatIndex.total != ThreatInputs)
-            std::abort();
+void ThreatIndex::init() {
+    // The file's order: [attacker is theirs][type][target is theirs][type], then from and to as the perspective sees them.
+    int base[2][6][2][6], edges[7] = {}, total = 0;
+    static uint16_t rank[7][64][64]; // 6 = their pawn
+    for (int t = 0; t < 7; ++t) {
+        if (t == KING)
+            continue;
+        for (Square from = 0; from < 64; ++from) {
+            const bool pawn = t == PAWN || t == 6;
+            if (pawn && (rank_of(from) == 0 || rank_of(from) == 7))
+                continue;
+            for (Bitboard b = pawn ? PawnAttacks[t == 6][from] : attacks_bb(PieceType(t), from, 0); b;)
+                rank[t][from][pop_lsb(b)] = uint16_t(edges[t]++);
+        }
     }
+    for (int side = 0; side < 2; ++side)
+        for (int t = 0; t < 6; ++t)
+            for (int ts = 0; ts < 2; ++ts)
+                for (int tt = 0; tt < 6; ++tt) {
+                    base[side][t][ts][tt] = total;
+                    if (ThreatTargets[t] >> tt & 1)
+                        total += edges[t];
+                }
+    auto file_row = [&](Color persp, int orient, Piece a, Square from, Piece t, Square to, bool& counts) {
+        const int at = type_of(a), tt = type_of(t), side = color_of(a) != persp, tside = color_of(t) != persp;
+        from ^= orient;
+        to ^= orient;
+        counts = !(at == tt && (at != PAWN || side != tside) && from < to);
+        return base[side][at][tside][tt] + rank[at == PAWN && side ? 6 : at][from][to];
+    };
+
+    // Our order. Of two pieces of one type that attack each other (pawns: of opposite colours), one keeps the threat: the
+    // one further from its own home rank, then further from the nearer edge file, then on the higher square. That is
+    // settled on the board, before any view mirrors it. Bits 12 to 14 of an edge say that the other end keeps the threat,
+    // for two pieces of one colour, a white attacker and a black one.
+    auto fold = [](Square s) { return file_of(s) >= 4 ? s ^ 7 : s; };
+    int half[5] = {};
+    for (int t = PAWN; t < KING; ++t)
+        for (Square from = 0; from < 64; ++from) {
+            if (file_of(from) >= 4 || (t == PAWN && (rank_of(from) == 0 || rank_of(from) == 7)))
+                continue;
+            for (Bitboard b = t == PAWN ? PawnAttacks[WHITE][from] : attacks_bb(PieceType(t), from, 0); b;) {
+                const Square to = pop_lsb(b);
+                for (int m = 0; m < 2; ++m) {
+                    const Square u = from ^ 7 * m, v = to ^ 7 * m;
+                    const int p = fold(u), q = fold(v), o = q ^ 56;
+                    edge[t][u][v] = uint16_t(4 * half[t] + m + 4096 * (p < q || (p == q && u < v))
+                                             + 8192 * (p < o || (p == o && u < v)) + 16384 * (p < o || (p == o && u > v)));
+                }
+                ++half[t];
+            }
+        }
+    uint32_t first = 0;
+    for (int at = PAWN; at < KING; ++at)
+        for (int tt = PAWN; tt < KING; ++tt)
+            for (int opposite = 0; opposite < 2; ++opposite) {
+                if (!(ThreatTargets[at] >> tt & 1))
+                    continue;
+                for (Color c : {WHITE, BLACK}) {
+                    const bool mutual = at == tt && (at != PAWN || opposite);
+                    group[make_piece(c, PieceType(at))][make_piece(Color(c ^ opposite), PieceType(tt))] =
+                        (first + 2 * c) << 16 | (!mutual ? 0 : !opposite ? 4096 : c == WHITE ? 8192 : 16384);
+                }
+                first += 4 * half[at];
+            }
+
+    // Every threat a board can hold (no pawn on the first or last rank) must name one row of the file in all four views,
+    // and of two that are one threat seen from both ends exactly one must count.
+    bool sound = total == ThreatInputs && first == ThreatInputs;
+    fileRow.assign(ThreatInputs, -1);
+    for (Piece a = 0; a < 12; ++a)
+        for (Piece t = 0; t < 12; ++t) {
+            if (type_of(a) == KING || !(ThreatTargets[type_of(a)] >> type_of(t) & 1))
+                continue;
+            for (Square from = 0; from < 64; ++from) {
+                if (type_of(a) == PAWN && (rank_of(from) == 0 || rank_of(from) == 7))
+                    continue;
+                for (Bitboard b = type_of(a) == PAWN ? PawnAttacks[color_of(a)][from] : attacks_bb(type_of(a), from, 0); b;) {
+                    const Square to = pop_lsb(b);
+                    if (type_of(t) == PAWN && (rank_of(to) == 0 || rank_of(to) == 7))
+                        continue;
+                    const int side = color_of(a) ? 56 : 0;
+                    uint32_t list[2];
+                    int n = 0;
+                    put_threat(list, n, 0, group[a], edge[type_of(a)][from ^ side], t, to ^ side);
+                    if (type_of(a) == type_of(t) && (type_of(a) != PAWN || a != t)) {
+                        const int other = color_of(t) ? 56 : 0;
+                        int back = 0;
+                        put_threat(list + 1, back, 0, group[t], edge[type_of(t)][to ^ other], a, from ^ other);
+                        sound = sound && n + back == 1;
+                    }
+                    if (!n)
+                        continue;
+                    for (Color c : {WHITE, BLACK})
+                        for (int m = 0; m < 2; ++m) {
+                            const int orient = 56 * c ^ 7 * m;
+                            bool counts;
+                            int row = file_row(c, orient, a, from, t, to, counts);
+                            if (!counts)
+                                row = file_row(c, orient, t, to, a, from, counts);
+                            const uint32_t number = (list[0] & 0xffff) ^ uint32_t(2 * c | m);
+                            sound = sound && counts && number < uint32_t(ThreatInputs) && (fileRow[number] < 0 || fileRow[number] == row);
+                            if (sound)
+                                fileRow[number] = row;
+                        }
+                }
+            }
+        }
+    if (!sound)
+        std::abort();
+}
+
+// Puts the threat rows of a network just read from a file in the engine's order.
+void sort_threat_rows(Network& n) {
+    if (threatIndex.fileRow.empty())
+        threatIndex.init();
+    NNUE::Vector<int8_t> sorted(n.fullWeights.size());
+    const size_t w = size_t(n.fullWidth);
+    for (size_t k = 0; k < threatIndex.fileRow.size(); ++k)
+        if (threatIndex.fileRow[k] >= 0)
+            std::copy_n(n.fullWeights.data() + size_t(threatIndex.fileRow[k]) * w, w, sorted.data() + k * w);
+    n.fullWeights = std::move(sorted);
 }
 
 #ifdef CHECK_ACC
