@@ -54,9 +54,9 @@ public:
     void undo_null_move();
 
     // Fifty-move rule or any repetition since the last irreversible move.
-    // ply: distance from the search root. The default counts any earlier occurrence, the rule self-play
-    // uses to end a game at its first repetition.
-    bool is_draw(int ply = INT_MAX) const;
+    // ply: distance from the search root. 0 counts none inside the tree, the rule that ends a game:
+    // the position's third occurrence.
+    bool is_draw(int ply) const;
 
     // The NNUE accumulator for this ply, or nullptr if none matches the loaded network.
     const int16_t* accumulator() const;

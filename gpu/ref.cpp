@@ -106,7 +106,7 @@ int main(int argc, char* argv[]) {
                 result = pos.in_check() ? (pos.side_to_move() == WHITE ? 0.0 : 1.0) : 0.5;
                 break;
             }
-            if (pos.is_draw()) {
+            if (pos.is_draw(0)) {
                 result = 0.5;
                 break;
             }

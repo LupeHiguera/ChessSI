@@ -559,9 +559,59 @@ __device__ __forceinline__ int pairwise2(unsigned a0, unsigned a1, unsigned w, i
     return dp2a_hi(p1, v1, part);                           // + (short)(v0_hi * w_hi) * v1_hi
 }
 #ifdef THREAT_HIDDEN
+// The slider unions of threat_pairwise, one direction a lane (Astra's design). They need every lane of the warp.
+__device__ __forceinline__ u64 union_warp(u64 bits) {
+    unsigned lo = __reduce_or_sync(0xffffffffu, (unsigned)bits);
+    unsigned hi = __reduce_or_sync(0xffffffffu, (unsigned)(bits >> 32));
+    return (u64)lo | ((u64)hi << 32);
+}
+
+// Each half warp works on one color. Four rook, four bishop and eight queen
+// directions partition the 16 lanes. Each direction includes the first blocker.
+__device__ __forceinline__ u64 attacks_in_lane(u64 from, u64 occ, unsigned lane) {
+    const bool reverse = (lane & 2) != 0;
+    const int d = lane & 4 ? (lane & 1 ? 9 : 7) : (lane & 1 ? 8 : 1);
+    const u64 safe = d == 8 ? ~0ULL : d == 7 ? NOT_H : NOT_A;
+    u64 rays = reverse ? __brevll(from) : from;
+    u64 open = safe & ~(reverse ? __brevll(occ) : occ);
+    rays |= open & (rays << d);
+    open &= open << d;
+    rays |= open & (rays << (2*d));
+    open &= open << (2*d);
+    rays |= open & (rays << (4*d));
+    const u64 attacks = safe & (rays << d);
+    return reverse ? __brevll(attacks) : attacks;
+}
+
+struct DirectionMasks {
+    u64 rays;
+    unsigned lane;
+
+    __device__ __forceinline__ u64 for_color(int c) const {
+        return (lane >> 4) == (unsigned)c ? rays : 0ULL;
+    }
+    __device__ __forceinline__ u64 bishops(int c) const {
+        return union_warp((lane & 12) == 4 ? for_color(c) : 0ULL);
+    }
+    __device__ __forceinline__ u64 rooks(int c) const {
+        return union_warp((lane & 12) == 0 ? for_color(c) : 0ULL);
+    }
+    __device__ __forceinline__ u64 majors(int c) const {
+        return union_warp((lane & 12) != 4 ? for_color(c) : 0ULL);
+    }
+};
+
+__device__ __forceinline__ DirectionMasks direction_masks(const Game* g, u64 occ) {
+    const unsigned lane = lane_id();
+    const int type = lane & 8 ? QUEEN : lane & 4 ? BISHOP : ROOK;
+    const u64 from = g->byColor[lane >> 4] & g->byType[type];
+    return {attacks_in_lane(from, occ, lane), lane};
+}
+
 // CSNT: compute geometric attacks on the current leaf, including the first blocker.
 // Each lane accumulates two adjacent neurons in each half for both perspectives.
-__device__ int threat_pairwise(const Game* g, const Net& net, const short* head, int part) {
+// Not inlined: 4% more searches a second on an RTX 5060 Ti.
+__device__ __noinline__ int threat_pairwise(const Game* g, const Net& net, const short* head, int part) {
     static_assert(THREAT_HIDDEN == 128, "CSNT uses two neurons per lane per half");
     constexpr int ht = THREAT_HIDDEN, vocabulary = THREAT_VOCAB;
     static_assert(vocabulary == 3072 || vocabulary == 6144, "unsupported CSNT vocabulary");
@@ -569,6 +619,7 @@ __device__ int threat_pairwise(const Game* g, const Net& net, const short* head,
     const short* weights = net.outw + OUT_BUCKETS * (H + ht);
     const short* bias = weights + vocabulary * ht;
     const u64 occ = occupied(g);
+    const auto sliders = direction_masks(g, occ);
     const int orientW = flip_of(g, 0), orientB = 56 ^ flip_of(g, 1);
     u64 pawn[2], minor[2], major[2], any[2];
 #if THREAT_VOCAB == 6144
@@ -580,15 +631,10 @@ __device__ int threat_pairwise(const Game* g, const Net& net, const short* head,
         pawn[c] = c == 0 ? ((p & NOT_A) << 7) | ((p & NOT_H) << 9)
                          : ((p & NOT_A) >> 9) | ((p & NOT_H) >> 7);
         minor[c] = knight_att(pcs(g, c, KNIGHT));
-        major[c] = 0;
-        for (u64 b = pcs(g, c, BISHOP); b; b &= b - 1)
-            minor[c] |= bishop_att(lsb(b), occ);
+        minor[c] |= sliders.bishops(c);
+        major[c] = sliders.majors(c);
 #if THREAT_VOCAB == 6144
-        for (u64 b = pcs(g, c, ROOK); b; b &= b - 1)
-            major[c] |= rook_att(lsb(b), occ);
-        rook[c] = major[c];
-        for (u64 b = pcs(g, c, QUEEN); b; b &= b - 1)
-            major[c] |= rook_att(lsb(b), occ) | bishop_att(lsb(b), occ);
+        rook[c] = sliders.rooks(c);
         // Enemy pawns ahead on the same or adjacent files prevent passage.
         u64 span = pcs(g, c ^ 1, PAWN);
         if (c == 0) {
@@ -597,11 +643,6 @@ __device__ int threat_pairwise(const Game* g, const Net& net, const short* head,
             span <<= 8; span |= span << 8; span |= span << 16; span |= span << 32;
         }
         passed[c] = p & ~(span | ((span & NOT_A) >> 1) | ((span & NOT_H) << 1));
-#else
-        for (u64 b = pcs(g, c, ROOK) | pcs(g, c, QUEEN); b; b &= b - 1)
-            major[c] |= rook_att(lsb(b), occ);
-        for (u64 b = pcs(g, c, QUEEN); b; b &= b - 1)
-            major[c] |= bishop_att(lsb(b), occ);
 #endif
         any[c] = pawn[c] | minor[c] | major[c] | king_att_sq(king_sq(g, c));
     }
@@ -658,6 +699,107 @@ __device__ int threat_pairwise(const Game* g, const Net& net, const short* head,
 #endif
 
 // NNUE::evaluate: SCReLU (CSNN/CSNM/CSNK) or Pairwise + Output Buckets (CSNO), bit-exact with src/nnue.cpp.
+#ifdef FULL_THREATS
+// Full threat inputs ("CSNF", src/nnue.cpp): one int8 row of FULL_THREATS for each (attacker, square, target, square)
+// on the board. They feed units [0, FULL_THREATS / 2) of both halves of a perspective, added before the clamp. The CPU
+// keeps their sums from move to move; here every evaluation lists them, one attacking piece a lane, and each lane
+// sums four units of each half. After the output weights lie the rows (a lane's eight bytes together), then
+// edge[7][64][64] and base[2][6][2][6]. Not inlined: the search keeps its registers (RTX 5060 Ti: 19% more searches a
+// second than one row at a time, inlined).
+#define THREAT_INPUTS 60144
+__device__ __forceinline__ int nth_bit(u64 b, int n) { // the n-th set bit, 64 if there are not as many
+    if (n >= __popcll(b)) return 64;
+    int s = 0;
+#pragma unroll
+    for (int w = 32; w; w >>= 1) {
+        int c = __popcll(b >> s & ((1ULL << w) - 1));
+        if (n >= c) n -= c, s += w;
+    }
+    return s;
+}
+__device__ __noinline__ int full_threat_pairwise(const Game* g, const Net& net, const short* a, const short* owBase, int part) {
+    static_assert(FULL_THREATS == 256 && H % 512 == 0, "each lane sums four units of each half");
+    const signed char* rows = (const signed char*)(net.outw + OUT_BUCKETS * H);
+    const u16* edge = (const u16*)(rows + (size_t)THREAT_INPUTS * FULL_THREATS);
+    const u16* base = edge + 7 * 64 * 64;
+    const int lane = lane_id();
+    const u64 occ = occupied(g);
+    const int from = nth_bit(occ & ~g->byType[KING], lane);
+    const int pc = from < 64 ? g->board[from] : 0, at = type_of(pc), ac = color_of(pc);
+    u64 targets = 0;
+    if (from < 64) {
+        u64 mask = g->byType[PAWN] | g->byType[KNIGHT] | g->byType[ROOK];
+        if (at != PAWN) mask |= g->byType[BISHOP];
+        if (at == KNIGHT || at == QUEEN) mask |= g->byType[QUEEN];
+        targets = mask & (at == PAWN ? pawn_att(from, ac) : attacks_bb(at, from, occ));
+    }
+    const int orient[2] = {flip_of(g, 0), 56 ^ flip_of(g, 1)};
+    // Sums of row bytes + 128, two to a word: [perspective][half][even or odd units]. At most 256 rows fit.
+    unsigned sum[2][2][2] = {};
+    int count = 0;
+    while (__ballot_sync(0xffffffffu, targets != 0)) {
+        const int to = targets ? lsb(targets) : 0, tp = targets ? g->board[to] : 0, tc = color_of(tp);
+        // Two pieces of one type that attack each other count once, from the higher square as each side sees the board.
+        // White's choice of the end serves both views (Black's row turns the pair round where its own choice differs),
+        // so an attack has one row in each view, and one word carries both numbers to the other lanes (Astra's design).
+        const bool mutual = at == type_of(tp) && (at != PAWN || ac != tc);
+        const bool counts = targets != 0 && !(mutual && (from ^ orient[0]) < (to ^ orient[0]));
+        targets &= targets - 1;
+        unsigned both = 0;
+        if (counts) {
+#pragma unroll
+            for (int persp = 0; persp < 2; ++persp) {
+                int f = from ^ orient[persp], t = to ^ orient[persp], side = ac != persp, tside = tc != persp;
+                if (mutual && f < t) { int x = f; f = t; t = x; x = side; side = tside; tside = x; }
+                const unsigned row = __ldg(&base[((side * 6 + at) * 2 + tside) * 6 + type_of(tp)]) + __ldg(&edge[((at == PAWN && side ? 6 : at) * 64 + f) * 64 + t]);
+                both |= row << 16 * persp;
+            }
+        }
+        unsigned v = __ballot_sync(0xffffffffu, counts);
+        count += __popc(v);
+        while (v) { // two attacks at a time, so that four reads are in flight
+            uint2 q[2][2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                q[0][k] = q[1][k] = make_uint2(0x80808080u, 0x80808080u);
+                if (v) {
+                    const unsigned r = __shfl_sync(0xffffffffu, both, __ffs(v) - 1);
+                    q[0][k] = ((const uint2*)(rows + (size_t)(r & 0xFFFFu) * FULL_THREATS))[lane];
+                    q[1][k] = ((const uint2*)(rows + (size_t)(r >> 16) * FULL_THREATS))[lane];
+                    v &= v - 1;
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 2; ++k)
+#pragma unroll
+                for (int persp = 0; persp < 2; ++persp) {
+                    const unsigned r0 = q[persp][k].x ^ 0x80808080u, r1 = q[persp][k].y ^ 0x80808080u;
+                    sum[persp][0][0] += r0 & 0x00FF00FFu;
+                    sum[persp][0][1] += r0 >> 8 & 0x00FF00FFu;
+                    sum[persp][1][0] += r1 & 0x00FF00FFu;
+                    sum[persp][1][1] += r1 >> 8 & 0x00FF00FFu;
+                }
+        }
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int persp = half == 0 ? g->stm : g->stm ^ 1;
+        const uint2 w = *(const uint2*)(owBase + half * (H / 2) + lane * 4);
+        unsigned x[2][2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const uint2 b = *(const uint2*)(a + persp * H + k * (H / 2) + lane * 4);
+            const unsigned even = __vsub2(sum[persp][k][0], count * 0x00800080u), odd = __vsub2(sum[persp][k][1], count * 0x00800080u);
+            x[k][0] = __vadd2(b.x, (even & 0xFFFFu) | odd << 16);
+            x[k][1] = __vadd2(b.y, even >> 16 | (odd & 0xFFFF0000u));
+        }
+        part = pairwise2(x[0][0], x[1][0], w.x, part);
+        part = pairwise2(x[0][1], x[1][1], w.y, part);
+    }
+    return part;
+}
+#endif
+
 __device__ int evaluate(const Game* g, const Net& net, const short* acc) {
     const short* a = acc_slot((short*)acc, g->accTop);
 #ifdef MLP_HEAD
@@ -742,6 +884,9 @@ __device__ int evaluate(const Game* g, const Net& net, const short* acc) {
             uint4 a0v = load8(a + persp * H + UOFF(c));
             uint4 a1v = load8(a + persp * H + halfH + UOFF(c));
             uint4 wv = load8(owBase + half * halfTotal + UOFF(c));
+#ifdef FULL_THREATS
+            if (UOFF(c) < FULL_THREATS / 2) wv = make_uint4(0, 0, 0, 0); // full_threat_pairwise takes these units
+#endif
             unsigned a0w[4] = {a0v.x, a0v.y, a0v.z, a0v.w};
             unsigned a1w[4] = {a1v.x, a1v.y, a1v.z, a1v.w};
             unsigned ww[4] = {wv.x, wv.y, wv.z, wv.w};
@@ -761,6 +906,9 @@ __device__ int evaluate(const Game* g, const Net& net, const short* acc) {
     }
 #ifdef THREAT_HIDDEN
     part = threat_pairwise(g, net, owBase, part);
+#endif
+#ifdef FULL_THREATS
+    part = full_threat_pairwise(g, net, a, owBase, part);
 #endif
     int outb = net.outb[ob];
 #else
@@ -1102,17 +1250,18 @@ __device__ void undo_null_move(Game* g) {
 }
 
 
-__device__ bool is_draw(Game* g) {
+// One earlier occurrence is a draw inside the search tree (fewer than `ply` plies back); before the root it takes two.
+__device__ bool is_draw(Game* g, int ply) {
     __syncwarp();
     int n = g->nstates;
     const StateInfo& st = g->states[n - 1];
     if (st.rule50 >= 100) return true;
     u64 key = st.key;
     int lookback = min(min(st.rule50, st.pliesFromNull), n - 1);
-    bool found = false;
+    int found = 0;
     for (int i = 4 + 2 * lane_id(); i <= lookback; i += 64) // lane l checks plies 4 + 2l, 4 + 2l + 64, ...
-        if (g->states[n - 1 - i].key == key) found = true;
-    return __any_sync(0xffffffffu, found);
+        if (g->states[n - 1 - i].key == key) found += i < ply ? 2 : 1;
+    return __reduce_add_sync(0xffffffffu, found) >= 2;
 }
 
 // ---- Move generation (src/movegen.cpp order) ----
@@ -1276,6 +1425,14 @@ __device__ void clear_tables(Tables* tb) {
 __constant__ int PIECE_VALUE[7] = {100, 320, 330, 500, 900, 0, 0};
 __constant__ int SEE_VALUE[6] = {100, 320, 330, 500, 900, 20000};
 
+// src/search.cpp's MatScale: the network's evaluation times this / 1024, by the number of pieces on the board.
+__constant__ short MAT_SCALE[33] = {
+    484, 542, 593, 640, 681, 719, 752, 782, 809, 833, 855,
+    874, 891, 907, 921, 933, 944, 954, 963, 971, 978, 985,
+    991, 996, 1001, 1005, 1008, 1012, 1015, 1017, 1020, 1022, 1024};
+#define DEEPER_MARGIN 45   // src/search.cpp's DeeperMargin
+#define PROBCUT_MARGIN 280 // src/search.cpp's ProbCutMargin
+
 __device__ __forceinline__ bool is_quiet(const Game* g, u16 m) {
     int t = m & (3 << 14);
     return g->board[(m >> 6) & 63] == NO_PIECE && t != M_EN_PASSANT && t != M_PROMOTION;
@@ -1326,11 +1483,12 @@ __device__ __forceinline__ void mark_cont(Tables* tb, const short* c) {
     *w = v;
     __syncwarp();
 }
-// Gravity moves history and both continuation entries toward +-16384 by the same bonus.
-__device__ void update_history(Game* g, Tables* tb, int contHist, int ply, u16 m, int bonus) {
-    int& h = g->history[g->stm][m & 63][(m >> 6) & 63];
-    short* c1 = cont_entry(g, tb, contHist, ply, 1, m, g->board[m & 63]);
-    short* c2 = cont_entry(g, tb, contHist, ply, 2, m, g->board[m & 63]);
+// Gravity moves side c's history for m and both continuation entries (m played at `ply` by piece `moved`) toward
+// +-16384 by the same bonus.
+__device__ void add_history(Game* g, Tables* tb, int contHist, int c, int ply, u16 m, u8 moved, int bonus) {
+    int& h = g->history[c][m & 63][(m >> 6) & 63];
+    short* c1 = cont_entry(g, tb, contHist, ply, 1, m, moved);
+    short* c2 = cont_entry(g, tb, contHist, ply, 2, m, moved);
     int v = h, v1 = c1 ? *c1 : 0, v2 = c2 ? *c2 : 0;
     v += bonus - v * abs(bonus) / 16384;
     v1 += bonus - v1 * abs(bonus) / 16384;
@@ -1342,6 +1500,14 @@ __device__ void update_history(Game* g, Tables* tb, int contHist, int ply, u16 m
     __syncwarp();
     if (c1) mark_cont(tb, c1);
     if (c2) mark_cont(tb, c2);
+}
+__device__ __forceinline__ void update_history(Game* g, Tables* tb, int contHist, int ply, u16 m, int bonus) {
+    add_history(g, tb, contHist, g->stm, ply, m, g->board[m & 63], bonus);
+}
+// Whether the opponent's move into this node was a quiet one (not a null move, a capture or a promotion).
+__device__ __forceinline__ bool after_quiet(const Game* g, int ply) {
+    u16 prev = g->moveStack[ply - 1];
+    return prev != MOVE_NONE && g->states[g->nstates - 1].captured == NO_PIECE && (prev & (3 << 14)) != M_PROMOTION;
 }
 __device__ __forceinline__ int pawn_index(const Game* g) {
     u64 h = pcs(g, 0, PAWN) * 0x9E3779B97F4A7C15ULL ^ pcs(g, 1, PAWN) * 0xC2B2AE3D27D4EB4FULL;
@@ -1372,7 +1538,7 @@ __device__ int corrected_eval(const Game* g, const Net& net, const short* acc, c
     // CPU CorrMinor and CorrMajor are both 32 in sixty-fourths.
     int pieces = tb->piececorr[us][0][piece_index(g, KNIGHT, BISHOP)]
                + tb->piececorr[us][1][piece_index(g, ROOK, QUEEN)];
-    int e = evaluate(g, net, acc) + (tb->corr[us][pawn_index(g)] + nonPawn / 2 + pieces / 2) / 16;
+    int e = evaluate(g, net, acc) * MAT_SCALE[__popcll(occupied(g))] / 1024 + (tb->corr[us][pawn_index(g)] + nonPawn / 2 + pieces / 2) / 16;
     return min(max(e, -VALUE_MATE_IN_MAX_PLY + 1), VALUE_MATE_IN_MAX_PLY - 1);
 }
 // Moves the entries toward the search result, more for deeper searches; the gravity term keeps them within
@@ -1417,6 +1583,15 @@ __device__ u16 pick_move(u16* list, int* scores, int n, int i) {
     __syncwarp();
     return mb;
 }
+// src/search.cpp's see_pinned: whether side c's piece on `from` cannot recapture on `to` for an absolute pin. The
+// exchanged piece on `to` stands as the recapturer: it blocks a pin along the line and is no pinner itself.
+__device__ __forceinline__ bool see_pinned(const Game* g, int c, int from, int to, u64 occ) {
+    int k = king_sq(g, c), kind = line_kind(k, from);
+    if (!kind) return false;
+    u64 mask = line_mask(kind, k), beyond = from > k ? ~0ULL << from << 1 : bit(from) - 1;
+    u64 pinners = line_sliders(g, c ^ 1, kind) & occ & mask & beyond & ~bit(to);
+    return pinners && (line_attacks((occ & ~bit(from)) | bit(to), mask, k) & pinners);
+}
 __device__ bool see_ge(const Game* g, u16 m, int threshold) {
     if ((m & (3 << 14)) != 0) return 0 >= threshold;
     int from = m & 63, to = (m >> 6) & 63, victim = g->board[to];
@@ -1435,13 +1610,18 @@ __device__ bool see_ge(const Game* g, u16 m, int threshold) {
         stm ^= 1;
         attackers &= occ;
         u64 ours = attackers & g->byColor[stm];
+        int pt = PAWN, from2 = 0;
+        while (ours) {
+            while (!(ours & g->byType[pt])) ++pt;
+            from2 = lsb(ours & g->byType[pt]);
+            if (pt == KING || !see_pinned(g, stm, from2, to, occ)) break;
+            ours ^= bit(from2);
+        }
         if (!ours) break;
         result = !result;
-        int pt = PAWN;
-        while (!(ours & g->byType[pt])) ++pt;
         if (pt == KING) return (attackers & g->byColor[stm ^ 1]) ? !result : result;
         if ((swap = SEE_VALUE[pt] - swap) < (int)result) break;
-        occ ^= bit(lsb(ours & g->byType[pt]));
+        occ ^= bit(from2);
         if (pt == PAWN || pt == BISHOP || pt == QUEEN) attackers |= bishop_att(to, occ) & bishops;
         if (pt == ROOK || pt == QUEEN) attackers |= rook_att(to, occ) & rooks;
     }
@@ -1485,8 +1665,11 @@ __device__ bool has_legal_move(Game* g, const Net& net, short* acc, int ply, Tab
 
 // The states of a call. A search call starts in S_ENTRY, a quiescence call in Q_ENTRY; the others
 // resume a call after the child named by the state returns.
-enum { S_ENTRY, S_NULL_DONE, S_MOVES, S_LOOP, S_SING_DONE, S_SEARCH_MOVE, S_FIRST_DONE, S_RED_DONE, S_FULL_DONE, S_PV_DONE,
-       Q_ENTRY, Q_LOOP, Q_DONE };
+enum { S_ENTRY, S_NULL_DONE, S_MOVES, S_GEN, S_LOOP, S_SING_DONE, S_MAKE, S_SEARCH_MOVE, S_FIRST_DONE, S_RED_DONE, S_FULL_DONE, S_PV_DONE,
+       Q_ENTRY, Q_LOOP, Q_DONE,
+       // ProbCut tries captures as quiescence does, so it runs through the same code: a second copy of the generator, the
+       // move loop and do_move crowds the registers, which costs every node (gpu/README.md).
+       PC_GEN, PC_LOOP, PC_Q_DONE, PC_DONE };
 
 // The slot of a call's moves, scores and quiets (see Game::moves).
 __device__ __forceinline__ int move_slot(const Frame& f) { return f.excl ? MAX_PLY + 1 + f.ply : f.ply; }
@@ -1565,7 +1748,7 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
         }
         switch (f.state) {
         case S_ENTRY: {
-            if (f.inCheck) ++f.depth; // the caller set inCheck
+            if (f.inCheck && f.depth <= 0) f.depth = 1; // a check is extended only at the horizon (the caller set inCheck)
             if (f.depth <= 0) { // return qsearch(alpha, beta, ply)
                 f.state = Q_ENTRY;
                 continue;
@@ -1575,7 +1758,7 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
             f.pvNode = f.beta - f.alpha > 1;
             if (f.root) g->rootPv = 0; // pvLength[0] = 0
             if (!f.root) {
-                PB(9) bool draw = is_draw(g); PE(9)
+                PB(9) bool draw = is_draw(g, f.ply); PE(9)
                 if (draw) RETURN(0)
                 if (f.ply >= MAX_PLY - 1) RETURN(evaluate(g, net, acc))
             }
@@ -1603,6 +1786,16 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 if (prev == -VALUE_INF)
                     prev = f.ply >= 4 ? g->evalStack[f.ply - 4] : -VALUE_INF;
                 f.improving = prev == -VALUE_INF || f.staticEval > prev;
+            }
+            // The opponent's quiet move that lowered its eval loses history, one that raised it gains some.
+            if (!f.inCheck && !f.root && !f.excl && g->evalStack[f.ply - 1] != -VALUE_INF && after_quiet(g, f.ply)) {
+                u16 prev = g->moveStack[f.ply - 1];
+                int& h = g->history[g->stm ^ 1][prev & 63][(prev >> 6) & 63];
+                int v = h, bonus = min(max(-23 * (g->evalStack[f.ply - 1] + f.staticEval), -4300), 3200) + 1400;
+                v += bonus - v * abs(bonus) / 16384;
+                __syncwarp();
+                h = v;
+                __syncwarp();
             }
             int eval = f.staticEval;
             if (!f.inCheck && abs(f.ttScore) < VALUE_MATE_IN_MAX_PLY
@@ -1638,6 +1831,14 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
             // Internal iterative reductions: with no TT move the ordering here is poor, so search one ply
             // shallower. Not in a singular search, whose depth stays as its caller set it.
             if (!f.root && !f.excl && f.depth >= p.iirDepth && f.ttMove == MOVE_NONE) --f.depth;
+            // ProbCut: a capture that holds a search four plies shallower at beta + PROBCUT_MARGIN.
+            if (!f.pvNode && !f.inCheck && !f.excl && f.depth >= 5 && abs(f.beta) < VALUE_MATE_IN_MAX_PLY
+                && !(f.ttDepth >= f.depth - 3 && f.ttScore < f.beta + PROBCUT_MARGIN)) {
+                f.state = PC_GEN;
+            } else f.state = S_GEN;
+            continue;
+        }
+        case S_GEN: {
             int slot = move_slot(f);
             PB(0) f.n = generate(g, g->moves[slot], false);
             __syncwarp(); PE(0)
@@ -1664,7 +1865,11 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 if (!f.pvNode && !f.inCheck && quiet && f.depth <= p.lmpDepth && f.best > -VALUE_MATE_IN_MAX_PLY && f.quietCount >= (p.lmpBase + f.depth * f.depth) / (p.lmpImproving && !f.improving ? 2 : 1)
                     && !quiet_gives_check(g, m)) continue;
                 if (!f.pvNode && !f.inCheck && quiet && f.depth <= p.futDepth && f.best > -VALUE_MATE_IN_MAX_PLY && f.staticEval + p.futMargin * f.depth <= f.alpha
-                    && !quiet_gives_check(g, m)) continue;
+                    && !quiet_gives_check(g, m)) {
+                    int futility = f.staticEval + p.futMargin * f.depth; // the node's upper bound is no lower than this
+                    if (abs(futility) < VALUE_MATE_IN_MAX_PLY) f.best = max(f.best, futility);
+                    continue;
+                }
                 if (!f.pvNode && !f.inCheck && quiet && f.depth <= p.histPruneDepth && f.best > -VALUE_MATE_IN_MAX_PLY && scores[f.i - 1] < -p.histPruneMargin * f.depth) continue;
                 if (!f.root && !f.inCheck && f.depth <= p.seeDepth && f.best > -VALUE_MATE_IN_MAX_PLY) {
                     PB(7) bool seeOk = see_ge(g, m, quiet ? -p.seeQuiet * f.depth : -p.seeCapture * f.depth * f.depth); PE(7)
@@ -1681,13 +1886,6 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 }
                 PB(8) bool ok = legal(g, m, f.inCheck); PE(8)
                 if (!ok) continue;
-                u8 moved = g->board[m & 63];
-                PB(3) do_move(g, m, net, acc, tb, PF_SEARCH, true); PE(3)
-                ++f.legalMoves;
-                g->moveStack[f.ply] = m;
-                g->pieceStack[f.ply] = moved;
-                g->doubleExt[f.ply + 1] = g->doubleExt[f.ply] + (f.ext == 2);
-                __syncwarp();
                 found = true;
                 break;
             }
@@ -1696,7 +1894,7 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 CALL_EXCLUDING(S_SING_DONE, singularBeta - 1, singularBeta, (f.depth - 1) / 2, f.m)
             }
             if (found) {
-                f.state = S_SEARCH_MOVE;
+                f.state = S_MAKE;
                 continue;
             }
             // With a move excluded, the excluded move was the only legal one.
@@ -1708,6 +1906,10 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 if (!f.inCheck && (f.bestMove == MOVE_NONE || is_quiet(g, f.bestMove)) && abs(f.best) < VALUE_MATE_IN_MAX_PLY
                     && !(bound == BOUND_LOWER && f.best <= f.staticEval) && !(bound == BOUND_UPPER && f.best >= f.staticEval))
                     update_corrhist(g, tb, f.best - f.staticEval, f.depth);
+                // Fail low: the opponent's quiet move into this node earns the bonus of a quiet beta cutoff.
+                if (bound == BOUND_UPPER && !f.root && after_quiet(g, f.ply))
+                    add_history(g, tb, p.contHist, g->stm ^ 1, f.ply - 1, g->moveStack[f.ply - 1], g->pieceStack[f.ply - 1],
+                                min(p.histLin ? p.histLin * f.depth - p.histOff : p.histMul * f.depth * f.depth, p.histMax));
                 PB(6) tt_store(tb, f.key, f.bestMove, score_to_tt(f.best, f.ply), f.depth, bound); PE(6)
             }
             RETURN(f.best)
@@ -1725,6 +1927,9 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 f.state = S_LOOP;
                 continue;
             }
+        }
+        // fall through
+        case S_MAKE: { // make f.m, which is legal
             u8 moved = g->board[f.m & 63];
             PB(3) do_move(g, f.m, net, acc, tb, PF_SEARCH, true); PE(3)
             ++f.legalMoves;
@@ -1753,7 +1958,12 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
             CALL(S_RED_DONE, S_ENTRY, -f.alpha - 1, -f.alpha, newDepth - f.r, givesCheck)
         }
         case S_RED_DONE: // the reduced zero-window search returned
-            if (-f.childScore > f.alpha && f.r > 0) CALL(S_FULL_DONE, S_ENTRY, -f.alpha - 1, -f.alpha, f.depth - 1 + f.ext, gives_check(g, f.m))
+            if (-f.childScore > f.alpha && f.r > 0) {
+                // Search again at full depth, a ply deeper when the score beat the best by far and one shallower when barely.
+                int score = -f.childScore, newDepth = f.depth - 1 + f.ext;
+                int reDepth = newDepth + (score > f.best + DEEPER_MARGIN + 2 * newDepth) - (score < f.best + newDepth);
+                if (reDepth > newDepth - f.r) CALL(S_FULL_DONE, S_ENTRY, -f.alpha - 1, -f.alpha, reDepth, gives_check(g, f.m))
+            }
             // fall through: its score stands as the full-depth one
         case S_FULL_DONE: // the full-depth zero-window search returned
             if (-f.childScore > f.alpha && -f.childScore < f.beta) CALL(S_PV_DONE, S_ENTRY, -f.beta, -f.alpha, f.depth - 1 + f.ext, gives_check(g, f.m))
@@ -1806,39 +2016,71 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
             if (f.ply >= MAX_PLY - 1 || standPat >= f.beta) RETURN(standPat)
             f.alpha = max(f.alpha, standPat);
             f.staticEval = standPat; // for delta pruning
+            f.best = standPat;
+        }
+        // fall through
+        case PC_GEN: {
             PB(0) f.n = generate(g, g->moves[move_slot(f)], true);
             __syncwarp(); PE(0)
             PB(1) score_moves(g, tb, 0, g->moves[move_slot(f)], f.n, g->scores[move_slot(f)], MOVE_NONE, -1); PE(1)
-            f.best = standPat;
             f.i = 0;
-            f.state = Q_LOOP;
+            f.state = f.state == PC_GEN ? PC_LOOP : Q_LOOP;
         }
         // fall through
-        case Q_LOOP: {
+        case Q_LOOP:
+        case PC_LOOP: {
+            const bool pc = f.state == PC_LOOP;
+            const int probcutBeta = f.beta + PROBCUT_MARGIN, seeThreshold = pc ? (probcutBeta - f.staticEval) * 3 / 10 : p.qsSee;
             u16* list = g->moves[move_slot(f)];
             int* scores = g->scores[move_slot(f)];
             bool found = false;
             while (f.i < f.n) {
                 PB(2) u16 m = pick_move(list, scores, f.n, f.i); PE(2)
                 ++f.i;
-                if (p.qsDelta && (m & (3 << 14)) != M_PROMOTION && f.staticEval + p.qsDelta
+                if (!pc && p.qsDelta && (m & (3 << 14)) != M_PROMOTION && f.staticEval + p.qsDelta
                     + PIECE_VALUE[(m & (3 << 14)) == M_EN_PASSANT ? PAWN : type_of(g->board[(m >> 6) & 63])] <= f.alpha) continue;
-                PB(7) bool seeOk = see_ge(g, m, p.qsSee); PE(7)
+                PB(7) bool seeOk = see_ge(g, m, seeThreshold); PE(7)
                 if (!seeOk) continue;
                 PB(8) bool ok = legal(g, m, f.inCheck); PE(8)
                 if (!ok) continue;
+                u8 moved = g->board[m & 63];
                 PB(3) do_move(g, m, net, acc, tb, PF_QSEARCH, true); PE(3)
                 f.m = m;
+                if (pc) {
+                    g->moveStack[f.ply] = m;
+                    g->pieceStack[f.ply] = moved;
+                    g->doubleExt[f.ply + 1] = g->doubleExt[f.ply];
+                    __syncwarp();
+                }
                 found = true;
                 break;
+            }
+            if (pc) {
+                if (found) CALL(PC_Q_DONE, Q_ENTRY, -probcutBeta, -probcutBeta + 1, 0, gives_check(g, f.m))
+                f.state = S_GEN;
+                continue;
             }
             if (found) CALL(Q_DONE, Q_ENTRY, -f.beta, -f.alpha, 0, gives_check(g, f.m))
             RETURN(f.best)
         }
+        case PC_Q_DONE: // the quiescence search that screens a ProbCut capture returned
+            // Like the engine, a stopped search makes this call too (its score reads 0) and counts its node.
+            if (-f.childScore >= f.beta + PROBCUT_MARGIN)
+                CALL(PC_DONE, S_ENTRY, -(f.beta + PROBCUT_MARGIN), -(f.beta + PROBCUT_MARGIN) + 1, f.depth - 4, gives_check(g, f.m))
+            // fall through: its score stands
+        case PC_DONE:
         case Q_DONE: {
             int score = -f.childScore;
             PB(4) undo_move(g, f.m); PE(4)
             if (stopped) RETURN(0)
+            if (f.state != Q_DONE) {
+                if (score >= f.beta + PROBCUT_MARGIN) {
+                    PB(6) tt_store(tb, f.key, f.m, score_to_tt(score, f.ply), f.depth - 3, BOUND_LOWER); PE(6)
+                    RETURN(score)
+                }
+                f.state = PC_LOOP;
+                continue;
+            }
             if (score > f.best) {
                 f.best = score;
                 if (score > f.alpha) {
@@ -2024,7 +2266,7 @@ extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, co
             g->done = 1;
             return;
         }
-        if (is_draw(g)) { g->result = 0.5f; g->done = 1; return; }
+        if (is_draw(g, 0)) { g->result = 0.5f; g->done = 1; return; }
         int ev = evaluate(g, net, acc);
         __syncwarp();
         g->rootEval = g->stm == 0 ? ev : -ev;
