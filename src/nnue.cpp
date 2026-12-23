@@ -247,7 +247,10 @@ int NNUE::generation() {
 }
 
 int NNUE::hidden() {
+#ifdef PAD_FRAME // timing aid: the frame size of the separate threat sums
     return net.hidden + net.fullWidth;
+#endif
+    return net.hidden;
 }
 
 namespace {
@@ -487,46 +490,75 @@ inline Bitboard threat_target_mask(const Position& pos, PieceType a) {
     return m;
 }
 
-template <int Regs>
-void add_threat_rows_n(int16_t* out, const int16_t* in, const ThreatRows& r) {
-    const int w = net.fullWidth;
+// The units threats feed, [0, T/2) and [H/2, H/2 + T/2) of one perspective's half: out = in + the board rows added -
+// those removed + the threat rows added - those removed. Everything stays in registers between one load and one store.
+template <int Regs, int A, int S>
+void update_threat_units_n(int16_t* out, const int16_t* in, const int16_t* const* add, const int16_t* const* sub,
+                           const ThreatRows& r) {
+    const int w = net.fullWidth, halfT = w / 2, halfH = net.hidden / 2;
     const int8_t* base = net.fullWeights.data();
+    for (int side = 0; side < 2; ++side) {
+        const int unit = side * halfH, col = side * halfT;
 #if defined(__AVX2__)
-    for (int lane = 0; lane < w; lane += 16 * Regs) {
-        __m256i v[Regs];
-        for (int j = 0; j < Regs; ++j)
-            v[j] = _mm256_load_si256(reinterpret_cast<const __m256i*>(in + lane + 16 * j));
-        for (int k = 0; k < r.adds; ++k) {
-            const int8_t* p = base + size_t(r.add[k]) * w + lane;
+        for (int lane = 0; lane < halfT; lane += 16 * Regs) {
+            __m256i v[Regs];
+            auto board = [&](const int16_t* row, int j) {
+                return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + unit + lane + 16 * j));
+            };
             for (int j = 0; j < Regs; ++j)
-                v[j] = _mm256_add_epi16(v[j], _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(p + 16 * j))));
-        }
-        for (int k = 0; k < r.subs; ++k) {
-            const int8_t* p = base + size_t(r.sub[k]) * w + lane;
+                v[j] = board(in, j);
+            for (int k = 0; k < A; ++k)
+                for (int j = 0; j < Regs; ++j)
+                    v[j] = _mm256_add_epi16(v[j], board(add[k], j));
+            for (int k = 0; k < S; ++k)
+                for (int j = 0; j < Regs; ++j)
+                    v[j] = _mm256_sub_epi16(v[j], board(sub[k], j));
+            for (int k = 0; k < r.adds; ++k) {
+                const int8_t* p = base + size_t(r.add[k]) * w + col + lane;
+                for (int j = 0; j < Regs; ++j)
+                    v[j] = _mm256_add_epi16(v[j], _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(p + 16 * j))));
+            }
+            for (int k = 0; k < r.subs; ++k) {
+                const int8_t* p = base + size_t(r.sub[k]) * w + col + lane;
+                for (int j = 0; j < Regs; ++j)
+                    v[j] = _mm256_sub_epi16(v[j], _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(p + 16 * j))));
+            }
             for (int j = 0; j < Regs; ++j)
-                v[j] = _mm256_sub_epi16(v[j], _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(p + 16 * j))));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + unit + lane + 16 * j), v[j]);
         }
-        for (int j = 0; j < Regs; ++j)
-            _mm256_store_si256(reinterpret_cast<__m256i*>(out + lane + 16 * j), v[j]);
-    }
 #else
-    std::copy(in, in + w, out);
-    for (int k = 0; k < r.adds; ++k)
-        for (int i = 0; i < w; ++i)
-            out[i] += base[size_t(r.add[k]) * w + i];
-    for (int k = 0; k < r.subs; ++k)
-        for (int i = 0; i < w; ++i)
-            out[i] -= base[size_t(r.sub[k]) * w + i];
+        for (int i = 0; i < halfT; ++i) {
+            int16_t v = in[unit + i];
+            for (int k = 0; k < A; ++k)
+                v += add[k][unit + i];
+            for (int k = 0; k < S; ++k)
+                v -= sub[k][unit + i];
+            out[unit + i] = v;
+        }
+        for (int k = 0; k < r.adds; ++k)
+            for (int i = 0; i < halfT; ++i)
+                out[unit + i] += base[size_t(r.add[k]) * w + col + i];
+        for (int k = 0; k < r.subs; ++k)
+            for (int i = 0; i < halfT; ++i)
+                out[unit + i] -= base[size_t(r.sub[k]) * w + col + i];
 #endif
+    }
 }
 
-void add_threat_rows(int16_t* out, const int16_t* in, const ThreatRows& r) { add_threat_rows_n<8>(out, in, r); }
+template <int A, int S>
+void update_threat_units(int16_t* out, const int16_t* in, const int16_t* const* add, const int16_t* const* sub,
+                         const ThreatRows& r) {
+    if (net.fullWidth % 256 == 0)
+        update_threat_units_n<8, A, S>(out, in, add, sub, r);
+    else
+        update_threat_units_n<4, A, S>(out, in, add, sub, r);
+}
 
-void refresh_threats(const Position& pos, Color persp, int16_t* half) {
+// Adds every threat on the board to a half that holds the pieces alone.
+void add_all_threats(const Position& pos, Color persp, int16_t* half) {
     const int o = orientation(pos, persp, true);
     const Bitboard occ = pos.pieces();
     ThreatRows r;
-    std::fill(half, half + net.fullWidth, 0);
     for (Bitboard b = occ & ~pos.pieces(KING); b;) {
         const Square from = pop_lsb(b);
         const Piece a = pos.piece_on(from);
@@ -536,28 +568,18 @@ void refresh_threats(const Position& pos, Color persp, int16_t* half) {
             r.add[r.adds] = threat_row(persp, o, a, from, pos.piece_on(to), to, counts);
             r.adds += counts;
             if (r.adds == 128) {
-                add_threat_rows(half, half, r);
+                update_threat_units<0, 0>(half, half, nullptr, nullptr, r);
                 r.adds = 0;
             }
         }
     }
-    add_threat_rows(half, half, r);
+    update_threat_units<0, 0>(half, half, nullptr, nullptr, r);
 }
 
-// acc = prev with the threats the move d created and ended. An attack changes only if one of its ends moved, or a
-// slider's line opened or closed, so only pieces on the changed squares or seeing one of them are looked at.
-void apply_threats(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, const Position& pos) {
-    const int w = net.fullWidth;
-    bool fresh[2];
-    int orient[2];
-    for (Color c : {WHITE, BLACK}) {
-        fresh[c] = false;
-        for (int k = 0; k < d.subs; ++k)
-            if (d.subPiece[k] == make_piece(c, KING))
-                fresh[c] = ((d.subSq[k] ^ pos.king_square(c)) & 4) != 0;
-        orient[c] = orientation(pos, c, true);
-    }
-    ThreatRows rows[2];
+// Lists the threats the move d created and ended, for both perspectives. An attack changes only if one of its ends
+// moved, or a slider's line opened or closed, so only pieces on the changed squares or seeing one of them are looked at.
+void changed_threats(const NNUE::Delta& d, const Position& pos, ThreatRows (&rows)[2]) {
+    const int orient[2] = {orientation(pos, WHITE, true), orientation(pos, BLACK, true)};
     const Bitboard occNew = pos.pieces();
     Bitboard changed = 0, left = 0;
     for (int k = 0; k < d.subs; ++k)
@@ -639,11 +661,48 @@ void apply_threats(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, cons
     asm volatile("" : : "r"(rows) : "memory");
     rows[0].adds = rows[0].subs = rows[1].adds = rows[1].subs = 0;
 #endif
+}
+
+// apply_mirrored for a network with full threat inputs. The refresh cache holds the pieces alone, so a half whose king
+// changed bucket or crossed the d/e line gets every threat added again.
+template <int A, int S>
+void apply_with_threats_n(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, const Position& pos) {
+    const int h = net.hidden, halfH = h / 2, halfT = net.fullWidth / 2;
+    ThreatRows rows[2];
+    changed_threats(d, pos, rows);
     for (Color c : {WHITE, BLACK}) {
-        if (fresh[c])
-            refresh_threats(pos, c, acc + c * w);
-        else
-            add_threat_rows(acc + c * w, prev + c * w, rows[c]);
+        const int16_t* in = prev + c * h;
+        int16_t* out = acc + c * h;
+        if (reoriented(d, pos, c)) {
+            rebuild_half(pos, c, out);
+            add_all_threats(pos, c, out);
+            continue;
+        }
+        const int o = orientation(pos, c, true);
+        const int kb = king_bucket(pos, c, true);
+        const int16_t *add[2], *sub[2];
+        for (int k = 0; k < A; ++k)
+            add[k] = &net.ftWeights[size_t(feature(c, d.addPiece[k], d.addSq[k], o, kb)) * h];
+        for (int k = 0; k < S; ++k)
+            sub[k] = &net.ftWeights[size_t(feature(c, d.subPiece[k], d.subSq[k], o, kb)) * h];
+        update_threat_units<A, S>(out, in, add, sub, rows[c]);
+        for (int from : {halfT, halfH + halfT}) {
+            const int16_t *addFrom[2], *subFrom[2];
+            for (int k = 0; k < A; ++k)
+                addFrom[k] = add[k] + from;
+            for (int k = 0; k < S; ++k)
+                subFrom[k] = sub[k] + from;
+            apply_rows<A, S>(in + from, out + from, addFrom, subFrom, halfH - halfT);
+        }
+    }
+}
+
+[[gnu::noinline]] void apply_with_threats(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, const Position& pos) {
+    switch (d.adds * 4 + d.subs) {
+    case 1 * 4 + 1: apply_with_threats_n<1, 1>(prev, acc, d, pos); break;
+    case 1 * 4 + 2: apply_with_threats_n<1, 2>(prev, acc, d, pos); break;
+    case 2 * 4 + 2: apply_with_threats_n<2, 2>(prev, acc, d, pos); break;
+    default: std::abort();
     }
 }
 
@@ -674,16 +733,9 @@ void check(const int16_t* acc, const NNUE::Delta& d, const Position& pos) {
     std::vector<int16_t> fresh(2 * size_t(h));
     for (int persp = 0; persp < 2; ++persp) {
         refresh_half(pos, Color(persp), fresh.data() + persp * h);
+        if (net.fullThreats)
+            add_all_threats(pos, Color(persp), fresh.data() + persp * h);
         checkedRebuilds += net.mirrored && reoriented(d, pos, Color(persp));
-    }
-    if (net.fullThreats) {
-        NNUE::Vector<int16_t> threats(2 * size_t(net.fullWidth));
-        for (int persp = 0; persp < 2; ++persp)
-            refresh_threats(pos, Color(persp), threats.data() + persp * net.fullWidth);
-        if (!std::equal(threats.begin(), threats.end(), acc + 2 * h)) {
-            std::fprintf(stderr, "threat accumulator differs after a move to %s\n", pos.fen().c_str());
-            std::abort();
-        }
     }
     if (!std::equal(fresh.begin(), fresh.end(), acc)) {
         std::fprintf(stderr, "accumulator differs from a full refresh after a move to %s\n", pos.fen().c_str());
@@ -904,16 +956,16 @@ void NNUE::refresh(const Position& pos, int16_t* acc) {
     refresh_half(pos, BLACK, acc + net.hidden);
     if (net.fullThreats)
         for (Color c : {WHITE, BLACK})
-            refresh_threats(pos, c, acc + 2 * net.hidden + c * net.fullWidth);
+            add_all_threats(pos, c, acc + c * net.hidden);
 }
 
 void NNUE::apply(const int16_t* prev, int16_t* acc, const Delta& d, const Position& pos) {
-    if (net.mirrored)
+    if (net.fullThreats)
+        apply_with_threats(prev, acc, d, pos);
+    else if (net.mirrored)
         apply_mirrored(prev, acc, d, pos);
     else
         apply_delta<false>(prev, acc, d, pos);
-    if (net.fullThreats)
-        apply_threats(prev + 2 * net.hidden, acc + 2 * net.hidden, d, pos);
 #ifdef CHECK_ACC
     check(acc, d, pos);
 #endif
@@ -924,7 +976,7 @@ int NNUE::evaluate(const Position& pos) {
     const int16_t* acc = pos.accumulator();
     Vector<int16_t> fresh;
     if (!acc) {
-        fresh.resize(2 * size_t(h + net.fullWidth));
+        fresh.resize(2 * size_t(h));
         refresh(pos, fresh.data());
         acc = fresh.data();
     }
@@ -1128,19 +1180,6 @@ int NNUE::evaluate(const Position& pos) {
         // features and sums their rows.
         const Color stm = pos.side_to_move();
         int64_t sum = 0;
-#if !defined(__AVX2__)
-        // The full threat inputs join the units they feed here; the AVX2 code joins them inside its own sum.
-        alignas(64) int16_t withThreats[2][4096];
-        for (int half = 0; net.fullThreats && half < 2; ++half) {
-            const int16_t* t = acc + 2 * h + ((stm == WHITE) == (half == 0) ? 0 : net.fullWidth);
-            const int halfT = net.fullWidth / 2;
-            std::copy(halves[half], halves[half] + h, withThreats[half]);
-            for (int side = 0; side < 2; ++side)
-                for (int i = 0; i < halfT; ++i)
-                    withThreats[half][side * halfH + i] = int16_t(withThreats[half][side * halfH + i] + t[side * halfT + i]);
-            halves[half] = withThreats[half];
-        }
-#endif
 #if defined(__AVX2__)
         const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(QA);
         auto pw_term = [&](const int16_t* x0, const int16_t* x1, const int16_t* w, int i, __m256i acc) {
@@ -1177,24 +1216,8 @@ int NNUE::evaluate(const Position& pos) {
         ThreatList threats;
         if (ht > 0)
             threat_features(pos, threats);
-        // The units threats feed: their board and threat parts are added before the clamp.
-        const int halfT = net.fullWidth / 2;
-        alignas(64) int16_t joined[2][4096];
-        for (int half = 0; net.fullThreats && half < 2; ++half) {
-            const int16_t* t = acc + 2 * h + ((stm == WHITE) == (half == 0) ? 0 : net.fullWidth);
-            for (int side = 0; side < 2; ++side)
-                for (int i = 0; i < halfT; i += 16)
-                    _mm256_store_si256(reinterpret_cast<__m256i*>(joined[half] + side * halfT + i),
-                                       _mm256_add_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(halves[half] + side * halfH + i)),
-                                                        _mm256_load_si256(reinterpret_cast<const __m256i*>(t + side * halfT + i))));
-        }
         for (int half = 0; half < 2; ++half)
-        {
-            const int16_t* w = owBase + size_t(half) * halfTotal;
-            if (halfT)
-                sum += pw_sum(joined[half], joined[half] + halfT, w, halfT);
-            sum += pw_sum(halves[half] + halfT, halves[half] + halfH + halfT, w + halfT, halfH - halfT);
-        }
+            sum += pw_sum(halves[half], halves[half] + halfH, owBase + size_t(half) * halfTotal, halfH);
         // Each half's threat weights follow its own; the side to move has the first half.
         const int16_t* twWhite = owBase + size_t(stm == WHITE ? 0 : 1) * halfTotal + halfH;
         const int16_t* twBlack = owBase + size_t(stm == WHITE ? 1 : 0) * halfTotal + halfH;
