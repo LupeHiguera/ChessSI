@@ -610,7 +610,8 @@ __device__ __forceinline__ DirectionMasks direction_masks(const Game* g, u64 occ
 
 // CSNT: compute geometric attacks on the current leaf, including the first blocker.
 // Each lane accumulates two adjacent neurons in each half for both perspectives.
-__device__ int threat_pairwise(const Game* g, const Net& net, const short* head, int part) {
+// Not inlined: 4% more searches a second on an RTX 5060 Ti.
+__device__ __noinline__ int threat_pairwise(const Game* g, const Net& net, const short* head, int part) {
     static_assert(THREAT_HIDDEN == 128, "CSNT uses two neurons per lane per half");
     constexpr int ht = THREAT_HIDDEN, vocabulary = THREAT_VOCAB;
     static_assert(vocabulary == 3072 || vocabulary == 6144, "unsupported CSNT vocabulary");
@@ -702,7 +703,9 @@ __device__ int threat_pairwise(const Game* g, const Net& net, const short* head,
 // Full threat inputs ("CSNF", src/nnue.cpp): one int8 row of FULL_THREATS for each (attacker, square, target, square)
 // on the board. They feed units [0, FULL_THREATS / 2) of both halves of a perspective, added before the clamp. The CPU
 // keeps their sums from move to move; here every evaluation lists them, one attacking piece a lane, and each lane
-// sums four units of each half. After the output weights lie the rows, then edge[7][64][64] and base[2][6][2][6].
+// sums four units of each half. After the output weights lie the rows (a lane's eight bytes together), then
+// edge[7][64][64] and base[2][6][2][6]. Not inlined: the search keeps its registers (RTX 5060 Ti: 19% more searches a
+// second than one row at a time, inlined).
 #define THREAT_INPUTS 60144
 __device__ __forceinline__ int nth_bit(u64 b, int n) { // the n-th set bit, 64 if there are not as many
     if (n >= __popcll(b)) return 64;
@@ -714,7 +717,7 @@ __device__ __forceinline__ int nth_bit(u64 b, int n) { // the n-th set bit, 64 i
     }
     return s;
 }
-__device__ int full_threat_pairwise(const Game* g, const Net& net, const short* a, const short* owBase, int part) {
+__device__ __noinline__ int full_threat_pairwise(const Game* g, const Net& net, const short* a, const short* owBase, int part) {
     static_assert(FULL_THREATS == 256 && H % 512 == 0, "each lane sums four units of each half");
     const signed char* rows = (const signed char*)(net.outw + OUT_BUCKETS * H);
     const u16* edge = (const u16*)(rows + (size_t)THREAT_INPUTS * FULL_THREATS);
@@ -733,28 +736,49 @@ __device__ int full_threat_pairwise(const Game* g, const Net& net, const short* 
     const int orient[2] = {flip_of(g, 0), 56 ^ flip_of(g, 1)};
     // Sums of row bytes + 128, two to a word: [perspective][half][even or odd units]. At most 256 rows fit.
     unsigned sum[2][2][2] = {};
-    int count[2] = {};
+    int count = 0;
     while (__ballot_sync(0xffffffffu, targets != 0)) {
-        const int to = targets ? lsb(targets) : 0, tp = targets ? g->board[to] : 0, tt = type_of(tp), tc = color_of(tp);
-        const bool any = targets != 0;
+        const int to = targets ? lsb(targets) : 0, tp = targets ? g->board[to] : 0, tc = color_of(tp);
+        // Two pieces of one type that attack each other count once, from the higher square as each side sees the board.
+        // White's choice of the end serves both views (Black's row turns the pair round where its own choice differs),
+        // so an attack has one row in each view, and one word carries both numbers to the other lanes (Astra's design).
+        const bool mutual = at == type_of(tp) && (at != PAWN || ac != tc);
+        const bool counts = targets != 0 && !(mutual && (from ^ orient[0]) < (to ^ orient[0]));
         targets &= targets - 1;
+        unsigned both = 0;
+        if (counts) {
 #pragma unroll
-        for (int persp = 0; persp < 2; ++persp) {
-            const int f = from ^ orient[persp], t = to ^ orient[persp], side = ac != persp, tside = tc != persp;
-            // Two pieces of one type that attack each other count once.
-            const bool counts = any && !(at == tt && (at != PAWN || side != tside) && f < t);
-            int row = 0;
-            if (counts)
-                row = __ldg(&base[((side * 6 + at) * 2 + tside) * 6 + tt]) + __ldg(&edge[((at == PAWN && side ? 6 : at) * 64 + f) * 64 + t]);
-            for (unsigned v = __ballot_sync(0xffffffffu, counts); v; v &= v - 1) {
-                const unsigned* p = (const unsigned*)(rows + (size_t)__shfl_sync(0xffffffffu, row, __ffs(v) - 1) * FULL_THREATS) + lane;
-                const unsigned r0 = p[0] ^ 0x80808080u, r1 = p[32] ^ 0x80808080u;
-                sum[persp][0][0] += r0 & 0x00FF00FFu;
-                sum[persp][0][1] += r0 >> 8 & 0x00FF00FFu;
-                sum[persp][1][0] += r1 & 0x00FF00FFu;
-                sum[persp][1][1] += r1 >> 8 & 0x00FF00FFu;
-                ++count[persp];
+            for (int persp = 0; persp < 2; ++persp) {
+                int f = from ^ orient[persp], t = to ^ orient[persp], side = ac != persp, tside = tc != persp;
+                if (mutual && f < t) { int x = f; f = t; t = x; x = side; side = tside; tside = x; }
+                const unsigned row = __ldg(&base[((side * 6 + at) * 2 + tside) * 6 + type_of(tp)]) + __ldg(&edge[((at == PAWN && side ? 6 : at) * 64 + f) * 64 + t]);
+                both |= row << 16 * persp;
             }
+        }
+        unsigned v = __ballot_sync(0xffffffffu, counts);
+        count += __popc(v);
+        while (v) { // two attacks at a time, so that four reads are in flight
+            uint2 q[2][2];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                q[0][k] = q[1][k] = make_uint2(0x80808080u, 0x80808080u);
+                if (v) {
+                    const unsigned r = __shfl_sync(0xffffffffu, both, __ffs(v) - 1);
+                    q[0][k] = ((const uint2*)(rows + (size_t)(r & 0xFFFFu) * FULL_THREATS))[lane];
+                    q[1][k] = ((const uint2*)(rows + (size_t)(r >> 16) * FULL_THREATS))[lane];
+                    v &= v - 1;
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 2; ++k)
+#pragma unroll
+                for (int persp = 0; persp < 2; ++persp) {
+                    const unsigned r0 = q[persp][k].x ^ 0x80808080u, r1 = q[persp][k].y ^ 0x80808080u;
+                    sum[persp][0][0] += r0 & 0x00FF00FFu;
+                    sum[persp][0][1] += r0 >> 8 & 0x00FF00FFu;
+                    sum[persp][1][0] += r1 & 0x00FF00FFu;
+                    sum[persp][1][1] += r1 >> 8 & 0x00FF00FFu;
+                }
         }
     }
 #pragma unroll
@@ -765,7 +789,7 @@ __device__ int full_threat_pairwise(const Game* g, const Net& net, const short* 
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const uint2 b = *(const uint2*)(a + persp * H + k * (H / 2) + lane * 4);
-            const unsigned even = __vsub2(sum[persp][k][0], count[persp] * 0x00800080u), odd = __vsub2(sum[persp][k][1], count[persp] * 0x00800080u);
+            const unsigned even = __vsub2(sum[persp][k][0], count * 0x00800080u), odd = __vsub2(sum[persp][k][1], count * 0x00800080u);
             x[k][0] = __vadd2(b.x, (even & 0xFFFFu) | odd << 16);
             x[k][1] = __vadd2(b.y, even >> 16 | (odd & 0xFFFF0000u));
         }

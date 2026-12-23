@@ -194,7 +194,8 @@ def load_net_spec(path):
         else:
             full = magic == b"CSNF"
             if full:
-                threat_w = np.frombuffer(f.read(vocab * ht), dtype="<i2")  # int8 rows, two to an int16
+                # int8 rows; a lane reads units 4l..4l+3 of both halves at once, so they lie together
+                threat_w = np.frombuffer(f.read(vocab * ht), dtype="<i4").reshape(vocab, 2, ht // 8).transpose(0, 2, 1).reshape(-1).view("<i2")
             elif ht:
                 threat_w = np.frombuffer(f.read(vocab * ht * 2), dtype="<i2")
                 threat_b = np.frombuffer(f.read(ht * 2), dtype="<i2")
