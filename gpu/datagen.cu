@@ -559,6 +559,55 @@ __device__ __forceinline__ int pairwise2(unsigned a0, unsigned a1, unsigned w, i
     return dp2a_hi(p1, v1, part);                           // + (short)(v0_hi * w_hi) * v1_hi
 }
 #ifdef THREAT_HIDDEN
+// The slider unions of threat_pairwise, one direction a lane (Astra's design). They need every lane of the warp.
+__device__ __forceinline__ u64 union_warp(u64 bits) {
+    unsigned lo = __reduce_or_sync(0xffffffffu, (unsigned)bits);
+    unsigned hi = __reduce_or_sync(0xffffffffu, (unsigned)(bits >> 32));
+    return (u64)lo | ((u64)hi << 32);
+}
+
+// Each half warp works on one color. Four rook, four bishop and eight queen
+// directions partition the 16 lanes. Each direction includes the first blocker.
+__device__ __forceinline__ u64 attacks_in_lane(u64 from, u64 occ, unsigned lane) {
+    const bool reverse = (lane & 2) != 0;
+    const int d = lane & 4 ? (lane & 1 ? 9 : 7) : (lane & 1 ? 8 : 1);
+    const u64 safe = d == 8 ? ~0ULL : d == 7 ? NOT_H : NOT_A;
+    u64 rays = reverse ? __brevll(from) : from;
+    u64 open = safe & ~(reverse ? __brevll(occ) : occ);
+    rays |= open & (rays << d);
+    open &= open << d;
+    rays |= open & (rays << (2*d));
+    open &= open << (2*d);
+    rays |= open & (rays << (4*d));
+    const u64 attacks = safe & (rays << d);
+    return reverse ? __brevll(attacks) : attacks;
+}
+
+struct DirectionMasks {
+    u64 rays;
+    unsigned lane;
+
+    __device__ __forceinline__ u64 for_color(int c) const {
+        return (lane >> 4) == (unsigned)c ? rays : 0ULL;
+    }
+    __device__ __forceinline__ u64 bishops(int c) const {
+        return union_warp((lane & 12) == 4 ? for_color(c) : 0ULL);
+    }
+    __device__ __forceinline__ u64 rooks(int c) const {
+        return union_warp((lane & 12) == 0 ? for_color(c) : 0ULL);
+    }
+    __device__ __forceinline__ u64 majors(int c) const {
+        return union_warp((lane & 12) != 4 ? for_color(c) : 0ULL);
+    }
+};
+
+__device__ __forceinline__ DirectionMasks direction_masks(const Game* g, u64 occ) {
+    const unsigned lane = lane_id();
+    const int type = lane & 8 ? QUEEN : lane & 4 ? BISHOP : ROOK;
+    const u64 from = g->byColor[lane >> 4] & g->byType[type];
+    return {attacks_in_lane(from, occ, lane), lane};
+}
+
 // CSNT: compute geometric attacks on the current leaf, including the first blocker.
 // Each lane accumulates two adjacent neurons in each half for both perspectives.
 __device__ int threat_pairwise(const Game* g, const Net& net, const short* head, int part) {
@@ -569,6 +618,7 @@ __device__ int threat_pairwise(const Game* g, const Net& net, const short* head,
     const short* weights = net.outw + OUT_BUCKETS * (H + ht);
     const short* bias = weights + vocabulary * ht;
     const u64 occ = occupied(g);
+    const auto sliders = direction_masks(g, occ);
     const int orientW = flip_of(g, 0), orientB = 56 ^ flip_of(g, 1);
     u64 pawn[2], minor[2], major[2], any[2];
 #if THREAT_VOCAB == 6144
@@ -580,15 +630,10 @@ __device__ int threat_pairwise(const Game* g, const Net& net, const short* head,
         pawn[c] = c == 0 ? ((p & NOT_A) << 7) | ((p & NOT_H) << 9)
                          : ((p & NOT_A) >> 9) | ((p & NOT_H) >> 7);
         minor[c] = knight_att(pcs(g, c, KNIGHT));
-        major[c] = 0;
-        for (u64 b = pcs(g, c, BISHOP); b; b &= b - 1)
-            minor[c] |= bishop_att(lsb(b), occ);
+        minor[c] |= sliders.bishops(c);
+        major[c] = sliders.majors(c);
 #if THREAT_VOCAB == 6144
-        for (u64 b = pcs(g, c, ROOK); b; b &= b - 1)
-            major[c] |= rook_att(lsb(b), occ);
-        rook[c] = major[c];
-        for (u64 b = pcs(g, c, QUEEN); b; b &= b - 1)
-            major[c] |= rook_att(lsb(b), occ) | bishop_att(lsb(b), occ);
+        rook[c] = sliders.rooks(c);
         // Enemy pawns ahead on the same or adjacent files prevent passage.
         u64 span = pcs(g, c ^ 1, PAWN);
         if (c == 0) {
@@ -597,11 +642,6 @@ __device__ int threat_pairwise(const Game* g, const Net& net, const short* head,
             span <<= 8; span |= span << 8; span |= span << 16; span |= span << 32;
         }
         passed[c] = p & ~(span | ((span & NOT_A) >> 1) | ((span & NOT_H) << 1));
-#else
-        for (u64 b = pcs(g, c, ROOK) | pcs(g, c, QUEEN); b; b &= b - 1)
-            major[c] |= rook_att(lsb(b), occ);
-        for (u64 b = pcs(g, c, QUEEN); b; b &= b - 1)
-            major[c] |= bishop_att(lsb(b), occ);
 #endif
         any[c] = pawn[c] | minor[c] | major[c] | king_att_sq(king_sq(g, c));
     }
