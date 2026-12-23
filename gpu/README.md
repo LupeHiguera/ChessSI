@@ -157,6 +157,31 @@ The slider unions were also timed alone on the old search, by a rule fixed befor
 
 A node limit is tested once every 1,024 nodes, in the engine and in the kernel, so 5,000 nodes a move means 5,120.
 
+### net47 on the GPU (2026-12-23)
+
+The kernel also takes `CSNF` networks (full threat inputs, 60,144 int8 rows of 256, as net47). The CPU keeps the threat
+sums from move to move. The kernel lists the threats again at every evaluation: each lane takes one attacking piece,
+the lanes send their row numbers round, and each lane sums eight of the 256 units. With net47 it plays the same 200
+games as `ref.cpp` at 5,000 nodes (25,032 lines).
+
+`bench.py` on an idle 5060 Ti, 17,280 positions, 2,880 at once, 5,000 nodes, every version with the same scores:
+
+| Threat sums | Searches per second |
+| --- | --- |
+| One row at a time, inlined | 3,297 |
+| Not inlined, a lane's eight bytes together | 3,490 |
+| Both views' row numbers in one word (Astra's design) | 3,606 |
+| Two attacks in flight | **3,920** |
+| net45t, for comparison: before, and with `threat_pairwise` not inlined | 4,281 and 4,454 |
+
+Not inlining helps because the search keeps its registers. Three and four attacks in flight were slower (3,853 and
+3,795).
+
+At equal card time net47 is the better player, so it makes the training games from generation 34 on. With `sprt.py`,
+bounds [0, 10]: the first version (10,240 nodes against net45t's 13,312) gave -0.2 ± 7.2 Elo over 2,081 pairs, and the
+last (7,168 against 8,192) +16.3 ± 11.2 over 1,011 pairs, H1. In real generation at 5,000 nodes the 5060 Ti writes
+3,221 positions a second with it, against 3,440 with net45t on the kernel before.
+
 ## Matches
 
 ```
