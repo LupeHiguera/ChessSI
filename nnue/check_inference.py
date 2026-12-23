@@ -6,6 +6,7 @@ Recomputes each position's eval from the quantised file in exact integer arithme
 steps as src/nnue.cpp) and compares it with the engine's "eval" command after loading the network
 with "setoption name EvalFile". Any difference is a bug in one of the two.
 """
+import functools
 import struct
 import subprocess
 import sys
@@ -18,15 +19,18 @@ from train import QA, QB, SCALE, features
 def load(path):
     with open(path, "rb") as f:
         magic = f.read(4)
-        assert magic in (b"CSNN", b"CSNM", b"CSNK", b"CSNO", b"CSNT")
+        assert magic in (b"CSNN", b"CSNM", b"CSNK", b"CSNO", b"CSNT", b"CSNF")
         (h,) = struct.unpack("<i", f.read(4))
-        pairwise = magic in (b"CSNO", b"CSNT")
+        pairwise = magic in (b"CSNO", b"CSNT", b"CSNF")
         if magic == b"CSNK":
             (kb,) = struct.unpack("<i", f.read(4))
             ob = 1
             bmap = list(f.read(32))
         elif magic == b"CSNO":
             kb, ob = struct.unpack("<ii", f.read(8))
+            bmap = list(f.read(32))
+        elif magic == b"CSNF":
+            kb, ob, width = struct.unpack("<iii", f.read(12))
             bmap = list(f.read(32))
         elif magic == b"CSNT":
             kb, ob, ht, tvocab = struct.unpack("<iiii", f.read(16))
@@ -42,13 +46,17 @@ def load(path):
             out_w = np.frombuffer(f.read(ob * (h + ht) * 2), dtype="<i2").reshape(ob, h + ht).astype(np.int64)
             out_b = np.frombuffer(f.read(ob * 4), dtype="<i4").astype(np.int64)
             return ft_w, ft_b, (out_w, th_w, th_b, tvocab), out_b, True, bmap, True, ob
+        if magic == b"CSNF":
+            threats = np.frombuffer(f.read(60144 * width), dtype=np.int8).reshape(60144, width)
         if pairwise:
             out_w = np.frombuffer(f.read(ob * h * 2), dtype="<i2").reshape(ob, h).astype(np.int64)
             out_b = np.frombuffer(f.read(ob * 4), dtype="<i4").astype(np.int64)
+            if magic == b"CSNF":
+                out_w = {"out": out_w, "threats": threats}
         else:
             out_w = np.frombuffer(f.read(2 * h * 2), dtype="<i2").astype(np.int64)
             (out_b,) = struct.unpack("<i", f.read(4))
-    return ft_w, ft_b, out_w, out_b, magic in (b"CSNM", b"CSNK", b"CSNO"), bmap, pairwise, ob
+    return ft_w, ft_b, out_w, out_b, magic in (b"CSNM", b"CSNK", b"CSNO", b"CSNF"), bmap, pairwise, ob
 
 
 def tdiv(a, b):
@@ -176,13 +184,64 @@ def threat_features_py(board_fen, tvocab=3072):
     return fw, fb
 
 
+@functools.cache
+def full_threat_numbers():
+    """{(attacker theirs, type, target theirs, type, from, to): input}, numbered as src/nnue.cpp does, on python-chess's
+    attack tables rather than the trainer's."""
+    import chess
+    def attacks(t, theirs, sq):
+        if t == 0 and chess.square_rank(sq) in (0, 7):
+            return []
+        board = chess.Board(None)
+        board.set_piece_at(sq, chess.Piece(t + 1, not theirs))
+        return sorted(board.attacks(sq))
+    ids, total = {}, 0
+    for side in range(2):
+        for t, targets in enumerate(((0, 1, 3), (0, 1, 2, 3, 4), (0, 1, 2, 3), (0, 1, 2, 3), (0, 1, 2, 3, 4))):
+            for tside in range(2):
+                for tt in targets:
+                    for sq in range(64):
+                        for to in attacks(t, side, sq):
+                            ids[side, t, tside, tt, sq, to] = total
+                            total += 1
+    assert total == 60144
+    return ids
+
+
+def full_threats_py(board_fen):
+    """The full threat inputs of a position, for White's view and for Black's."""
+    import chess
+    board, ids, out = chess.Board(None), full_threat_numbers(), ([], [])
+    board.set_board_fen(board_fen)
+    for white, rows in ((True, out[0]), (False, out[1])):
+        flip = (0 if white else 56) ^ (7 if chess.square_file(board.king(white)) >= 4 else 0)
+        for sq, a in board.piece_map().items():
+            for to in board.attacks(sq):
+                t = board.piece_at(to)
+                if t is None:
+                    continue
+                mutual = a.piece_type == t.piece_type and (a.piece_type != chess.PAWN or a.color != t.color)
+                key = (int(a.color != white), a.piece_type - 1, int(t.color != white), t.piece_type - 1, sq ^ flip, to ^ flip)
+                if key in ids and not (mutual and sq ^ flip < to ^ flip):
+                    rows.append(ids[key])
+    return out
+
+
 def reference(net, fen):
     ft_w, ft_b, out_w, out_b, mirror, bmap, pairwise, ob_n = net
     parts = fen.split()
     w, b = features(parts[0], mirror, bmap)
     us, them = (w, b) if parts[1] == "w" else (b, w)
-    a0 = np.clip(ft_b + ft_w[us].sum(0), 0, QA)
-    a1 = np.clip(ft_b + ft_w[them].sum(0), 0, QA)
+    a0, a1 = ft_b + ft_w[us].sum(0), ft_b + ft_w[them].sum(0)
+    if isinstance(out_w, dict):
+        threats, out_w = out_w["threats"], out_w["out"]
+        half, half_t = len(ft_b) // 2, threats.shape[1] // 2
+        tw, tb = full_threats_py(parts[0])
+        for acc, rows in zip((a0, a1), (tw, tb) if parts[1] == "w" else (tb, tw)):
+            added = threats[rows].astype(np.int64).sum(0)
+            acc[:half_t] += added[:half_t]
+            acc[half:half + half_t] += added[half_t:]
+    a0, a1 = np.clip(a0, 0, QA), np.clip(a1, 0, QA)
     if isinstance(out_w, tuple):
         out_w_mat, th_w, th_b, tvocab = out_w
         half = len(ft_b) // 2

@@ -1,5 +1,9 @@
 #pragma once
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -31,8 +35,23 @@ struct CacheLineAllocator {
     CacheLineAllocator() = default;
     template <typename U>
     CacheLineAllocator(const CacheLineAllocator<U>&) {}
-    T* allocate(std::size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
-    void deallocate(T* p, std::size_t) { ::operator delete(p, std::align_val_t(64)); }
+    T* allocate(std::size_t n) {
+        void* p = ::operator new(bytes(n), alignment(n));
+#if defined(__linux__)
+        if (bytes(n) >= HugePage)
+            madvise(p, bytes(n), MADV_HUGEPAGE); // only a request: without huge pages nothing changes
+#endif
+        return static_cast<T*>(p);
+    }
+    void deallocate(T* p, std::size_t n) { ::operator delete(p, alignment(n)); }
+    // Tables of 2 MB and more fill whole huge pages: the search reads them at random, and with 4 KB pages most reads
+    // miss the TLB.
+    static constexpr std::size_t HugePage = std::size_t(2) << 20;
+    static std::size_t bytes(std::size_t n) {
+        const std::size_t b = n * sizeof(T);
+        return b < HugePage ? b : (b + HugePage - 1) / HugePage * HugePage;
+    }
+    static std::align_val_t alignment(std::size_t n) { return std::align_val_t(n * sizeof(T) < HugePage ? 64 : HugePage); }
     template <typename U>
     bool operator==(const CacheLineAllocator<U>&) const { return true; }
 };

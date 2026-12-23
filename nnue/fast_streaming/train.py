@@ -52,6 +52,9 @@ SCALE = 400
 QA, QB = 255, 64
 PIECES = {"P": 0, "N": 1, "B": 2, "R": 3, "Q": 4, "K": 5}
 PAD = 768
+THREAT_INPUTS = 60144  # full threat inputs (CSNF), as in src/nnue.cpp
+MAX_THREATS = 96  # kept per perspective in training; the engine has no limit
+THREAT_CLIP = 127 / 255  # threat rows are exported as int8 at scale QA
 
 
 # Horizontally-mirrored king-bucket layouts, indexed by mirrored king square (rank * 4 + file_0..3).
@@ -492,7 +495,7 @@ def screlu_kernels():
 
 
 @functools.cache
-def fast_nnue_kernels():
+def fast_nnue_module():
     """Optimized CUDA kernels for CSNK/CSNO training:
       - decode_views_kernel: 1-kernel bitboard decode + horizontal mirror + king bucket + output bucket
         (replaces ~25 PyTorch kernels including torch.sort and cumsum).
@@ -515,6 +518,16 @@ def fast_nnue_kernels():
         float x;
         asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(h));
         return x;
+    }
+    __device__ __forceinline__ float4 unpack4_f16(uint2 p) {
+        return make_float4(f16_to_f32((unsigned short)(p.x & 0xFFFFu)), f16_to_f32((unsigned short)(p.x >> 16)),
+                           f16_to_f32((unsigned short)(p.y & 0xFFFFu)), f16_to_f32((unsigned short)(p.y >> 16)));
+    }
+    // Four gradient sums in one instruction (each float is atomic by itself), about 1.4 times the speed of four
+    // atomicAdd calls in the backward pass. p must be 16-byte aligned global memory.
+    __device__ __forceinline__ void atomic_add4(float* p, float a, float b, float c, float d) {
+        if (a != 0.0f || b != 0.0f || c != 0.0f || d != 0.0f)
+            asm volatile("red.global.add.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(p), "f"(a), "f"(b), "f"(c), "f"(d) : "memory");
     }
     __device__ __forceinline__ uint2 pack4_f16(float a, float b, float c, float d) {
         unsigned short h0 = f32_to_f16(fminf(fmaxf(a, -2.0f), 2.0f));
@@ -689,10 +702,7 @@ def fast_nnue_kernels():
                 int idx = rf[i];
                 if (idx < 0) break;
                 float* gw = grad_weight + (size_t)idx * H + h;
-                if (g0 != 0.0f) atomicAdd(gw + 0, g0);
-                if (g1 != 0.0f) atomicAdd(gw + 1, g1);
-                if (g2 != 0.0f) atomicAdd(gw + 2, g2);
-                if (g3 != 0.0f) atomicAdd(gw + 3, g3);
+                atomic_add4(gw, g0, g1, g2, g3);
             }
         }
         if (gb0 != 0.0f) atomicAdd(grad_bias + h + 0, gb0);
@@ -703,7 +713,7 @@ def fast_nnue_kernels():
 
     __global__ void sparse_ft_pw_fwd_v2(
         const int* __restrict__ feats,
-        const float4* __restrict__ weight4,
+        const uint2* __restrict__ weight4,
         const float4* __restrict__ bias4,
         uint2* __restrict__ pre_out,
         float4* __restrict__ act_out,
@@ -727,9 +737,9 @@ def fast_nnue_kernels():
             for (int i = 0; i < 32; ++i) {
                 int idx = rf[i];
                 if (idx < 0) break;
-                const float4* wrow = weight4 + (size_t)idx * H4;
-                float4 w0 = wrow[h4];
-                float4 w1 = wrow[h4 + halfH4];
+                const uint2* wrow = weight4 + (size_t)idx * H4;
+                float4 w0 = unpack4_f16(wrow[h4]);
+                float4 w1 = unpack4_f16(wrow[h4 + halfH4]);
                 a0.x += w0.x; a0.y += w0.y; a0.z += w0.z; a0.w += w0.w;
                 a1.x += w1.x; a1.y += w1.y; a1.z += w1.z; a1.w += w1.w;
             }
@@ -798,14 +808,8 @@ def fast_nnue_kernels():
                 int idx = rf[i];
                 if (idx < 0) break;
                 float* gw = grad_weight + (size_t)idx * H + h;
-                if (g00 != 0.0f) atomicAdd(gw + 0, g00);
-                if (g01 != 0.0f) atomicAdd(gw + 1, g01);
-                if (g02 != 0.0f) atomicAdd(gw + 2, g02);
-                if (g03 != 0.0f) atomicAdd(gw + 3, g03);
-                if (g10 != 0.0f) atomicAdd(gw + halfH + 0, g10);
-                if (g11 != 0.0f) atomicAdd(gw + halfH + 1, g11);
-                if (g12 != 0.0f) atomicAdd(gw + halfH + 2, g12);
-                if (g13 != 0.0f) atomicAdd(gw + halfH + 3, g13);
+                atomic_add4(gw, g00, g01, g02, g03);
+                atomic_add4(gw + halfH, g10, g11, g12, g13);
             }
         }
         if (gb00 != 0.0f) atomicAdd(grad_bias + h + 0, gb00);
@@ -973,9 +977,201 @@ def fast_nnue_kernels():
         }
     }
 
+    // Full threat inputs (CSNF), numbered as src/nnue.cpp numbers them. `edge` and `base` are threat_tables().
+    __global__ void decode_full_threats(
+        const unsigned long long* __restrict__ occ_arr,
+        const unsigned char* __restrict__ pcs_arr,
+        const unsigned char* __restrict__ white_arr,
+        const unsigned short* __restrict__ edge,
+        const int* __restrict__ base,
+        int* __restrict__ out,
+        int N
+    ) {
+        int row = blockIdx.x * blockDim.x + threadIdx.x;
+        if (row >= N) return;
+        const unsigned long long occ = occ_arr[row];
+        const unsigned char* pr = pcs_arr + (size_t)row * 16;
+        unsigned char pc_on[64];
+        int king[2] = {0, 0}, cnt = 0;
+        for (unsigned long long b = occ; b && cnt < 32; b &= b - 1, ++cnt) {
+            int sq = __ffsll(b) - 1;
+            unsigned char byte = pr[cnt >> 1];
+            unsigned char pc = (cnt & 1) ? (byte >> 4) : (byte & 15);
+            pc_on[sq] = pc;
+            if (pc % 6 == 5) king[pc / 6] = sq;
+        }
+        const int orient[2] = {(king[0] & 4) ? 7 : 0, 56 ^ ((king[1] & 4) ? 7 : 0)};
+        int* dst[2];
+        dst[white_arr[row] ? 0 : 1] = out + (size_t)row * MAXT;
+        dst[white_arr[row] ? 1 : 0] = out + (size_t)(row + N) * MAXT;
+        int n[2] = {0, 0};
+        const unsigned long long notA = 0xfefefefefefefefeULL, notH = 0x7f7f7f7f7f7f7f7fULL;
+        for (unsigned long long b = occ; b; b &= b - 1) {
+            const int from = __ffsll(b) - 1, pc = pc_on[from], at = pc % 6, ac = pc / 6;
+            const unsigned long long bit = 1ULL << from;
+            unsigned long long a = 0;
+            if (at == 0) a = ac == 0 ? ((bit & notA) << 7) | ((bit & notH) << 9) : ((bit & notA) >> 9) | ((bit & notH) >> 7);
+            if (at == 1) a = d_knight_att(from);
+            if (at == 2 || at == 4) a |= d_ray_att(from, occ, 1, 1) | d_ray_att(from, occ, -1, 1) | d_ray_att(from, occ, 1, -1) | d_ray_att(from, occ, -1, -1);
+            if (at == 3 || at == 4) a |= d_ray_att(from, occ, 1, 0) | d_ray_att(from, occ, -1, 0) | d_ray_att(from, occ, 0, 1) | d_ray_att(from, occ, 0, -1);
+            for (a &= occ; a; a &= a - 1) {
+                const int to = __ffsll(a) - 1, tt = pc_on[to] % 6, tc = pc_on[to] / 6;
+                for (int p = 0; p < 2; ++p) {
+                    const int side = ac != p, tside = tc != p, f = from ^ orient[p], t = to ^ orient[p];
+                    const int start = base[((side * 6 + at) * 2 + tside) * 6 + tt];
+                    if (start < 0 || (at == tt && (at != 0 || side != tside) && f < t) || n[p] >= MAXT) continue;
+                    dst[p][n[p]++] = start + edge[((at == 0 && side ? 6 : at) * 64 + f) * 64 + t];
+                }
+            }
+        }
+        for (int p = 0; p < 2; ++p)
+            for (int i = n[p]; i < MAXT; ++i) dst[p][i] = -1;
+    }
+
+    __global__ void threat_pw_fwd(
+        const int* __restrict__ feats,
+        const uint2* __restrict__ weight4,
+        const float4* __restrict__ bias4,
+        uint2* __restrict__ pre_out,
+        float4* __restrict__ act_out,
+        const int* __restrict__ tfeats, const uint2* __restrict__ tweight4,
+        int N, int H4, int T4
+    ) {
+        __shared__ int s_feat[4 * 32];
+        __shared__ int s_thr[4 * MAXT];
+        int row0 = blockIdx.x * 4;
+        int rows = min(4, N - row0);
+        int tid = threadIdx.x;
+        int halfH4 = H4 >> 1;
+        int h4 = blockIdx.y * blockDim.x + tid;
+        if (tid < rows * 32) s_feat[tid] = feats[(size_t)row0 * 32 + tid];
+        for (int i = tid; i < rows * MAXT; i += blockDim.x) s_thr[i] = tfeats[(size_t)row0 * MAXT + i];
+        __syncthreads();
+        if (h4 >= halfH4) return;
+        float4 b0 = bias4[h4];
+        float4 b1 = bias4[h4 + halfH4];
+        for (int r = 0; r < rows; ++r) {
+            float4 a0 = b0, a1 = b1;
+            const int* rf = s_feat + r * 32;
+            #pragma unroll 4
+            for (int i = 0; i < 32; ++i) {
+                int idx = rf[i];
+                if (idx < 0) break;
+                const uint2* wrow = weight4 + (size_t)idx * H4;
+                float4 w0 = unpack4_f16(wrow[h4]);
+                float4 w1 = unpack4_f16(wrow[h4 + halfH4]);
+                a0.x += w0.x; a0.y += w0.y; a0.z += w0.z; a0.w += w0.w;
+                a1.x += w1.x; a1.y += w1.y; a1.z += w1.z; a1.w += w1.w;
+            }
+            for (int i = 0; i < MAXT && h4 < (T4 >> 1); ++i) {
+                int idx = s_thr[r * MAXT + i];
+                if (idx < 0) break;
+                const uint2* wrow = tweight4 + (size_t)idx * T4;
+                float4 w0 = unpack4_f16(wrow[h4]);
+                float4 w1 = unpack4_f16(wrow[h4 + (T4 >> 1)]);
+                a0.x += w0.x; a0.y += w0.y; a0.z += w0.z; a0.w += w0.w;
+                a1.x += w1.x; a1.y += w1.y; a1.z += w1.z; a1.w += w1.w;
+            }
+            size_t prow = (size_t)(row0 + r) * H4;
+            pre_out[prow + h4]          = pack4_f16(a0.x, a0.y, a0.z, a0.w);
+            pre_out[prow + h4 + halfH4] = pack4_f16(a1.x, a1.y, a1.z, a1.w);
+            float c0x = fminf(fmaxf(a0.x, 0.0f), 1.0f), c1x = fminf(fmaxf(a1.x, 0.0f), 1.0f);
+            float c0y = fminf(fmaxf(a0.y, 0.0f), 1.0f), c1y = fminf(fmaxf(a1.y, 0.0f), 1.0f);
+            float c0z = fminf(fmaxf(a0.z, 0.0f), 1.0f), c1z = fminf(fmaxf(a1.z, 0.0f), 1.0f);
+            float c0w = fminf(fmaxf(a0.w, 0.0f), 1.0f), c1w = fminf(fmaxf(a1.w, 0.0f), 1.0f);
+            act_out[(size_t)(row0 + r) * halfH4 + h4] = make_float4(c0x * c1x, c0y * c1y, c0z * c1z, c0w * c1w);
+        }
+    }
+
+    __global__ void threat_pw_bwd(
+        const int* __restrict__ feats,
+        const uint2* __restrict__ pre_out,
+        const float4* __restrict__ grad_act,
+        float* __restrict__ grad_weight,
+        float* __restrict__ grad_bias,
+        const int* __restrict__ tfeats, float* __restrict__ grad_tweight,
+        int N, int H, int T
+    ) {
+        __shared__ int s_feat[16 * 32];
+        __shared__ int s_thr[16 * MAXT];
+        int row0 = blockIdx.x * 16;
+        int rows = min(16, N - row0);
+        int tid = threadIdx.x;
+        int halfH = H >> 1;
+        int H4 = H >> 2;
+        int halfH4 = halfH >> 2;
+        int h4 = blockIdx.y * blockDim.x + tid;
+        for (int i = tid; i < rows * 32; i += blockDim.x)
+            s_feat[i] = feats[(size_t)row0 * 32 + i];
+        for (int i = tid; i < rows * MAXT; i += blockDim.x)
+            s_thr[i] = tfeats[(size_t)row0 * MAXT + i];
+        __syncthreads();
+        if (h4 >= halfH4) return;
+        int h = h4 << 2;
+        float gb00 = 0.0f, gb01 = 0.0f, gb02 = 0.0f, gb03 = 0.0f;
+        float gb10 = 0.0f, gb11 = 0.0f, gb12 = 0.0f, gb13 = 0.0f;
+        for (int r = 0; r < rows; ++r) {
+            size_t prow = (size_t)(row0 + r) * H4;
+            uint2 p0 = pre_out[prow + h4];
+            uint2 p1 = pre_out[prow + h4 + halfH4];
+            float a00 = f16_to_f32((unsigned short)(p0.x & 0xFFFFu));
+            float a01 = f16_to_f32((unsigned short)(p0.x >> 16));
+            float a02 = f16_to_f32((unsigned short)(p0.y & 0xFFFFu));
+            float a03 = f16_to_f32((unsigned short)(p0.y >> 16));
+            float a10 = f16_to_f32((unsigned short)(p1.x & 0xFFFFu));
+            float a11 = f16_to_f32((unsigned short)(p1.x >> 16));
+            float a12 = f16_to_f32((unsigned short)(p1.y & 0xFFFFu));
+            float a13 = f16_to_f32((unsigned short)(p1.y >> 16));
+            float4 ga = grad_act[(size_t)(row0 + r) * halfH4 + h4];
+            float g00 = (a00 > 0.0f && a00 < 1.0f) ? (ga.x * fminf(fmaxf(a10, 0.0f), 1.0f)) : 0.0f;
+            float g01 = (a01 > 0.0f && a01 < 1.0f) ? (ga.y * fminf(fmaxf(a11, 0.0f), 1.0f)) : 0.0f;
+            float g02 = (a02 > 0.0f && a02 < 1.0f) ? (ga.z * fminf(fmaxf(a12, 0.0f), 1.0f)) : 0.0f;
+            float g03 = (a03 > 0.0f && a03 < 1.0f) ? (ga.w * fminf(fmaxf(a13, 0.0f), 1.0f)) : 0.0f;
+            float g10 = (a10 > 0.0f && a10 < 1.0f) ? (ga.x * fminf(fmaxf(a00, 0.0f), 1.0f)) : 0.0f;
+            float g11 = (a11 > 0.0f && a11 < 1.0f) ? (ga.y * fminf(fmaxf(a01, 0.0f), 1.0f)) : 0.0f;
+            float g12 = (a12 > 0.0f && a12 < 1.0f) ? (ga.z * fminf(fmaxf(a02, 0.0f), 1.0f)) : 0.0f;
+            float g13 = (a13 > 0.0f && a13 < 1.0f) ? (ga.w * fminf(fmaxf(a03, 0.0f), 1.0f)) : 0.0f;
+            if (g00 == 0.0f && g01 == 0.0f && g02 == 0.0f && g03 == 0.0f &&
+                g10 == 0.0f && g11 == 0.0f && g12 == 0.0f && g13 == 0.0f) continue;
+            gb00 += g00; gb01 += g01; gb02 += g02; gb03 += g03;
+            gb10 += g10; gb11 += g11; gb12 += g12; gb13 += g13;
+            const int* rf = s_feat + r * 32;
+            #pragma unroll 4
+            for (int i = 0; i < 32; ++i) {
+                int idx = rf[i];
+                if (idx < 0) break;
+                float* gw = grad_weight + (size_t)idx * H + h;
+                atomic_add4(gw, g00, g01, g02, g03);
+                atomic_add4(gw + halfH, g10, g11, g12, g13);
+            }
+            for (int i = 0; i < MAXT && h < (T >> 1); ++i) {
+                int idx = s_thr[r * MAXT + i];
+                if (idx < 0) break;
+                float* gw = grad_tweight + (size_t)idx * T + h;
+                atomic_add4(gw, g00, g01, g02, g03);
+                atomic_add4(gw + (T >> 1), g10, g11, g12, g13);
+            }
+        }
+        if (gb00 != 0.0f) atomicAdd(grad_bias + h + 0, gb00);
+        if (gb01 != 0.0f) atomicAdd(grad_bias + h + 1, gb01);
+        if (gb02 != 0.0f) atomicAdd(grad_bias + h + 2, gb02);
+        if (gb03 != 0.0f) atomicAdd(grad_bias + h + 3, gb03);
+        if (gb10 != 0.0f) atomicAdd(grad_bias + h + halfH + 0, gb10);
+        if (gb11 != 0.0f) atomicAdd(grad_bias + h + halfH + 1, gb11);
+        if (gb12 != 0.0f) atomicAdd(grad_bias + h + halfH + 2, gb12);
+        if (gb13 != 0.0f) atomicAdd(grad_bias + h + halfH + 3, gb13);
+    }
+
     }
     """
-    mod = cupy.RawModule(code=code)
+    mod = cupy.RawModule(code=f"#define MAXT {MAX_THREATS}\n" + code)
+    return mod
+
+
+@functools.cache
+def fast_nnue_kernels():
+    import cupy
+    mod = fast_nnue_module()
     return (
         cupy.asarray,
         mod.get_function("decode_views_kernel"),
@@ -986,6 +1182,64 @@ def fast_nnue_kernels():
         mod.get_function("sparse_ft_pw_bwd_v2"),
         mod.get_function("decode_threats_kernel"),
     )
+
+
+@functools.cache
+def full_threat_kernels():
+    """decode, forward and backward for --threat-inputs, from the same module as fast_nnue_kernels()."""
+    mod = fast_nnue_module()
+    return tuple(mod.get_function(n) for n in ("decode_full_threats", "threat_pw_fwd", "threat_pw_bwd"))
+
+
+def threat_tables():
+    """(edge [7, 64, 64], base [2, 6, 2, 6], total): the numbering of src/nnue.cpp's ThreatIndex. Type 6 is the
+    opponent's pawn; base is -1 where the attacker's type does not count that target."""
+    def attacks(t, sq):
+        f, r = sq & 7, sq >> 3
+        steps = {0: [(-1, 1), (1, 1)], 6: [(-1, -1), (1, -1)],
+                 1: [(a, b) for a in (-2, -1, 1, 2) for b in (-2, -1, 1, 2) if abs(a) != abs(b)]}
+        if t in steps:
+            if t in (0, 6) and r in (0, 7):
+                return []
+            return sorted((r + b) * 8 + f + a for a, b in steps[t] if 0 <= f + a < 8 and 0 <= r + b < 8)
+        diagonal = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+        straight = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+        rays = {2: diagonal, 3: straight, 4: diagonal + straight}[t]
+        return sorted((r + k * b) * 8 + f + k * a for a, b in rays for k in range(1, 8)
+                      if 0 <= f + k * a < 8 and 0 <= r + k * b < 8)
+    edge, counts = np.zeros((7, 64, 64), np.uint16), [0] * 7
+    for t in (0, 1, 2, 3, 4, 6):
+        for sq in range(64):
+            for to in attacks(t, sq):
+                edge[t, sq, to] = counts[t]
+                counts[t] += 1
+    targets = {0: (0, 1, 3), 1: (0, 1, 2, 3, 4), 2: (0, 1, 2, 3), 3: (0, 1, 2, 3), 4: (0, 1, 2, 3, 4), 5: ()}
+    base, total = np.full((2, 6, 2, 6), -1, np.int32), 0
+    for side in range(2):
+        for t in range(6):
+            for tside in range(2):
+                for tt in targets[t]:
+                    base[side, t, tside, tt] = total
+                    total += counts[t]
+    return edge, base, total
+
+
+@functools.cache
+def threat_tables_cuda(device):
+    edge, base, total = threat_tables()
+    assert total == THREAT_INPUTS
+    return torch.from_numpy(edge.view(np.int16)).to(device), torch.from_numpy(base).to(device)
+
+
+def decode_full_threats_cuda(occ, pcs, white):
+    """The full threat inputs of N positions, [2 * N, MAX_THREATS] int32: the side to move's view, then the other's."""
+    view, decode_fn = fast_nnue_kernels()[0], full_threat_kernels()[0]
+    n = occ.shape[0]
+    edge, base = threat_tables_cuda(occ.device)
+    out = torch.empty((2 * n, MAX_THREATS), dtype=torch.int32, device=occ.device)
+    decode_fn(((n + 255) // 256,), (256,), (view(occ.contiguous()), view(pcs.contiguous()), view(white.contiguous()),
+                                            view(edge), view(base), view(out), n))
+    return out
 
 
 def decode_views_cuda(occ, pcs, white, bucket_lut_i32, mirror, out_buckets):
@@ -1073,7 +1327,7 @@ class SparseFTPairwise(torch.autograd.Function):
         pre = torch.empty((N, H), dtype=torch.float16, device=weight.device)
         act = torch.empty((N, halfH), dtype=weight.dtype, device=weight.device)
         grid = ((N + 3) // 4, (halfH4 + 255) // 256)
-        fwd(grid, (256,), (view(feats.contiguous()), view(weight.detach().contiguous()),
+        fwd(grid, (256,), (view(feats.contiguous()), view(weight.detach().half().contiguous()),
                            view(bias.detach().contiguous()), view(pre), view(act), N, H4, halfH4, 0))
         ctx.save_for_backward(feats, pre)
         ctx.weight_shape = weight.shape
@@ -1112,7 +1366,7 @@ class SharedPairwiseFT(torch.autograd.Function):
             half4 = width // 8
             saved = torch.empty((rows, width), dtype=torch.float16, device=weight.device)
             forward(((rows + 3) // 4, (half4 + 255) // 256), (256,),
-                    (view(ids.contiguous()), view(weight.detach().contiguous()),
+                    (view(ids.contiguous()), view(weight.detach().half().contiguous()),
                      view(bias.detach().contiguous()), view(saved), view(hidden),
                      rows, width // 4, pitch4, start4))
             pre.append(saved)
@@ -1143,6 +1397,36 @@ class SharedPairwiseFT(torch.autograd.Function):
         return tuple(results)
 
 
+class ThreatPairwiseFT(torch.autograd.Function):
+    """The pairwise first layer with threat inputs: rows of threat_weight [THREAT_INPUTS, T] are added to units
+    [0, T / 2) and [H / 2, H / 2 + T / 2) before the clamp."""
+    @staticmethod
+    def forward(ctx, ids, weight, bias, threat_ids, threat_weight):
+        view, fwd = fast_nnue_kernels()[0], full_threat_kernels()[1]
+        n, h, t = ids.shape[0], weight.shape[1], threat_weight.shape[1]
+        assert h % 8 == 0 and t % 8 == 0 and t <= h
+        pre = torch.empty((n, h), dtype=torch.float16, device=weight.device)
+        act = torch.empty((n, h // 2), dtype=weight.dtype, device=weight.device)
+        fwd(((n + 3) // 4, (h // 8 + 255) // 256), (256,),
+            (view(ids.contiguous()), view(weight.detach().half().contiguous()), view(bias.detach().contiguous()), view(pre),
+             view(act), view(threat_ids), view(threat_weight.detach().half().contiguous()), n, h // 4, t // 4))
+        ctx.save_for_backward(ids, pre, threat_ids)
+        ctx.shapes = weight.shape, threat_weight.shape
+        return act
+
+    @staticmethod
+    def backward(ctx, grad_act):
+        view, bwd = fast_nnue_kernels()[0], full_threat_kernels()[2]
+        ids, pre, threat_ids = ctx.saved_tensors
+        (rows, h), (threat_rows, t) = ctx.shapes
+        n = ids.shape[0]
+        gw, gb, gt = grad_act.new_zeros((rows, h)), grad_act.new_zeros((h,)), grad_act.new_zeros((threat_rows, t))
+        bwd(((n + 15) // 16, (h // 8 + 255) // 256), (256,),
+            (view(ids.contiguous()), view(pre), view(grad_act.detach().contiguous()), view(gw), view(gb),
+             view(threat_ids), view(gt), n, h, t))
+        return None, gw, gb, None, gt
+
+
 class SCReLU(torch.autograd.Function):
     """clamp(a, 0, 1) ** 2 with the gradient PyTorch gives that expression, as one CUDA kernel each way.
     The hidden layer of a batch is 200 MB at 1536 units and these operations cost what it costs to move
@@ -1168,7 +1452,8 @@ class SCReLU(torch.autograd.Function):
 
 class Net(torch.nn.Module):
     def __init__(self, hidden, aux=False, policy=False, teacher=False, dense=True,
-                 king_buckets=0, pairwise=False, out_buckets=1, mlp=False, threat_hidden=0, threat_vocab=3072):
+                 king_buckets=0, pairwise=False, out_buckets=1, mlp=False, threat_hidden=0, threat_vocab=3072,
+                 threat_inputs=0):
         super().__init__()
         self.dense = dense
         self.king_buckets = king_buckets
@@ -1204,6 +1489,11 @@ class Net(torch.nn.Module):
         else:
             self.threat_ft = None
             self.threat_bias = None
+        self.full_threats = None
+        if threat_inputs > 0:
+            assert king_buckets > 0 and pairwise and not mlp and threat_hidden == 0, \
+                "--threat-inputs requires --king-buckets --pairwise, without --mlp or --threat-hidden"
+            self.full_threats = torch.nn.Parameter(torch.zeros(THREAT_INPUTS, threat_inputs))
         if mlp:
             assert king_buckets > 0 and pairwise, "--mlp requires --king-buckets and --pairwise"
             self.out = None
@@ -1273,6 +1563,9 @@ class Net(torch.nn.Module):
     def forward_packed(self, feats_2n, ob=None, threat_feats_2n=None):
         n = feats_2n.shape[0] // 2
         tot = (self.bucket_ft + self.base_ft.unsqueeze(0)).view(self.king_buckets * PAD, -1)
+        if self.full_threats is not None:
+            hidden = ThreatPairwiseFT.apply(feats_2n, tot, self.ft_bias, threat_feats_2n, self.full_threats)
+            return self._heads(hidden.view(2, n, -1), ob)
         if self.pairwise and self.threat_hidden > 0:
             hidden = SharedPairwiseFT.apply(feats_2n, tot, self.ft_bias,
                                             threat_feats_2n, self.threat_ft, self.threat_bias)
@@ -1327,6 +1620,8 @@ class Net(torch.nn.Module):
                 self.ft.weight.clamp_(-1.98, 1.98)
             if self.threat_ft is not None:
                 self.threat_ft.clamp_(-1.98, 1.98)
+            if self.full_threats is not None:
+                self.full_threats.clamp_(-THREAT_CLIP, THREAT_CLIP)
             (self.l1_w if self.mlp else self.out.weight).clamp_(-1.98, 1.98)
 
 
@@ -1379,11 +1674,16 @@ def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, o
         out_w = torch.round(net.out.weight * QB).to(torch.int16).cpu().numpy()  # [out_buckets, hidden]
         out_b = torch.round(net.out.bias * (QA * QB)).to(torch.int32).cpu().numpy()  # [out_buckets]
         with open(path, "wb") as f:
-            f.write(b"CSNO")
+            threats = net.full_threats
+            f.write(b"CSNO" if threats is None else b"CSNF")
             f.write(struct.pack("<iii", hidden, king_buckets, out_buckets))
+            if threats is not None:
+                f.write(struct.pack("<i", threats.shape[1]))
             f.write(bytes(bucket_map))
             f.write(ft_w.astype("<i2").tobytes())
             f.write(ft_b.astype("<i2").tobytes())
+            if threats is not None:
+                f.write(torch.round(threats * QA).to(torch.int8).cpu().numpy().tobytes())
             f.write(out_w.astype("<i2").tobytes())
             f.write(out_b.astype("<i4").tobytes())
         return
@@ -1482,7 +1782,8 @@ def train_streaming(args):
     bucket_lut_i32 = torch.tensor(bucket_map, dtype=torch.int32, device=dev) if bucket_map is not None else None
     need_t = (args.teacher_col_weight > 0 or args.teacher_blend > 0)
     net = Net(args.hidden, aux=args.aux_weight > 0, teacher=args.teacher_col_weight > 0, dense=args.ft == "dense",
-              king_buckets=args.king_buckets, pairwise=args.pairwise, out_buckets=args.out_buckets, mlp=args.mlp, threat_hidden=args.threat_hidden, threat_vocab=args.threat_vocab).to(dev)
+              king_buckets=args.king_buckets, pairwise=args.pairwise, out_buckets=args.out_buckets, mlp=args.mlp, threat_hidden=args.threat_hidden, threat_vocab=args.threat_vocab,
+              threat_inputs=args.threat_inputs).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, fused=(args.king_buckets > 0))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     first_epoch = 1
@@ -1550,6 +1851,8 @@ def train_streaming(args):
         if args.king_buckets > 0:
             feats_2n, ob = decode_views_cuda(occ, pcs, w, bucket_lut_i32, args.mirror, args.out_buckets)
             t_feats_2n = decode_threats_cuda(occ, pcs, w, args.threat_vocab) if args.threat_hidden > 0 else None
+            if args.threat_inputs > 0:
+                t_feats_2n = decode_full_threats_cuda(occ, pcs, w)
             main, aux, _, t_out = net.forward_packed(feats_2n, ob, t_feats_2n)
         else:
             fw = decode(occ, pcs)
@@ -1730,6 +2033,8 @@ def main():
     ap.add_argument("--mlp", action="store_true", help="CSNL multi-layer head: pairwise uint8 -> L1(16) -> L2(32) -> 1 + skip")
     ap.add_argument("--threat-hidden", type=int, default=0, help="CSNT decoupled leaf-only attack/threat stream width (e.g. 128)")
     ap.add_argument("--threat-vocab", type=int, default=3072, help="CSNT threat vocab: 3072 (v1, 4ch) or 6144 (v2, 8ch)")
+    ap.add_argument("--threat-inputs", type=int, default=0,
+                    help="with --shards: full threat inputs feeding this many of the --hidden units (exports CSNF)")
     ap.add_argument("--out-buckets", type=int, default=1, choices=(1, 4, 8),
                     help="material output buckets (with --pairwise, exports CSNO)")
     ap.add_argument("--init-pt", default=None,
