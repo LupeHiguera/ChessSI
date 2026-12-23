@@ -54,6 +54,9 @@ PIECES = {"P": 0, "N": 1, "B": 2, "R": 3, "Q": 4, "K": 5}
 PAD = 768
 THREAT_INPUTS = 60144  # full threat inputs (CSNF), as in src/nnue.cpp
 MAX_THREATS = 96  # kept per perspective in training; the engine has no limit
+BWD_ROWS, BWD_LANES = 64, 16  # rows (at most 64) and groups of 4 unit pairs a block of threat_net_bwd takes
+# It runs 256 threads a block: at 512 its 72 registers a thread let one block fit on a processor, and it takes 1.5 times as long.
+OUT_BUCKETS = 8  # of a --threat-inputs network
 THREAT_CLIP = 127 / 255  # threat rows are exported as int8 at scale QA
 
 
@@ -529,6 +532,7 @@ def fast_nnue_module():
         if (a != 0.0f || b != 0.0f || c != 0.0f || d != 0.0f)
             asm volatile("red.global.add.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(p), "f"(a), "f"(b), "f"(c), "f"(d) : "memory");
     }
+    __device__ __forceinline__ float clamp01(float x) { return fminf(fmaxf(x, 0.0f), 1.0f); }
     __device__ __forceinline__ uint2 pack4_f16(float a, float b, float c, float d) {
         unsigned short h0 = f32_to_f16(fminf(fmaxf(a, -2.0f), 2.0f));
         unsigned short h1 = f32_to_f16(fminf(fmaxf(b, -2.0f), 2.0f));
@@ -1028,143 +1032,283 @@ def fast_nnue_module():
             for (int i = n[p]; i < MAXT; ++i) dst[p][i] = -1;
     }
 
-    __global__ void threat_pw_fwd(
-        const int* __restrict__ feats,
-        const uint2* __restrict__ weight4,
-        const float4* __restrict__ bias4,
-        uint2* __restrict__ pre_out,
-        float4* __restrict__ act_out,
-        const int* __restrict__ tfeats, const uint2* __restrict__ tweight4,
-        int N, int H4, int T4
+    // Rows with the same king bucket (they share weight rows), then the same side and output bucket, get the same key.
+    __global__ void row_keys(const int* __restrict__ feats, const long long* __restrict__ bucket, unsigned char* __restrict__ key, int N) {
+        const int row = blockIdx.x * blockDim.x + threadIdx.x;
+        if (row >= N) return;
+        const bool other = row >= N / 2;
+        key[row] = feats[(size_t)row * 32] / 768 * 16 + (other ? OUTB : 0) + (int)bucket[other ? row - N / 2 : row];
+    }
+
+    // First layer, pairwise product and heads of a --threat-inputs network. A row is one side's view of a position (the
+    // side to move's in the first half); only its output bucket's weights are used, so the hidden layer is never stored:
+    // `part` gets each view's share of each head, and `pre_out` what the backward pass needs.
+    __global__ void threat_net_fwd(
+        const long long* __restrict__ order, const int* __restrict__ feats, const int* __restrict__ tfeats, const unsigned char* __restrict__ key,
+        const uint2* __restrict__ weight4, const uint2* __restrict__ tweight4, const float4* __restrict__ bias4, const float4* __restrict__ head4,
+        uint2* __restrict__ pre_out, float* __restrict__ part,
+        int N, int H4, int T4, int heads
     ) {
-        __shared__ int s_feat[4 * 32];
-        __shared__ int s_thr[4 * MAXT];
-        int row0 = blockIdx.x * 4;
-        int rows = min(4, N - row0);
-        int tid = threadIdx.x;
-        int halfH4 = H4 >> 1;
-        int h4 = blockIdx.y * blockDim.x + tid;
-        if (tid < rows * 32) s_feat[tid] = feats[(size_t)row0 * 32 + tid];
-        for (int i = tid; i < rows * MAXT; i += blockDim.x) s_thr[i] = tfeats[(size_t)row0 * MAXT + i];
+        __shared__ int s_feat[32], s_thr[MAXT];
+        const int tid = threadIdx.x, halfH4 = H4 >> 1, halfT4 = T4 >> 1, h4 = blockIdx.y * 128 + tid, k = key[blockIdx.x];
+        const size_t row = order[blockIdx.x];
+        if (tid < 32) s_feat[tid] = feats[row * 32 + tid];
+        for (int i = tid; i < MAXT; i += 128) s_thr[i] = tfeats[row * MAXT + i];
         __syncthreads();
-        if (h4 >= halfH4) return;
-        float4 b0 = bias4[h4];
-        float4 b1 = bias4[h4 + halfH4];
-        for (int r = 0; r < rows; ++r) {
-            float4 a0 = b0, a1 = b1;
-            const int* rf = s_feat + r * 32;
-            #pragma unroll 4
-            for (int i = 0; i < 32; ++i) {
-                int idx = rf[i];
-                if (idx < 0) break;
-                const uint2* wrow = weight4 + (size_t)idx * H4;
-                float4 w0 = unpack4_f16(wrow[h4]);
-                float4 w1 = unpack4_f16(wrow[h4 + halfH4]);
-                a0.x += w0.x; a0.y += w0.y; a0.z += w0.z; a0.w += w0.w;
-                a1.x += w1.x; a1.y += w1.y; a1.z += w1.z; a1.w += w1.w;
-            }
-            for (int i = 0; i < MAXT && h4 < (T4 >> 1); ++i) {
-                int idx = s_thr[r * MAXT + i];
-                if (idx < 0) break;
-                const uint2* wrow = tweight4 + (size_t)idx * T4;
-                float4 w0 = unpack4_f16(wrow[h4]);
-                float4 w1 = unpack4_f16(wrow[h4 + (T4 >> 1)]);
-                a0.x += w0.x; a0.y += w0.y; a0.z += w0.z; a0.w += w0.w;
-                a1.x += w1.x; a1.y += w1.y; a1.z += w1.z; a1.w += w1.w;
-            }
-            size_t prow = (size_t)(row0 + r) * H4;
-            pre_out[prow + h4]          = pack4_f16(a0.x, a0.y, a0.z, a0.w);
-            pre_out[prow + h4 + halfH4] = pack4_f16(a1.x, a1.y, a1.z, a1.w);
-            float c0x = fminf(fmaxf(a0.x, 0.0f), 1.0f), c1x = fminf(fmaxf(a1.x, 0.0f), 1.0f);
-            float c0y = fminf(fmaxf(a0.y, 0.0f), 1.0f), c1y = fminf(fmaxf(a1.y, 0.0f), 1.0f);
-            float c0z = fminf(fmaxf(a0.z, 0.0f), 1.0f), c1z = fminf(fmaxf(a1.z, 0.0f), 1.0f);
-            float c0w = fminf(fmaxf(a0.w, 0.0f), 1.0f), c1w = fminf(fmaxf(a1.w, 0.0f), 1.0f);
-            act_out[(size_t)(row0 + r) * halfH4 + h4] = make_float4(c0x * c1x, c0y * c1y, c0z * c1z, c0w * c1w);
+        float sum[MAXHEADS] = {0.0f, 0.0f, 0.0f};
+        if (h4 < halfH4) {
+            float4 a0 = bias4[h4], a1 = bias4[h4 + halfH4];
+            #define ADD(table, half) { const uint2* wrow = table; const float4 w0 = unpack4_f16(wrow[h4]), w1 = unpack4_f16(wrow[h4 + half]); \
+                a0.x += w0.x; a0.y += w0.y; a0.z += w0.z; a0.w += w0.w; a1.x += w1.x; a1.y += w1.y; a1.z += w1.z; a1.w += w1.w; }
+            for (int i = 0; i < 32 && s_feat[i] >= 0; ++i) ADD(weight4 + (size_t)s_feat[i] * H4, halfH4)
+            for (int i = 0; i < MAXT && h4 < halfT4 && s_thr[i] >= 0; ++i) ADD(tweight4 + (size_t)s_thr[i] * T4, halfT4)
+            #undef ADD
+            pre_out[row * H4 + h4] = pack4_f16(a0.x, a0.y, a0.z, a0.w);
+            pre_out[row * H4 + h4 + halfH4] = pack4_f16(a1.x, a1.y, a1.z, a1.w);
+            const float x = clamp01(a0.x) * clamp01(a1.x), y = clamp01(a0.y) * clamp01(a1.y);
+            const float z = clamp01(a0.z) * clamp01(a1.z), w = clamp01(a0.w) * clamp01(a1.w);
+            const float4* o = head4 + (size_t)(k & 7) * H4 + (k & 8 ? halfH4 : 0) + h4;
+            #pragma unroll
+            for (int q = 0; q < MAXHEADS; ++q, o += OUTB * H4)
+                if (q < heads) { const float4 c = *o; sum[q] = x * c.x + y * c.y + z * c.z + w * c.w; }
+        }
+        #pragma unroll
+        for (int q = 0; q < MAXHEADS; ++q) {
+            if (q >= heads) break;
+            for (int d = 16; d; d >>= 1) sum[q] += __shfl_down_sync(0xffffffffu, sum[q], d);
+            if (tid % 32 == 0) atomicAdd(part + (size_t)q * N + row, sum[q]);
         }
     }
 
-    __global__ void threat_pw_bwd(
-        const int* __restrict__ feats,
-        const uint2* __restrict__ pre_out,
-        const float4* __restrict__ grad_act,
-        float* __restrict__ grad_weight,
-        float* __restrict__ grad_bias,
-        const int* __restrict__ tfeats, float* __restrict__ grad_tweight,
-        int N, int H, int T
+    // For each block of GR rows of `order`: the distinct weight rows they use, and which of them use each one (bit r = the
+    // r-th row of the block). A weight row that finds no free slot in the hash table is listed again, which costs a little time.
+    __global__ void group_rows(
+        const long long* __restrict__ order, const int* __restrict__ feats,
+        int* __restrict__ out_row, unsigned long long* __restrict__ out_mask, int* __restrict__ out_count,
+        int N, int width
     ) {
-        __shared__ int s_feat[16 * 32];
-        __shared__ int s_thr[16 * MAXT];
-        int row0 = blockIdx.x * 16;
-        int rows = min(16, N - row0);
-        int tid = threadIdx.x;
-        int halfH = H >> 1;
-        int H4 = H >> 2;
-        int halfH4 = halfH >> 2;
-        int h4 = blockIdx.y * blockDim.x + tid;
-        for (int i = tid; i < rows * 32; i += blockDim.x)
-            s_feat[i] = feats[(size_t)row0 * 32 + i];
-        for (int i = tid; i < rows * MAXT; i += blockDim.x)
-            s_thr[i] = tfeats[(size_t)row0 * MAXT + i];
+        __shared__ int key[SLOTS], count;
+        __shared__ unsigned long long mask[SLOTS];
+        const int row0 = blockIdx.x * GR, rows = min(GR, N - row0), tid = threadIdx.x;
+        const size_t out = (size_t)row0 * width;
+        for (int i = tid; i < SLOTS; i += blockDim.x) { key[i] = -1; mask[i] = 0ULL; }
+        if (tid == 0) count = 0;
         __syncthreads();
-        if (h4 >= halfH4) return;
-        int h = h4 << 2;
-        float gb00 = 0.0f, gb01 = 0.0f, gb02 = 0.0f, gb03 = 0.0f;
-        float gb10 = 0.0f, gb11 = 0.0f, gb12 = 0.0f, gb13 = 0.0f;
-        for (int r = 0; r < rows; ++r) {
-            size_t prow = (size_t)(row0 + r) * H4;
-            uint2 p0 = pre_out[prow + h4];
-            uint2 p1 = pre_out[prow + h4 + halfH4];
-            float a00 = f16_to_f32((unsigned short)(p0.x & 0xFFFFu));
-            float a01 = f16_to_f32((unsigned short)(p0.x >> 16));
-            float a02 = f16_to_f32((unsigned short)(p0.y & 0xFFFFu));
-            float a03 = f16_to_f32((unsigned short)(p0.y >> 16));
-            float a10 = f16_to_f32((unsigned short)(p1.x & 0xFFFFu));
-            float a11 = f16_to_f32((unsigned short)(p1.x >> 16));
-            float a12 = f16_to_f32((unsigned short)(p1.y & 0xFFFFu));
-            float a13 = f16_to_f32((unsigned short)(p1.y >> 16));
-            float4 ga = grad_act[(size_t)(row0 + r) * halfH4 + h4];
-            float g00 = (a00 > 0.0f && a00 < 1.0f) ? (ga.x * fminf(fmaxf(a10, 0.0f), 1.0f)) : 0.0f;
-            float g01 = (a01 > 0.0f && a01 < 1.0f) ? (ga.y * fminf(fmaxf(a11, 0.0f), 1.0f)) : 0.0f;
-            float g02 = (a02 > 0.0f && a02 < 1.0f) ? (ga.z * fminf(fmaxf(a12, 0.0f), 1.0f)) : 0.0f;
-            float g03 = (a03 > 0.0f && a03 < 1.0f) ? (ga.w * fminf(fmaxf(a13, 0.0f), 1.0f)) : 0.0f;
-            float g10 = (a10 > 0.0f && a10 < 1.0f) ? (ga.x * fminf(fmaxf(a00, 0.0f), 1.0f)) : 0.0f;
-            float g11 = (a11 > 0.0f && a11 < 1.0f) ? (ga.y * fminf(fmaxf(a01, 0.0f), 1.0f)) : 0.0f;
-            float g12 = (a12 > 0.0f && a12 < 1.0f) ? (ga.z * fminf(fmaxf(a02, 0.0f), 1.0f)) : 0.0f;
-            float g13 = (a13 > 0.0f && a13 < 1.0f) ? (ga.w * fminf(fmaxf(a03, 0.0f), 1.0f)) : 0.0f;
-            if (g00 == 0.0f && g01 == 0.0f && g02 == 0.0f && g03 == 0.0f &&
-                g10 == 0.0f && g11 == 0.0f && g12 == 0.0f && g13 == 0.0f) continue;
-            gb00 += g00; gb01 += g01; gb02 += g02; gb03 += g03;
-            gb10 += g10; gb11 += g11; gb12 += g12; gb13 += g13;
-            const int* rf = s_feat + r * 32;
-            #pragma unroll 4
-            for (int i = 0; i < 32; ++i) {
-                int idx = rf[i];
-                if (idx < 0) break;
-                float* gw = grad_weight + (size_t)idx * H + h;
-                atomic_add4(gw, g00, g01, g02, g03);
-                atomic_add4(gw + halfH, g10, g11, g12, g13);
+        for (int e = tid; e < rows * width; e += blockDim.x) {
+            const int r = e / width, idx = feats[(size_t)order[row0 + r] * width + e % width];
+            if (idx < 0) continue;
+            unsigned slot = (unsigned)idx * 2654435761u >> 16;
+            int probe = 0;
+            for (; probe < 16; ++probe, ++slot) {
+                const int seen = atomicCAS(&key[slot % SLOTS], -1, idx);
+                if (seen == -1 || seen == idx) { atomicOr(&mask[slot % SLOTS], 1ULL << r); break; }
             }
-            for (int i = 0; i < MAXT && h < (T >> 1); ++i) {
-                int idx = s_thr[r * MAXT + i];
-                if (idx < 0) break;
-                float* gw = grad_tweight + (size_t)idx * T + h;
-                atomic_add4(gw, g00, g01, g02, g03);
-                atomic_add4(gw + (T >> 1), g10, g11, g12, g13);
+            if (probe == 16) { const int k = atomicAdd(&count, 1); out_row[out + k] = idx; out_mask[out + k] = 1ULL << r; }
+        }
+        __syncthreads();
+        for (int i = tid; i < SLOTS; i += blockDim.x)
+            if (key[i] >= 0) { const int k = atomicAdd(&count, 1); out_row[out + k] = key[i]; out_mask[out + k] = mask[i]; }
+        __syncthreads();
+        if (tid == 0) out_count[blockIdx.x] = count;
+    }
+
+    // The gradient of threat_net_fwd; `dy` is the loss's gradient for each head and position. A block takes GR rows and GL
+    // groups of 4 unit pairs, and sums the rows that share a weight row (see group_rows) before it adds them to the table,
+    // because this pass costs what its atomic adds cost.
+    __global__ void threat_net_bwd(
+        const long long* __restrict__ order, const unsigned char* __restrict__ key,
+        const uint2* __restrict__ pre_out, const float4* __restrict__ head4, const float* __restrict__ dy,
+        float* __restrict__ grad_weight, const int* __restrict__ rows_p, const unsigned long long* __restrict__ mask_p, const int* __restrict__ count_p,
+        float* __restrict__ grad_tweight, const int* __restrict__ rows_t, const unsigned long long* __restrict__ mask_t, const int* __restrict__ count_t,
+        float* __restrict__ grad_bias, float* __restrict__ grad_head,
+        int N, int H, int T, int heads
+    ) {
+        __shared__ float4 g_lo[GR * GL], g_hi[GR * GL];
+        __shared__ unsigned long long live_rows[GL];
+        const int row0 = blockIdx.x * GR, rows = min(GR, N - row0);
+        const int tid = threadIdx.x, lane = tid % GL, worker = tid / GL, workers = blockDim.x / GL, each = GR / workers;
+        const int H4 = H >> 2, halfH4 = H >> 3, h4 = blockIdx.y * GL + lane, h = h4 << 2;
+        const bool used = h4 < halfH4;
+        const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const int from = worker * each, to = min(rows, from + each);
+        for (int q = 0; q < heads; ++q) {
+            // Heads' weights: each thread sums its rows, then one in 8 adds up 8 threads' sums. `order` puts rows of one
+            // output bucket and side (the low 4 bits of key) together, so few sums are split.
+            #define HEAD_GRAD(k, t) atomic_add4(grad_head + ((size_t)q * OUTB + ((k) & 7)) * H + ((k) & 8 ? H >> 1 : 0) + h, t.x, t.y, t.z, t.w)
+            float4 t = zero;
+            for (int r = from; r < to && used; ++r) {
+                const size_t row = order[row0 + r];
+                const float4 a = unpack4_f16(pre_out[row * H4 + h4]), b = unpack4_f16(pre_out[row * H4 + h4 + halfH4]);
+                const float d = dy[(size_t)q * (N / 2) + row % (N / 2)];
+                if (r > from && ((key[row0 + r] ^ key[row0 + r - 1]) & 15)) { HEAD_GRAD(key[row0 + r - 1], t); t = zero; }
+                t.x += d * clamp01(a.x) * clamp01(b.x); t.y += d * clamp01(a.y) * clamp01(b.y);
+                t.z += d * clamp01(a.z) * clamp01(b.z); t.w += d * clamp01(a.w) * clamp01(b.w);
+            }
+            __syncthreads();
+            g_lo[worker * GL + lane] = t;
+            __syncthreads();
+            if (used && worker % 8 == 0) {
+                t = zero;
+                for (int w = worker; w < worker + 8 && w * each < rows; ++w) {
+                    const float4 a = g_lo[w * GL + lane];
+                    const int last = min(rows, (w + 1) * each) - 1, next = min(rows, (w + 2) * each) - 1;
+                    t.x += a.x; t.y += a.y; t.z += a.z; t.w += a.w;
+                    if (w + 1 == worker + 8 || next == last || ((key[row0 + last] ^ key[row0 + next]) & 15)) { HEAD_GRAD(key[row0 + last], t); t = zero; }
+                }
+            }
+            __syncthreads();
+            #undef HEAD_GRAD
+        }
+        if (tid < GL) live_rows[tid] = 0ULL;
+        __syncthreads();
+        float4 b_lo = zero, b_hi = zero;
+        for (int r = from; r < to && used; ++r) {
+            const size_t row = order[row0 + r];
+            float4 ga = zero;
+            for (int q = 0; q < heads; ++q) {
+                const float d = dy[(size_t)q * (N / 2) + row % (N / 2)];
+                const float4 c = head4[(size_t)(q * OUTB + (key[row0 + r] & 7)) * H4 + (key[row0 + r] & 8 ? halfH4 : 0) + h4];
+                ga.x += d * c.x; ga.y += d * c.y; ga.z += d * c.z; ga.w += d * c.w;
+            }
+            const float4 a = unpack4_f16(pre_out[row * H4 + h4]), b = unpack4_f16(pre_out[row * H4 + h4 + halfH4]);
+            float4 lo, hi;
+            #define PAIR(c) lo.c = (a.c > 0.0f && a.c < 1.0f) ? ga.c * clamp01(b.c) : 0.0f; hi.c = (b.c > 0.0f && b.c < 1.0f) ? ga.c * clamp01(a.c) : 0.0f; \
+                            b_lo.c += lo.c; b_hi.c += hi.c;
+            PAIR(x) PAIR(y) PAIR(z) PAIR(w)
+            #undef PAIR
+            g_lo[r * GL + lane] = lo; g_hi[r * GL + lane] = hi;
+            if (lo.x != 0.0f || lo.y != 0.0f || lo.z != 0.0f || lo.w != 0.0f || hi.x != 0.0f || hi.y != 0.0f || hi.z != 0.0f || hi.w != 0.0f)
+                atomicOr(&live_rows[lane], 1ULL << r);
+        }
+        __syncthreads();
+        if (!used) return;
+        atomic_add4(grad_bias + h, b_lo.x, b_lo.y, b_lo.z, b_lo.w);
+        atomic_add4(grad_bias + h + (H >> 1), b_hi.x, b_hi.y, b_hi.z, b_hi.w);
+        const unsigned long long live = live_rows[lane];
+        for (int threats = 0; threats < 2; ++threats) {
+            const int width = threats ? T : H, count = (threats ? count_t : count_p)[blockIdx.x];
+            const size_t list = (size_t)row0 * (threats ? MAXT : 32);
+            const int* idx = (threats ? rows_t : rows_p) + list;
+            const unsigned long long* mask = (threats ? mask_t : mask_p) + list;
+            float* table = threats ? grad_tweight : grad_weight;
+            for (int k = worker; k < count && h < (width >> 1); k += workers) {
+                unsigned long long m = mask[k] & live;
+                if (!m) continue;
+                float4 lo = make_float4(0.0f, 0.0f, 0.0f, 0.0f), hi = lo;
+                for (; m; m &= m - 1) {
+                    const int c = (__ffsll(m) - 1) * GL + lane;
+                    const float4 a = g_lo[c], b = g_hi[c];
+                    lo.x += a.x; lo.y += a.y; lo.z += a.z; lo.w += a.w;
+                    hi.x += b.x; hi.y += b.y; hi.z += b.z; hi.w += b.w;
+                }
+                float* gw = table + (size_t)idx[k] * width + h;
+                atomic_add4(gw, lo.x, lo.y, lo.z, lo.w);
+                atomic_add4(gw + (width >> 1), hi.x, hi.y, hi.z, hi.w);
             }
         }
-        if (gb00 != 0.0f) atomicAdd(grad_bias + h + 0, gb00);
-        if (gb01 != 0.0f) atomicAdd(grad_bias + h + 1, gb01);
-        if (gb02 != 0.0f) atomicAdd(grad_bias + h + 2, gb02);
-        if (gb03 != 0.0f) atomicAdd(grad_bias + h + 3, gb03);
-        if (gb10 != 0.0f) atomicAdd(grad_bias + h + halfH + 0, gb10);
-        if (gb11 != 0.0f) atomicAdd(grad_bias + h + halfH + 1, gb11);
-        if (gb12 != 0.0f) atomicAdd(grad_bias + h + halfH + 2, gb12);
-        if (gb13 != 0.0f) atomicAdd(grad_bias + h + halfH + 3, gb13);
+    }
+
+    // Squared error of each head's win probability, summed into `sums`, and its gradient times the head's weight for the mean
+    // over the batch. `part` holds each view's share of each output and is zeroed for the next forward pass.
+    __global__ void head_losses(
+        float* __restrict__ part, const float* __restrict__ bias, const long long* __restrict__ bucket,
+        const float* target0, const float* target1, const float* target2, float weight0, float weight1, float weight2,
+        float* __restrict__ dy, float* __restrict__ grad_bias, double* __restrict__ sums, int n, int heads
+    ) {
+        __shared__ float s_bias[MAXHEADS * OUTB], s_sum[MAXHEADS];
+        const int tid = threadIdx.x, i = blockIdx.x * blockDim.x + tid;
+        const float* target[MAXHEADS] = {target0, target1, target2};
+        const float weight[MAXHEADS] = {weight0, weight1, weight2};
+        if (tid < MAXHEADS * OUTB) s_bias[tid] = 0.0f;
+        if (tid < MAXHEADS) s_sum[tid] = 0.0f;
+        __syncthreads();
+        for (int q = 0; q < heads && i < n; ++q) {
+            float* p = part + (size_t)q * 2 * n + i;
+            const int b = (int)bucket[i];
+            const float y = 1.0f / (1.0f + expf(-(p[0] + p[n] + bias[q * OUTB + b]))), e = y - target[q][i];
+            const float d = 2.0f * weight[q] / n * e * y * (1.0f - y);
+            p[0] = p[n] = 0.0f;
+            dy[(size_t)q * n + i] = d;
+            atomicAdd(&s_bias[q * OUTB + b], d);
+            atomicAdd(&s_sum[q], e * e);
+        }
+        __syncthreads();
+        if (tid < heads * OUTB) atomicAdd(grad_bias + tid, s_bias[tid]);
+        if (tid < heads) atomicAdd(sums + tid, (double)s_sum[tid]);
+    }
+
+    // Adam as torch's fused kernel computes it; the gradient is zeroed for the next backward pass.
+    struct Adam { float step_size, beta1, beta2, root_bias2, eps, lim, ema; };
+    __device__ __forceinline__ float adam1(float p, float g, float& m, float& v, const Adam& c) {
+        m = m - (m - g) * (1.0f - c.beta1);
+        v = c.beta2 * v + (1.0f - c.beta2) * g * g;
+        return p - c.step_size * m / (sqrtf(v) / c.root_bias2 + c.eps);
+    }
+    __device__ __forceinline__ float clampf(float x, float lim) { return fminf(fmaxf(x, -lim), lim); }
+    __device__ __forceinline__ float4 adam4(float4 p, float4 g, float4* m, float4* v, const Adam& c) {
+        float4 a = *m, b = *v;
+        p.x = adam1(p.x, g.x, a.x, b.x, c); p.y = adam1(p.y, g.y, a.y, b.y, c);
+        p.z = adam1(p.z, g.z, a.z, b.z, c); p.w = adam1(p.w, g.w, a.w, b.w, c);
+        *m = a; *v = b;
+        return p;
+    }
+    __device__ __forceinline__ void ema4(float4* e, float4 p, const Adam& c) {
+        float4 a = *e;
+        a.x += c.ema * (p.x - a.x); a.y += c.ema * (p.y - a.y); a.z += c.ema * (p.z - a.z); a.w += c.ema * (p.w - a.w);
+        *e = a;
+    }
+
+    // One pass over a weight table instead of six (gradient zeroing and summing, Adam, clip, EMA, half conversion).
+    __global__ void update_factorized(
+        float4* __restrict__ base, float4* __restrict__ base_m, float4* __restrict__ base_v, float4* base_ema,
+        float4* __restrict__ res, float4* __restrict__ res_m, float4* __restrict__ res_v, float4* res_ema,
+        float4* __restrict__ grad, uint2* __restrict__ half,
+        int K, int n4, float step_size, float beta1, float beta2, float root_bias2, float eps, float lim, float ema
+    ) {
+        const Adam c = {step_size, beta1, beta2, root_bias2, eps, lim, ema};
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n4) return;
+        float4 g[MAXK], sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < K; ++k) {
+            g[k] = grad[(size_t)k * n4 + i];
+            grad[(size_t)k * n4 + i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            sum.x += g[k].x; sum.y += g[k].y; sum.z += g[k].z; sum.w += g[k].w;
+        }
+        float4 b = adam4(base[i], sum, base_m + i, base_v + i, c);
+        b.x = clampf(b.x, lim); b.y = clampf(b.y, lim); b.z = clampf(b.z, lim); b.w = clampf(b.w, lim);
+        base[i] = b;
+        if (base_ema) ema4(base_ema + i, b, c);
+        for (int k = 0; k < K; ++k) {
+            size_t j = (size_t)k * n4 + i;
+            float4 r = adam4(res[j], g[k], res_m + j, res_v + j, c);
+            r.x = clampf(r.x + b.x, lim) - b.x; r.y = clampf(r.y + b.y, lim) - b.y;
+            r.z = clampf(r.z + b.z, lim) - b.z; r.w = clampf(r.w + b.w, lim) - b.w;
+            res[j] = r;
+            if (res_ema) ema4(res_ema + j, r, c);
+            half[j] = pack4_f16(r.x + b.x, r.y + b.y, r.z + b.z, r.w + b.w);
+        }
+    }
+
+    // The same for a plain table. Only its first clipped4 groups are clipped.
+    __global__ void update_table(
+        float4* __restrict__ w, float4* __restrict__ m, float4* __restrict__ v, float4* w_ema,
+        float4* __restrict__ grad, uint2* half,
+        int n4, int clipped4, float step_size, float beta1, float beta2, float root_bias2, float eps, float lim, float ema
+    ) {
+        const Adam c = {step_size, beta1, beta2, root_bias2, eps, lim, ema};
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n4) return;
+        float4 p = adam4(w[i], grad[i], m + i, v + i, c);
+        grad[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i < clipped4) { p.x = clampf(p.x, lim); p.y = clampf(p.y, lim); p.z = clampf(p.z, lim); p.w = clampf(p.w, lim); }
+        w[i] = p;
+        if (w_ema) ema4(w_ema + i, p, c);
+        if (half) half[i] = pack4_f16(p.x, p.y, p.z, p.w);
     }
 
     }
     """
-    mod = cupy.RawModule(code=f"#define MAXT {MAX_THREATS}\n" + code)
+    mod = cupy.RawModule(code=f"#define GR {BWD_ROWS}\n#define GL {BWD_LANES}\n#define SLOTS 2048\n#define OUTB {OUT_BUCKETS}\n#define MAXHEADS 3\n#define MAXK {max(KING_BUCKET_MAPS)}\n#define MAXT {MAX_THREATS}\n" + code)
     return mod
 
 
@@ -1185,10 +1329,141 @@ def fast_nnue_kernels():
 
 
 @functools.cache
-def full_threat_kernels():
-    """decode, forward and backward for --threat-inputs, from the same module as fast_nnue_kernels()."""
-    mod = fast_nnue_module()
-    return tuple(mod.get_function(n) for n in ("decode_full_threats", "threat_pw_fwd", "threat_pw_bwd"))
+def threat_kernels():
+    """Kernels of a --threat-inputs network, by name, from the same module as fast_nnue_kernels()."""
+    names = ("decode_full_threats", "row_keys", "threat_net_fwd", "head_losses", "group_rows", "threat_net_bwd",
+             "update_factorized", "update_table")
+    return {n: fast_nnue_module().get_function(n) for n in names}
+
+
+def ptr(t):
+    """A contiguous tensor's address as a kernel argument. A cupy view of it costs Python several times as much."""
+    return np.uint64(t.data_ptr())
+
+
+class ThreatTrainer:
+    """Trains a --threat-inputs network by launching its kernels directly: through autograd and torch's optimizer, Python
+    took longer to issue a step than a 5080 takes to run it.
+
+    Checkpoints keep torch's format: `opt` holds the Adam state, and the parameters other than the two weight tables, with
+    their state and EMA, become views of one flat array each (`small`: the heads' weights, their biases, the first layer's
+    bias). Gradients live here, zero between steps. So do the half-precision weights the forward pass reads: they are
+    current only while nothing else writes the parameters, so call refresh() after anything that does."""
+
+    def __init__(self, net, opt, ema_params, decay, head_weights):
+        self.net, self.opt, self.ema_weight, self.dev = net, opt, 1.0 - decay, net.ft_bias.device
+        heads = [x for x in (net.out, net.aux, net.teach) if x is not None]
+        self.head_weights = [w for w, x in zip(head_weights, (net.out, net.aux, net.teach)) if x is not None]
+        self.h, self.t = net.ft_bias.shape[0], net.full_threats.shape[1]
+        assert self.h % 8 == 0 and self.t % 8 == 0 and self.t <= self.h
+        where = {p: i for i, p in enumerate(net.parameters())}
+        tables = [net.base_ft, net.bucket_ft, net.full_threats]
+        small = [x.weight for x in heads] + [x.bias for x in heads] + [net.ft_bias]
+        assert set(where) == set(tables + small)
+        opt.step()  # does nothing without gradients, but the learning-rate schedule warns if it never happens
+        started = [int(opt.state[p]["step"].item()) if opt.state[p] else 0 for p in where]
+        assert len(set(started)) == 1
+        self.steps = started[0]
+        self.counts = torch.full((len(where),), float(self.steps), device=self.dev)
+        moments = [[opt.state[p][k] if opt.state[p] else torch.zeros_like(p) for p in tables + small] for k in ("exp_avg", "exp_avg_sq")]
+        ema = [ema_params[where[p]] for p in tables + small] if ema_params is not None else None
+
+        def flat(tensors):
+            whole = torch.cat([x.detach().reshape(-1) for x in tensors])
+            return whole, [v.view_as(x) for v, x in zip(whole.split([x.numel() for x in tensors]), tensors)]
+        self.small, views = flat(small)
+        for p, v in zip(small, views):
+            p.data = v
+        columns = []  # exp_avg, exp_avg_sq and EMA, each as [base_ft, bucket_ft, full_threats, small]
+        for i, column in enumerate(moments + ([ema] if ema else [])):
+            whole, views = flat(column[3:])
+            columns.append(column[:3] + [whole])
+            for p, v in zip(tables + small, column[:3] + views):
+                if i == 2:
+                    ema_params[where[p]] = v
+                else:
+                    opt.state[p].update({("exp_avg", "exp_avg_sq")[i]: v, "step": self.counts[where[p]]})
+        self.state = [[ptr(w), *map(ptr, rest), *([] if ema else [np.uint64(0)])]
+                      for w, *rest in zip([p.detach() for p in tables] + [self.small], *columns)]
+        self.keep = columns
+        self.grad = torch.zeros((net.king_buckets * PAD, self.h), device=self.dev)
+        self.threat_grad, self.small_grad = torch.zeros_like(net.full_threats), torch.zeros_like(self.small)
+        self.half, self.threat_half = (torch.empty_like(x, dtype=torch.float16) for x in (self.grad, self.threat_grad))
+        self.loss_sums = torch.zeros(3, dtype=torch.float64, device=self.dev)  # of each head, over the positions seen
+        self.rows = 0
+        self.refresh()
+
+    def refresh(self):
+        with torch.no_grad():
+            self.half.copy_((self.net.bucket_ft + self.net.base_ft).view(self.half.shape))
+            self.threat_half.copy_(self.net.full_threats)
+
+    def take_losses(self):
+        """Each head's squared errors summed since the last call."""
+        out = self.loss_sums.tolist()
+        self.loss_sums.zero_()
+        return out
+
+    def _make_room(self, n):
+        """Work arrays for n rows, two a position."""
+        blocks = (n + BWD_ROWS - 1) // BWD_ROWS
+        new = lambda shape, dtype: torch.zeros(shape, dtype=dtype, device=self.dev)
+        lists = lambda width: [new(blocks * BWD_ROWS * width, torch.int32), new(blocks * BWD_ROWS * width, torch.int64), new(blocks, torch.int32)]
+        self.rows, heads = n, len(self.head_weights)
+        self.key, self.pre = new(n, torch.uint8), new((n, self.h), torch.float16)
+        self.part, self.dy = new(heads * n, torch.float32), new(heads * (n // 2), torch.float32)
+        self.pieces, self.threats = lists(32), lists(MAX_THREATS)
+
+    def forward(self, ids, threat_ids, bucket, targets):
+        """Adds the batch's losses to loss_sums and leaves what backward() needs. `targets` are the heads' in their order."""
+        n, h, t, heads, run = ids.shape[0], self.h, self.t, len(self.head_weights), threat_kernels()
+        if n > self.rows:
+            self._make_room(n)
+        weights, biases = ptr(self.small), np.uint64(self.small.data_ptr() + 4 * heads * OUT_BUCKETS * h)
+        ft_bias = np.uint64(int(biases) + 4 * heads * OUT_BUCKETS)
+        run["row_keys"](((n + 255) // 256,), (256,), (ptr(ids), ptr(bucket), ptr(self.key), n))
+        key, order = torch.sort(self.key[:n])
+        run["threat_net_fwd"]((n, (h // 8 + 127) // 128), (128,), (
+            ptr(order), ptr(ids), ptr(threat_ids), ptr(key), ptr(self.half), ptr(self.threat_half), ft_bias, weights,
+            ptr(self.pre), ptr(self.part), n, h // 4, t // 4, heads))
+        slots = range(3)
+        grad_bias = np.uint64(self.small_grad.data_ptr() + 4 * heads * OUT_BUCKETS * h)
+        run["head_losses"](((n // 2 + 255) // 256,), (256,), (
+            ptr(self.part), biases, ptr(bucket), *(ptr(targets[q]) if q < heads else np.uint64(0) for q in slots),
+            *(np.float32(self.head_weights[q] if q < heads else 0) for q in slots),
+            ptr(self.dy), grad_bias, ptr(self.loss_sums), n // 2, heads))
+        return ids, threat_ids, key, order
+
+    def backward(self, ids, threat_ids, key, order):
+        """Adds the gradients to grad, threat_grad and small_grad."""
+        n, h, t, heads, run = ids.shape[0], self.h, self.t, len(self.head_weights), threat_kernels()
+        blocks = (n + BWD_ROWS - 1) // BWD_ROWS
+        for feats, lists in ((ids, self.pieces), (threat_ids, self.threats)):
+            run["group_rows"]((blocks,), (256,), (ptr(order), ptr(feats), *map(ptr, lists), n, feats.shape[1]))
+        ft_bias = np.uint64(self.small_grad.data_ptr() + 4 * heads * OUT_BUCKETS * (h + 1))
+        run["threat_net_bwd"]((blocks, (h // 8 + BWD_LANES - 1) // BWD_LANES), (256,), (
+            ptr(order), ptr(key), ptr(self.pre), ptr(self.small), ptr(self.dy), ptr(self.grad), *map(ptr, self.pieces),
+            ptr(self.threat_grad), *map(ptr, self.threats), ft_bias, ptr(self.small_grad), n, h, t, heads))
+
+    def update(self):
+        """Adam, clip and EMA, and the gradients back to zero, in one pass over each table."""
+        self.steps += 1
+        self.counts += 1
+        group, run, net = self.opt.param_groups[0], threat_kernels(), self.net
+        beta1, beta2 = group["betas"]
+        scalars = [np.float32(x) for x in (group["lr"] / (1 - beta1 ** self.steps), beta1, beta2,
+                                           math.sqrt(1 - beta2 ** self.steps), group["eps"])]
+        ema = np.float32(self.ema_weight)
+        base, residual, threats, small = self.state
+        n4 = net.base_ft.numel() // 4
+        run["update_factorized"](((n4 + 255) // 256,), (256,), (
+            *base, *residual, ptr(self.grad), ptr(self.half), net.king_buckets, n4, *scalars, np.float32(1.98), ema))
+        n4 = net.full_threats.numel() // 4
+        run["update_table"](((n4 + 255) // 256,), (256,), (
+            *threats, ptr(self.threat_grad), ptr(self.threat_half), n4, n4, *scalars, np.float32(THREAT_CLIP), ema))
+        n4 = self.small.numel() // 4
+        run["update_table"](((n4 + 255) // 256,), (256,), (
+            *small, ptr(self.small_grad), np.uint64(0), n4, net.out.weight.numel() // 4, *scalars, np.float32(1.98), ema))
 
 
 def threat_tables():
@@ -1233,34 +1508,33 @@ def threat_tables_cuda(device):
 
 def decode_full_threats_cuda(occ, pcs, white):
     """The full threat inputs of N positions, [2 * N, MAX_THREATS] int32: the side to move's view, then the other's."""
-    view, decode_fn = fast_nnue_kernels()[0], full_threat_kernels()[0]
     n = occ.shape[0]
     edge, base = threat_tables_cuda(occ.device)
     out = torch.empty((2 * n, MAX_THREATS), dtype=torch.int32, device=occ.device)
-    decode_fn(((n + 255) // 256,), (256,), (view(occ.contiguous()), view(pcs.contiguous()), view(white.contiguous()),
-                                            view(edge), view(base), view(out), n))
+    threat_kernels()["decode_full_threats"](((n + 255) // 256,), (256,), (
+        ptr(occ.contiguous()), ptr(pcs.contiguous()), ptr(white.contiguous()), ptr(edge), ptr(base), ptr(out), n))
     return out
 
 
 def decode_views_cuda(occ, pcs, white, bucket_lut_i32, mirror, out_buckets):
     """Single-kernel bitboard decode + horizontal mirror + king buckets + output buckets.
     Returns (feats_2n [2*N, 32] int32, ob [N] int64 or None)."""
-    view, dec_fn, _, _, _, _, _, _ = fast_nnue_kernels()
+    dec_fn = fast_nnue_kernels()[1]
     N = occ.shape[0]
     out_feats = torch.empty((2 * N, 32), dtype=torch.int32, device=occ.device)
     use_kb = 1 if bucket_lut_i32 is not None else 0
     use_mirror = 1 if (mirror or use_kb) else 0
-    lut_ptr = view(bucket_lut_i32) if use_kb else np.uint64(0)
+    lut_ptr = ptr(bucket_lut_i32) if use_kb else np.uint64(0)
     if out_buckets > 1:
         out_ob = torch.empty((N,), dtype=torch.int64, device=occ.device)
-        ob_ptr = view(out_ob)
+        ob_ptr = ptr(out_ob)
     else:
         out_ob = None
         ob_ptr = np.uint64(0)
     grid = ((N + 255) // 256,)
     dec_fn(grid, (256,), (
-        view(occ.contiguous()), view(pcs.contiguous()), view(white.contiguous()),
-        lut_ptr, view(out_feats), ob_ptr, N, use_mirror, use_kb, out_buckets
+        ptr(occ.contiguous()), ptr(pcs.contiguous()), ptr(white.contiguous()),
+        lut_ptr, ptr(out_feats), ob_ptr, N, use_mirror, use_kb, out_buckets
     ))
     return out_feats, out_ob
 
@@ -1397,36 +1671,6 @@ class SharedPairwiseFT(torch.autograd.Function):
         return tuple(results)
 
 
-class ThreatPairwiseFT(torch.autograd.Function):
-    """The pairwise first layer with threat inputs: rows of threat_weight [THREAT_INPUTS, T] are added to units
-    [0, T / 2) and [H / 2, H / 2 + T / 2) before the clamp."""
-    @staticmethod
-    def forward(ctx, ids, weight, bias, threat_ids, threat_weight):
-        view, fwd = fast_nnue_kernels()[0], full_threat_kernels()[1]
-        n, h, t = ids.shape[0], weight.shape[1], threat_weight.shape[1]
-        assert h % 8 == 0 and t % 8 == 0 and t <= h
-        pre = torch.empty((n, h), dtype=torch.float16, device=weight.device)
-        act = torch.empty((n, h // 2), dtype=weight.dtype, device=weight.device)
-        fwd(((n + 3) // 4, (h // 8 + 255) // 256), (256,),
-            (view(ids.contiguous()), view(weight.detach().half().contiguous()), view(bias.detach().contiguous()), view(pre),
-             view(act), view(threat_ids), view(threat_weight.detach().half().contiguous()), n, h // 4, t // 4))
-        ctx.save_for_backward(ids, pre, threat_ids)
-        ctx.shapes = weight.shape, threat_weight.shape
-        return act
-
-    @staticmethod
-    def backward(ctx, grad_act):
-        view, bwd = fast_nnue_kernels()[0], full_threat_kernels()[2]
-        ids, pre, threat_ids = ctx.saved_tensors
-        (rows, h), (threat_rows, t) = ctx.shapes
-        n = ids.shape[0]
-        gw, gb, gt = grad_act.new_zeros((rows, h)), grad_act.new_zeros((h,)), grad_act.new_zeros((threat_rows, t))
-        bwd(((n + 15) // 16, (h // 8 + 255) // 256), (256,),
-            (view(ids.contiguous()), view(pre), view(grad_act.detach().contiguous()), view(gw), view(gb),
-             view(threat_ids), view(gt), n, h, t))
-        return None, gw, gb, None, gt
-
-
 class SCReLU(torch.autograd.Function):
     """clamp(a, 0, 1) ** 2 with the gradient PyTorch gives that expression, as one CUDA kernel each way.
     The hidden layer of a batch is 200 MB at 1536 units and these operations cost what it costs to move
@@ -1491,8 +1735,8 @@ class Net(torch.nn.Module):
             self.threat_bias = None
         self.full_threats = None
         if threat_inputs > 0:
-            assert king_buckets > 0 and pairwise and not mlp and threat_hidden == 0, \
-                "--threat-inputs requires --king-buckets --pairwise, without --mlp or --threat-hidden"
+            assert king_buckets > 0 and pairwise and not mlp and threat_hidden == 0 and out_buckets == OUT_BUCKETS, \
+                f"--threat-inputs requires --king-buckets --pairwise --out-buckets {OUT_BUCKETS}, without --mlp or --threat-hidden"
             self.full_threats = torch.nn.Parameter(torch.zeros(THREAT_INPUTS, threat_inputs))
         if mlp:
             assert king_buckets > 0 and pairwise, "--mlp requires --king-buckets and --pairwise"
@@ -1519,7 +1763,7 @@ class Net(torch.nn.Module):
         # Teacher head, also training only: predicts an earlier network's evaluation. Made after
         # the first layer's initialisation, so a run with a teacher starts from the same weights
         # as one without.
-        self.teach = torch.nn.Linear(out_dim, 1) if teacher else None
+        self.teach = torch.nn.Linear(out_dim, out_buckets if threat_inputs > 0 else 1) if teacher else None
 
     def _heads(self, hidden, ob=None):
         if self.mlp:
@@ -1563,9 +1807,6 @@ class Net(torch.nn.Module):
     def forward_packed(self, feats_2n, ob=None, threat_feats_2n=None):
         n = feats_2n.shape[0] // 2
         tot = (self.bucket_ft + self.base_ft.unsqueeze(0)).view(self.king_buckets * PAD, -1)
-        if self.full_threats is not None:
-            hidden = ThreatPairwiseFT.apply(feats_2n, tot, self.ft_bias, threat_feats_2n, self.full_threats)
-            return self._heads(hidden.view(2, n, -1), ob)
         if self.pairwise and self.threat_hidden > 0:
             hidden = SharedPairwiseFT.apply(feats_2n, tot, self.ft_bias,
                                             threat_feats_2n, self.threat_ft, self.threat_bias)
@@ -1826,6 +2067,13 @@ def train_streaming(args):
     if args.ema > 0 and not args.resume:
         ema_params = [p.detach().clone() for p in net.parameters()]
 
+    trainer = ThreatTrainer(net, opt, ema_params, args.ema, (1.0, args.aux_weight, args.teacher_col_weight)) if args.threat_inputs > 0 else None
+
+    def forward(occ, pcs, w, target, future, teach):
+        ids, bucket = decode_views_cuda(occ, pcs, w, bucket_lut_i32, args.mirror, args.out_buckets)
+        targets = [target] + ([future] if net.aux is not None else []) + ([teach] if net.teach is not None else [])
+        return trainer.forward(ids, decode_full_threats_cuda(occ, pcs, w), bucket, targets)
+
     def on_gpu(b):
         """Rows as GPU tensors (async non-blocking H2D when pinned): occ, pcs, stm, targets."""
         def _t(x):
@@ -1851,8 +2099,6 @@ def train_streaming(args):
         if args.king_buckets > 0:
             feats_2n, ob = decode_views_cuda(occ, pcs, w, bucket_lut_i32, args.mirror, args.out_buckets)
             t_feats_2n = decode_threats_cuda(occ, pcs, w, args.threat_vocab) if args.threat_hidden > 0 else None
-            if args.threat_inputs > 0:
-                t_feats_2n = decode_full_threats_cuda(occ, pcs, w)
             main, aux, _, t_out = net.forward_packed(feats_2n, ob, t_feats_2n)
         else:
             fw = decode(occ, pcs)
@@ -1871,9 +2117,15 @@ def train_streaming(args):
         nv = len(val["white"])
         for i in range(0, nv, 65536):
             batch = on_gpu({c: val[c][i:i + 65536] for c in val})
+            if trainer is not None:
+                forward(*batch)
+                trainer.small_grad.zero_()  # forward() adds the biases' gradient
+                continue
             main, aux, _ = losses(*batch)
             total_main += main.item() * len(batch[0])
             total_aux += aux.item() * len(batch[0])
+        if trainer is not None:
+            total_main, total_aux = trainer.take_losses()[:2] if net.aux is not None else (trainer.take_losses()[0], 0.0)
         return total_main / nv, total_aux / nv
 
     from concurrent.futures import ThreadPoolExecutor
@@ -1964,6 +2216,10 @@ def train_streaming(args):
             del perm, gpu_chunk
             for i in range(0, m, args.batch):
                 b = [t[i:i + args.batch] for t in shuffled]
+                if trainer is not None:
+                    trainer.backward(*forward(*b))
+                    trainer.update()
+                    continue
                 opt.zero_grad(set_to_none=True)
                 main_loss, aux_loss, t_loss = losses(*b)
                 (main_loss + args.aux_weight * aux_loss + args.teacher_col_weight * t_loss).backward()
@@ -1978,6 +2234,8 @@ def train_streaming(args):
                 torch.cuda.synchronize()
                 print(f"  epoch {epoch}: {seen}/{ntrain} positions, {seen / (time.time() - te):,.0f}/s", flush=True)
         sched.step()
+        if trainer is not None:
+            total += trainer.take_losses()[0]
         raw_val, aux_val = validation_losses()
         aux_text = f" aux {aux_val:.5f}" if args.aux_weight > 0 else ""
         print(f"epoch {epoch:3d} train {total.item() / seen:.5f} val {raw_val:.5f}{aux_text}  ({time.time() - t0:.0f}s)", flush=True)
@@ -1997,6 +2255,8 @@ def train_streaming(args):
             for param, ep in zip(net.parameters(), ema_params):
                 param.copy_(ep)
             net.clip()
+            if trainer is not None:
+                trainer.refresh()
             ema_val, _ = validation_losses()
             print(f"EMA check: ema_val {ema_val:.5f} vs raw_val {raw_val:.5f}", flush=True)
             if ema_val <= raw_val:
