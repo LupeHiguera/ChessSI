@@ -23,7 +23,8 @@ Updated 2026-12-23.
    more of the clock on each move.
 2. **Better training games.** The program that makes our training games now has the engine's current search, and net47
    plays them on both graphics cards. The code waits for approval in pull requests #149 and #150.
-3. **The next network.** Short training runs compare recipes for net49, one change at a time.
+3. **The next network.** Two changes to the training recipe failed a quick check, so net49 keeps net47's
+   recipe. It needs new games: the cards are making them now.
 4. **Why we lose.** Astra will take the games lost to the strongest opponents and check whether a longer
    search or a better evaluation would have saved them.
 
