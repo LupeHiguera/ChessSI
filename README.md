@@ -91,6 +91,7 @@ The engine speaks UCI, so it plays in any chess GUI. `./chesssi bench` prints `3
 
 ```
 make              # build ./chesssi
+make pgo CXX=clang++   # the same engine, about 10% faster: built twice, with a profile of its own bench
 make test         # move generation correctness
 ./chesssi bench   # speed and node-count signature
 ./chesssi         # UCI mode
