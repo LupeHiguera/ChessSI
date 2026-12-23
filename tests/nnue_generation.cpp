@@ -48,7 +48,7 @@ int main() {
         require(m != MOVE_NONE && pos.do_move(m), "illegal setup move");
         cycle[ply++] = m;
     }
-    require(pos.is_draw() && pos.key() == initialKey, "setup did not repeat");
+    require(pos.is_draw(INT_MAX) && pos.key() == initialKey, "setup did not repeat");
     const auto repeatedFen = pos.fen();
 
     ++activeGeneration;
@@ -56,11 +56,11 @@ int main() {
     require(pos.do_move(cycle.front()), "illegal post-reload move");
     pos.undo_move(cycle.front());
     require(staleCalls == 0, "old frame sent to the new delta updater");
-    require(pos.fen() == repeatedFen && pos.key() == initialKey && pos.is_draw(),
+    require(pos.fen() == repeatedFen && pos.key() == initialKey && pos.is_draw(INT_MAX),
             "post-reload undo lost board or repetition state");
     for (auto it = cycle.rbegin(); it != cycle.rend(); ++it)
         pos.undo_move(*it);
-    require(pos.fen() == StartFEN && pos.key() == initialKey && !pos.is_draw(),
+    require(pos.fen() == StartFEN && pos.key() == initialKey && !pos.is_draw(INT_MAX),
             "undo across reload did not restore the original position");
 
     require(pos.set(StartFEN), "cannot refresh the retained position");

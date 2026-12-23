@@ -1143,7 +1143,7 @@ __device__ void undo_null_move(Game* g) {
 
 
 // One earlier occurrence is a draw inside the search tree (fewer than `ply` plies back); before the root it takes two.
-__device__ bool is_draw(Game* g, int ply = 1 << 30) {
+__device__ bool is_draw(Game* g, int ply) {
     __syncwarp();
     int n = g->nstates;
     const StateInfo& st = g->states[n - 1];
@@ -2171,7 +2171,7 @@ extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, co
             g->done = 1;
             return;
         }
-        if (is_draw(g)) { g->result = 0.5f; g->done = 1; return; }
+        if (is_draw(g, 0)) { g->result = 0.5f; g->done = 1; return; }
         int ev = evaluate(g, net, acc);
         __syncwarp();
         g->rootEval = g->stm == 0 ? ev : -ev;

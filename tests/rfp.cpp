@@ -18,7 +18,7 @@ void check(const char* name, const std::string& fen, int depth, int alpha, int b
     if (!pos.set(fen)) std::exit(2);
     const std::string originalFen = pos.fen();
     const uint64_t originalKey = pos.key();
-    const bool originalDraw = pos.is_draw();
+    const bool originalDraw = pos.is_draw(INT_MAX);
     const int staticEval = evaluate(pos) * MatScale[popcount(pos.pieces())] / 1024; // as the search scales it
     Search::clear(); // all search state, so each probe starts fresh
     Search::stop = expected == Stop;
@@ -28,7 +28,7 @@ void check(const char* name, const std::string& fen, int depth, int alpha, int b
     if (expected == Stop) s.nodes = 1023;
     const int score = s.search(alpha, beta, depth, ply);
     bool ok = pos.fen() == originalFen && pos.key() == originalKey
-           && pos.is_draw() == originalDraw;
+           && pos.is_draw(INT_MAX) == originalDraw;
     if (expected == Cut) ok &= !s.stopped && s.nodes == 1 && score == staticEval;
     if (expected == SearchTree) ok &= !s.stopped && s.nodes > 1;
     if (expected == Draw) ok &= !s.stopped && score == 0;
@@ -59,7 +59,7 @@ void check_context(const char* name, bool throughNull) {
     if (!pos.set(initial)) std::exit(2);
     const std::string initialFen = pos.fen();
     const uint64_t initialKey = pos.key();
-    const bool initialDraw = pos.is_draw();
+    const bool initialDraw = pos.is_draw(INT_MAX);
     if (throughNull) pos.do_null_move();
     const Move predecessor = make_move(make_square(5, 7), make_square(4, 7));
     if (!pos.do_move(predecessor)) {
@@ -68,7 +68,7 @@ void check_context(const char* name, bool throughNull) {
     }
     const std::string contextFen = pos.fen();
     const uint64_t contextKey = pos.key();
-    const bool contextDraw = pos.is_draw();
+    const bool contextDraw = pos.is_draw(INT_MAX);
     const int staticEval = evaluate(pos) * MatScale[popcount(pos.pieces())] / 1024; // as the search scales it
     Search::clear(); // all search state, so each probe starts fresh
     Search::stop = false;
@@ -83,13 +83,13 @@ void check_context(const char* name, bool throughNull) {
            && staticEval - RfpMargin * 3 >= 1 // eligible at this depth of 3 with the widest margin
            && pos.rule50() == (throughNull ? 2 : 1)
            && pos.fen() == contextFen && pos.key() == contextKey
-           && pos.is_draw() == contextDraw
+           && pos.is_draw(INT_MAX) == contextDraw
            && s.moveStack[ply - 1] == predecessor;
     if (throughNull) ok &= s.moveStack[0] == MOVE_NONE;
     pos.undo_move(predecessor);
     if (throughNull) pos.undo_null_move();
     ok &= pos.fen() == initialFen && pos.key() == initialKey
-       && pos.is_draw() == initialDraw;
+       && pos.is_draw(INT_MAX) == initialDraw;
     std::cout << (ok ? "PASS " : "FAIL ") << name << ": score " << score
               << ", nodes " << s.nodes << ", stopped " << s.stopped << '\n';
     ok ? ++passed : ++failed;
