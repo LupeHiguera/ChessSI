@@ -7,6 +7,37 @@ here can also be loaded with `setoption name EvalFile value <path>`.
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
 
+## net47-csnf-k12-h1024-t256.nnue
+
+Net47 replaces net45t's 128 leaf threats with full threat inputs in the first layer (format CSNF).
+
+**Architecture.** There are 60,144 threat inputs, one for each attacker, its square, the attacked piece and its square. Kings are left out. Their int8 rows feed 256 of the first layer's 1,024 units, and are added to the piece sums before the clamp. The 12 king buckets, the pairwise layer and the 8 output buckets are net45t's.
+
+**Data.** Net45t's shards plus g30bs, a second batch of generation 30. The wide stage used 7,337,591,923 training positions and the later stages, from g17s on, 4,590,309,632.
+
+**Recipe.** Net45t's, with seed 45: 24 epochs at a learning rate of 0.0014 (`--lambda` at its default 0.75), then 3 epochs on game results only at 0.0002, then one at 0.00001. The file is the raw export of the last epoch (`.e01`).
+
+| Network | Against | Elo | Games | Verdict | Games lost on time |
+| --- | --- | --- | --- | --- | --- |
+| Short run of 8 epochs, full threat inputs | Short run of 8 epochs, leaf threats | +6.64 ± 5.23 | 4,864 | H1 | 6 |
+| **Net47 (this file)** | **net45t, the default it replaces** | **+10.13 ± 7.11** | **2,538** | **H1** | **0** |
+
+Both matches ran at 10+0.1, Threads 1, Hash 16, SPRT with normalized bounds [0, 10], and both engines of a match had the same source. The second match changes the architecture and adds g30bs, so its gain belongs to the two together.
+
+Commands, with net45's shard lists and g30bs appended to both:
+
+```
+python nnue/fast_streaming/train.py <wide shards> net47-wide.nnue --hidden 1024 --king-buckets 12 --pairwise --out-buckets 8 \
+  --threat-inputs 256 --batch 32768 --seed 45 --aux-weight 1.0 --future-plies 4 --group 6 --epochs 24 --lr 0.0014 --stop-after 16
+python nnue/fast_streaming/train.py <the same, with --group 7 and --resume in place of --stop-after 16>
+python nnue/fast_streaming/train.py <final shards> net47l00.nnue <architecture and options as above, --group 6> \
+  --epochs 3 --lr 0.0002 --ema 0.999 --init-pt net47-wide.nnue.pt --lambda 0.00
+python nnue/fast_streaming/train.py <final shards> net47l00tail.nnue <architecture and options as above, --group 6> \
+  --epochs 1 --lr 0.00001 --ema 0.999 --init-pt net47l00.nnue.pt --lambda 0.00
+```
+
+The trainer is this repository's at `f053c1be`. The file's SHA-256 is `03e504cddcc49db826b1ccd2a1934c48ba1c3a880f6572a68ed83e7dce325494`.
+
 ## net45t-csnt-k12-h1024-ht128.nnue
 
 Net45t has net45's architecture, data and wide stage. Only the final stage changes, in two steps.
