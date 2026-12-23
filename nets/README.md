@@ -21,8 +21,9 @@ Net47 replaces net45t's 128 leaf threats with full threat inputs in the first la
 | --- | --- | --- | --- | --- | --- |
 | Short run of 8 epochs, full threat inputs | Short run of 8 epochs, leaf threats | +6.64 ± 5.23 | 4,864 | H1 | 6 |
 | **Net47 (this file)** | **net45t, the default it replaces** | **+10.13 ± 7.11** | **2,538** | **H1** | **0** |
+| Release build: net47, engine changes and huge pages | `main` `43bf6c68` with net45t | +24.04 ± 12.25 | 912 | H1 | 0 |
 
-Both matches ran at 10+0.1, Threads 1, Hash 16, SPRT with normalized bounds [0, 10], and both engines of a match had the same source. The second match changes the architecture and adds g30bs, so its gain belongs to the two together.
+All ran at 10+0.1, Threads 1, Hash 16, SPRT with normalized bounds [0, 10], and both engines of the first two matches had the same source. The second match changes the architecture and adds g30bs, so its gain belongs to the two together.
 
 Commands, with net45's shard lists and g30bs appended to both:
 
