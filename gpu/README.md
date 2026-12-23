@@ -124,6 +124,39 @@ far more instructions than a CPU node: before the last row's changes, `-DPROFILE
 at about 40% of the time (the NNUE update 22%, the board 14%), `undo_move` at 12% and search control
 at 20%.
 
+### Main's search of 2026-12-23
+
+The kernel had fallen ten changes behind `src/search.cpp`. It now has them all: ProbCut, the material scale, pins in
+static exchange evaluation, the check extension only at the horizon, null-move reduction of depth/3, the futility
+value as a node's bound, the fail-low bonus and the static-eval difference for the previous quiet move, deeper or
+shallower re-searches, and repetitions before the root needing two occurrences. With net45t it plays the same 200 games
+as `ref.cpp` at 5,000 nodes (23,626 lines).
+
+A match with `ref.cpp` cannot show a mistake both share. The first version ended a game at a position's second
+occurrence, in all three game loops, while the search needs the third: 25% of its games were drawn with one side
+at 300 or more. After any change, also compare the draw rate, and the share of games drawn at such a score, with
+the previous generation's.
+
+Its first version took more time a node. `bench.py` on an idle 5060 Ti, 34,560 positions, 2,880 at once, net45t, each
+timed twice in opposite orders:
+
+| Kernel | GPU time | Searches per second |
+| --- | --- | --- |
+| Before (the search of early December) | 8.38 and 8.39 s | 4,120 |
+| Main's search | 10.82 and 10.82 s | 3,195 |
+| Main's search and the slider unions one direction a lane (Astra's) | 9.89 and 9.91 s | 3,490 |
+| ProbCut's captures through the quiescence states (17,280 positions from here on) | 4.63 and 4.64 s | 3,730 |
+| One `do_move` for the move loop and the singular search's return | 4.04 s | **4,280** |
+
+The last two rows compute the same thing with less code. Each inlined copy of `do_move`, the generator or the move loop
+in `search_run` takes registers from every node, whether it runs or not: with ProbCut switched off but still compiled in,
+the search was as slow as with it on. Spills fell from 296 to 112 bytes. Making the copies functions of their own did not help.
+
+The slider unions were also timed alone on the old search, by a rule fixed beforehand: 7.06% [6.85, 7.32] and 7.03%
+[6.73, 7.39] of the time saved in two panels.
+
+A node limit is tested once every 1,024 nodes, in the engine and in the kernel, so 5,000 nodes a move means 5,120.
+
 ## Matches
 
 ```
