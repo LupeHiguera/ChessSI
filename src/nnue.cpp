@@ -1128,6 +1128,19 @@ int NNUE::evaluate(const Position& pos) {
         // features and sums their rows.
         const Color stm = pos.side_to_move();
         int64_t sum = 0;
+#if !defined(__AVX2__)
+        // The full threat inputs join the units they feed here; the AVX2 code joins them inside its own sum.
+        alignas(64) int16_t withThreats[2][4096];
+        for (int half = 0; net.fullThreats && half < 2; ++half) {
+            const int16_t* t = acc + 2 * h + ((stm == WHITE) == (half == 0) ? 0 : net.fullWidth);
+            const int halfT = net.fullWidth / 2;
+            std::copy(halves[half], halves[half] + h, withThreats[half]);
+            for (int side = 0; side < 2; ++side)
+                for (int i = 0; i < halfT; ++i)
+                    withThreats[half][side * halfH + i] = int16_t(withThreats[half][side * halfH + i] + t[side * halfT + i]);
+            halves[half] = withThreats[half];
+        }
+#endif
 #if defined(__AVX2__)
         const __m256i lo = _mm256_setzero_si256(), hi = _mm256_set1_epi16(QA);
         auto pw_term = [&](const int16_t* x0, const int16_t* x1, const int16_t* w, int i, __m256i acc) {
