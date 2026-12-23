@@ -1557,8 +1557,11 @@ __device__ bool has_legal_move(Game* g, const Net& net, short* acc, int ply, Tab
 
 // The states of a call. A search call starts in S_ENTRY, a quiescence call in Q_ENTRY; the others
 // resume a call after the child named by the state returns.
-enum { S_ENTRY, S_NULL_DONE, S_MOVES, S_PC_LOOP, S_PC_Q_DONE, S_PC_DONE, S_GEN, S_LOOP, S_SING_DONE, S_SEARCH_MOVE, S_FIRST_DONE, S_RED_DONE, S_FULL_DONE, S_PV_DONE,
-       Q_ENTRY, Q_LOOP, Q_DONE };
+enum { S_ENTRY, S_NULL_DONE, S_MOVES, S_GEN, S_LOOP, S_SING_DONE, S_MAKE, S_SEARCH_MOVE, S_FIRST_DONE, S_RED_DONE, S_FULL_DONE, S_PV_DONE,
+       Q_ENTRY, Q_LOOP, Q_DONE,
+       // ProbCut tries captures as quiescence does, so it runs through the same code: a second copy of the generator, the
+       // move loop and do_move crowds the registers, which costs every node (gpu/README.md).
+       PC_GEN, PC_LOOP, PC_Q_DONE, PC_DONE };
 
 // The slot of a call's moves, scores and quiets (see Game::moves).
 __device__ __forceinline__ int move_slot(const Frame& f) { return f.excl ? MAX_PLY + 1 + f.ply : f.ply; }
@@ -1723,52 +1726,8 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
             // ProbCut: a capture that holds a search four plies shallower at beta + PROBCUT_MARGIN.
             if (!f.pvNode && !f.inCheck && !f.excl && f.depth >= 5 && abs(f.beta) < VALUE_MATE_IN_MAX_PLY
                 && !(f.ttDepth >= f.depth - 3 && f.ttScore < f.beta + PROBCUT_MARGIN)) {
-                PB(0) f.n = generate(g, g->moves[f.ply], true);
-                __syncwarp(); PE(0)
-                PB(1) score_moves(g, tb, 0, g->moves[f.ply], f.n, g->scores[f.ply], MOVE_NONE, -1); PE(1)
-                f.i = 0;
-                f.state = S_PC_LOOP;
+                f.state = PC_GEN;
             } else f.state = S_GEN;
-            continue;
-        }
-        case S_PC_LOOP: {
-            int probcutBeta = f.beta + PROBCUT_MARGIN, seeThreshold = (probcutBeta - f.staticEval) * 3 / 10;
-            bool found = false;
-            while (f.i < f.n) {
-                PB(2) u16 m = pick_move(g->moves[f.ply], g->scores[f.ply], f.n, f.i); PE(2)
-                ++f.i;
-                PB(7) bool seeOk = see_ge(g, m, seeThreshold); PE(7)
-                if (!seeOk) continue;
-                PB(8) bool ok = legal(g, m, f.inCheck); PE(8)
-                if (!ok) continue;
-                u8 moved = g->board[m & 63];
-                PB(3) do_move(g, m, net, acc, tb, PF_QSEARCH, true); PE(3)
-                f.m = m;
-                g->moveStack[f.ply] = m;
-                g->pieceStack[f.ply] = moved;
-                g->doubleExt[f.ply + 1] = g->doubleExt[f.ply];
-                __syncwarp();
-                found = true;
-                break;
-            }
-            if (found) CALL(S_PC_Q_DONE, Q_ENTRY, -probcutBeta, -probcutBeta + 1, 0, gives_check(g, f.m))
-            f.state = S_GEN;
-            continue;
-        }
-        case S_PC_Q_DONE: // the quiescence search that screens the capture returned
-            // Like the engine, a stopped search makes this call too (its score reads 0) and counts its node.
-            if (-f.childScore >= f.beta + PROBCUT_MARGIN)
-                CALL(S_PC_DONE, S_ENTRY, -(f.beta + PROBCUT_MARGIN), -(f.beta + PROBCUT_MARGIN) + 1, f.depth - 4, gives_check(g, f.m))
-            // fall through: its score stands
-        case S_PC_DONE: {
-            int v = -f.childScore;
-            PB(4) undo_move(g, f.m); PE(4)
-            if (stopped) RETURN(0)
-            if (v >= f.beta + PROBCUT_MARGIN) {
-                PB(6) tt_store(tb, f.key, f.m, score_to_tt(v, f.ply), f.depth - 3, BOUND_LOWER); PE(6)
-                RETURN(v)
-            }
-            f.state = S_PC_LOOP;
             continue;
         }
         case S_GEN: {
@@ -1819,13 +1778,6 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 }
                 PB(8) bool ok = legal(g, m, f.inCheck); PE(8)
                 if (!ok) continue;
-                u8 moved = g->board[m & 63];
-                PB(3) do_move(g, m, net, acc, tb, PF_SEARCH, true); PE(3)
-                ++f.legalMoves;
-                g->moveStack[f.ply] = m;
-                g->pieceStack[f.ply] = moved;
-                g->doubleExt[f.ply + 1] = g->doubleExt[f.ply] + (f.ext == 2);
-                __syncwarp();
                 found = true;
                 break;
             }
@@ -1834,7 +1786,7 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 CALL_EXCLUDING(S_SING_DONE, singularBeta - 1, singularBeta, (f.depth - 1) / 2, f.m)
             }
             if (found) {
-                f.state = S_SEARCH_MOVE;
+                f.state = S_MAKE;
                 continue;
             }
             // With a move excluded, the excluded move was the only legal one.
@@ -1867,6 +1819,9 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
                 f.state = S_LOOP;
                 continue;
             }
+        }
+        // fall through
+        case S_MAKE: { // make f.m, which is legal
             u8 moved = g->board[f.m & 63];
             PB(3) do_move(g, f.m, net, acc, tb, PF_SEARCH, true); PE(3)
             ++f.legalMoves;
@@ -1953,39 +1908,71 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
             if (f.ply >= MAX_PLY - 1 || standPat >= f.beta) RETURN(standPat)
             f.alpha = max(f.alpha, standPat);
             f.staticEval = standPat; // for delta pruning
+            f.best = standPat;
+        }
+        // fall through
+        case PC_GEN: {
             PB(0) f.n = generate(g, g->moves[move_slot(f)], true);
             __syncwarp(); PE(0)
             PB(1) score_moves(g, tb, 0, g->moves[move_slot(f)], f.n, g->scores[move_slot(f)], MOVE_NONE, -1); PE(1)
-            f.best = standPat;
             f.i = 0;
-            f.state = Q_LOOP;
+            f.state = f.state == PC_GEN ? PC_LOOP : Q_LOOP;
         }
         // fall through
-        case Q_LOOP: {
+        case Q_LOOP:
+        case PC_LOOP: {
+            const bool pc = f.state == PC_LOOP;
+            const int probcutBeta = f.beta + PROBCUT_MARGIN, seeThreshold = pc ? (probcutBeta - f.staticEval) * 3 / 10 : p.qsSee;
             u16* list = g->moves[move_slot(f)];
             int* scores = g->scores[move_slot(f)];
             bool found = false;
             while (f.i < f.n) {
                 PB(2) u16 m = pick_move(list, scores, f.n, f.i); PE(2)
                 ++f.i;
-                if (p.qsDelta && (m & (3 << 14)) != M_PROMOTION && f.staticEval + p.qsDelta
+                if (!pc && p.qsDelta && (m & (3 << 14)) != M_PROMOTION && f.staticEval + p.qsDelta
                     + PIECE_VALUE[(m & (3 << 14)) == M_EN_PASSANT ? PAWN : type_of(g->board[(m >> 6) & 63])] <= f.alpha) continue;
-                PB(7) bool seeOk = see_ge(g, m, p.qsSee); PE(7)
+                PB(7) bool seeOk = see_ge(g, m, seeThreshold); PE(7)
                 if (!seeOk) continue;
                 PB(8) bool ok = legal(g, m, f.inCheck); PE(8)
                 if (!ok) continue;
+                u8 moved = g->board[m & 63];
                 PB(3) do_move(g, m, net, acc, tb, PF_QSEARCH, true); PE(3)
                 f.m = m;
+                if (pc) {
+                    g->moveStack[f.ply] = m;
+                    g->pieceStack[f.ply] = moved;
+                    g->doubleExt[f.ply + 1] = g->doubleExt[f.ply];
+                    __syncwarp();
+                }
                 found = true;
                 break;
+            }
+            if (pc) {
+                if (found) CALL(PC_Q_DONE, Q_ENTRY, -probcutBeta, -probcutBeta + 1, 0, gives_check(g, f.m))
+                f.state = S_GEN;
+                continue;
             }
             if (found) CALL(Q_DONE, Q_ENTRY, -f.beta, -f.alpha, 0, gives_check(g, f.m))
             RETURN(f.best)
         }
+        case PC_Q_DONE: // the quiescence search that screens a ProbCut capture returned
+            // Like the engine, a stopped search makes this call too (its score reads 0) and counts its node.
+            if (-f.childScore >= f.beta + PROBCUT_MARGIN)
+                CALL(PC_DONE, S_ENTRY, -(f.beta + PROBCUT_MARGIN), -(f.beta + PROBCUT_MARGIN) + 1, f.depth - 4, gives_check(g, f.m))
+            // fall through: its score stands
+        case PC_DONE:
         case Q_DONE: {
             int score = -f.childScore;
             PB(4) undo_move(g, f.m); PE(4)
             if (stopped) RETURN(0)
+            if (f.state != Q_DONE) {
+                if (score >= f.beta + PROBCUT_MARGIN) {
+                    PB(6) tt_store(tb, f.key, f.m, score_to_tt(score, f.ply), f.depth - 3, BOUND_LOWER); PE(6)
+                    RETURN(score)
+                }
+                f.state = PC_LOOP;
+                continue;
+            }
             if (score > f.best) {
                 f.best = score;
                 if (score > f.alpha) {
