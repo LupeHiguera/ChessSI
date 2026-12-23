@@ -1990,6 +1990,17 @@ def shard_order(dir_of, seed, epoch, spread):
     return order[np.argsort((np.arange(len(order)) * 0.6180339887498949 + rng.random()) % 1.0)]
 
 
+def resume_conflicts(saved, args):
+    """The options that must be the ones a run was started with, or its resumed epochs would follow another recipe. A run
+    from before an option existed has its default. The spread order also depends on the seed and the directories."""
+    names = {"spread_order": False, "decided_keep": 1.0, "decided_score": 1000.0, "ft_decay": 0.0, "lr_final": None}
+    out = [n for n, default in names.items() if saved.get(n, default) != getattr(args, n)]
+    if args.spread_order:
+        base = lambda dirs: [os.path.basename(os.path.normpath(d)) for d in dirs]
+        out += ["seed"] * (saved["seed"] != args.seed) + ["shards"] * (base(saved["shards"]) != base(args.shards))
+    return out
+
+
 def thin_decided(rows, keep, limit, rng):
     """Drops all but the share `keep` of the rows whose score is at least `limit` for either side."""
     take = (np.abs(rows["scores"]) < limit) | (rng.random(len(rows["scores"])) < keep)
@@ -2054,6 +2065,9 @@ def train_streaming(args):
     print(f"{len(items)} shards: {ntrain} training positions, {nval} validation ({len(val['white'])} used), "
           f"{sum(n for _, n in items)} before deduplication; set up in {time.time() - t0:.0f}s", flush=True)
 
+    if args.spread_order:
+        print(f"spread shard order: seed {args.seed}, {len(args.shards)} directories from {args.shards[0]} (oldest) to {args.shards[-1]}", flush=True)
+
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     dev = torch.device("cuda")
@@ -2091,6 +2105,8 @@ def train_streaming(args):
             raise SystemExit(f"{state_path} was started {'without' if args.mirror else 'with'} --mirror")
         if state["args"].get("king_buckets", 0) != args.king_buckets:
             raise SystemExit(f"{state_path} was started with --king-buckets {state['args'].get('king_buckets', 0)}")
+        if conflicts := resume_conflicts(state["args"], args):
+            raise SystemExit(f"{state_path} was started with other values of: {', '.join(conflicts)}")
         net.load_state_dict(state["net"])
         opt.load_state_dict(state["opt"])
         sched.load_state_dict(state["sched"])
