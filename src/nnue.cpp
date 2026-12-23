@@ -430,8 +430,8 @@ constexpr int ThreatInputs = 60144;
 constexpr uint8_t ThreatTargets[6] = {0b001011, 0b011111, 0b001111, 0b001111, 0b011111, 0}; // by attacker: P N B R Q
 
 // One word names a threat's row for both perspectives: White's in the low half, Black's in the high half. The rows are
-// numbered so that a view's number is the threat's own number with two bits changed (GPT-6's design): +1 mirrors the
-// files, +2 changes the perspective. Loading a network puts its rows in this order.
+// numbered so that a view's number is the threat's own number XOR 1 if the view mirrors the files, XOR 2 if it is
+// Black's (GPT-6's design). Loading a network puts its rows in this order.
 struct ThreatIndex {
     uint32_t group[12][12];   // [attacker][attacked]: first number << 16 | the edge bit that drops the threat
     uint16_t edge[5][64][64]; // [type][from][to], seen from the attacker's side: 4 * rank + (from on files e-h) + drop bits
@@ -661,9 +661,10 @@ void ThreatIndex::init() {
         return base[side][at][tside][tt] + rank[at == PAWN && side ? 6 : at][from][to];
     };
 
-    // Our order. Of two pieces that attack each other, the one further from its own side keeps the threat, then the one
-    // nearer the middle files, then the higher square: a rule that no change of view alters. Bits 12 to 14 of an edge say
-    // that the other end keeps it, for two pieces of one colour, a white attacker and a black one.
+    // Our order. Of two pieces of one type that attack each other (pawns: of opposite colours), one keeps the threat: the
+    // one further from its own home rank, then further from the nearer edge file, then on the higher square. That is
+    // settled on the board, before any view mirrors it. Bits 12 to 14 of an edge say that the other end keeps the threat,
+    // for two pieces of one colour, a white attacker and a black one.
     auto fold = [](Square s) { return file_of(s) >= 4 ? s ^ 7 : s; };
     int half[5] = {};
     for (int t = PAWN; t < KING; ++t)
@@ -695,7 +696,8 @@ void ThreatIndex::init() {
                 first += 4 * half[at];
             }
 
-    // Every threat a board can hold, in all four views, must name one row of the file.
+    // Every threat a board can hold (no pawn on the first or last rank) must name one row of the file in all four views,
+    // and of two that are one threat seen from both ends exactly one must count.
     bool sound = total == ThreatInputs && first == ThreatInputs;
     fileRow.assign(ThreatInputs, -1);
     for (Piece a = 0; a < 12; ++a)
@@ -713,6 +715,12 @@ void ThreatIndex::init() {
                     uint32_t list[2];
                     int n = 0;
                     put_threat(list, n, 0, group[a], edge[type_of(a)][from ^ side], t, to ^ side);
+                    if (type_of(a) == type_of(t) && (type_of(a) != PAWN || a != t)) {
+                        const int other = color_of(t) ? 56 : 0;
+                        int back = 0;
+                        put_threat(list + 1, back, 0, group[t], edge[type_of(t)][to ^ other], a, from ^ other);
+                        sound = sound && n + back == 1;
+                    }
                     if (!n)
                         continue;
                     for (Color c : {WHITE, BLACK})
