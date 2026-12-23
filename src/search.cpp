@@ -42,7 +42,7 @@ constexpr auto BehindKingBlocker = [] {
     for (Square king = 0; king < 64; ++king)
         for (Square from = 0; from < 64; ++from) {
             int df = file_of(from) - file_of(king), dr = rank_of(from) - rank_of(king);
-            if (from == king || (df && dr && std::abs(df) != std::abs(dr)))
+            if (from == king || (df && dr && df != dr && df != -dr))
                 continue;
             df = (df > 0) - (df < 0);
             dr = (dr > 0) - (dr < 0);
@@ -64,7 +64,7 @@ constexpr LineTables Lines = [] {
     for (Square a = 0; a < 64; ++a)
         for (Square b = 0; b < 64; ++b) {
             int df = file_of(b) - file_of(a), dr = rank_of(b) - rank_of(a);
-            if (a == b || (df && dr && std::abs(df) != std::abs(dr)))
+            if (a == b || (df && dr && df != dr && df != -dr))
                 continue;
             df = (df > 0) - (df < 0);
             dr = (dr > 0) - (dr < 0);

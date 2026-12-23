@@ -32,12 +32,31 @@ endif
 SRCS := $(wildcard src/*.cpp)
 HDRS := $(wildcard src/*.h)
 
-.PHONY: all debug test test-rfp bench clean
+.PHONY: all pgo debug test test-rfp bench clean
 
 all: $(EXE)
 
 $(EXE): $(SRCS) $(HDRS) $(EVALFILE)
 	$(CXX) $(CXXFLAGS) $(NETFLAGS) $(SRCS) -o $(EXE) $(LDFLAGS)
+
+# The same engine, faster: built twice, the second time with a profile of its own bench and with link-time
+# optimisation. Best with clang (its llvm-profdata must be beside it): make pgo CXX=clang++
+ifneq ($(findstring clang,$(shell $(CXX) --version 2>/dev/null)),)
+    PGO_LTO   := -flto -fuse-ld=lld
+    PGO_BUILD := -fprofile-instr-generate
+    PGO_USE   := -fprofile-instr-use=pgo.profdata
+    PGO_MERGE := $(or $(wildcard $(dir $(shell command -v $(CXX)))llvm-profdata),llvm-profdata) merge -o pgo.profdata default.profraw
+else
+    PGO_BUILD := -fprofile-generate
+    PGO_USE   := -fprofile-use -fprofile-correction -Wno-missing-profile
+    PGO_MERGE := true
+endif
+pgo: $(SRCS) $(HDRS) $(EVALFILE)
+	$(CXX) $(CXXFLAGS) $(NETFLAGS) $(PGO_LTO) $(PGO_BUILD) $(SRCS) -o $(EXE) $(LDFLAGS)
+	./$(EXE) bench 14 > /dev/null
+	$(PGO_MERGE)
+	$(CXX) $(CXXFLAGS) $(NETFLAGS) $(PGO_LTO) $(PGO_USE) $(SRCS) -o $(EXE) $(LDFLAGS)
+	rm -f *.gcda default.profraw pgo.profdata
 
 # Unoptimised build with sanitizers for hunting crashes and undefined behaviour.
 debug:
