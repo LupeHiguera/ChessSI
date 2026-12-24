@@ -8,13 +8,18 @@
 
 enum Bound : uint8_t { BOUND_NONE, BOUND_UPPER, BOUND_LOWER, BOUND_EXACT };
 
+constexpr int NO_EVAL = -32768; // an entry's evaluation when the position was in check
+
 struct TTEntry {
-    uint64_t key;
+    uint64_t keyEval; // the key's low 48 bits, below the position's static evaluation before correction
     Move move;
     int16_t score;
     int8_t depth;
     uint8_t bound;
     uint8_t generation;
+
+    bool holds(uint64_t key) const { return (keyEval ^ key) << 16 == 0 && bound != BOUND_NONE; }
+    int eval() const { return int16_t(keyEval >> 48); }
 };
 static_assert(sizeof(TTEntry) == 16, "four entries fill one 64-byte bucket");
 
@@ -37,7 +42,9 @@ public:
     const TTEntry* probe(uint64_t key) const;
     // Starts loading the bucket for `key` into cache, ahead of a probe.
     void prefetch(uint64_t key) const { __builtin_prefetch(table.data() + index(key)); }
-    void store(uint64_t key, Move move, int score, int depth, Bound bound);
+    // Quiescence stores at depth 0. Such a result leaves this position's deeper one alone, and one from an earlier search
+    // stays while it is more than eight plies deep for each search since.
+    void store(uint64_t key, Move move, int score, int depth, Bound bound, int eval);
 
 private:
     size_t index(uint64_t key) const { return size_t((__uint128_t(key) * table.size()) >> 64); }
