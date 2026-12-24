@@ -32,7 +32,7 @@ The engine speaks UCI on stdin. Extra commands: `perft <depth>`, `d` (show board
 | File | Contents |
 | --- | --- |
 | `src/types.h` | Colors, pieces, squares (a1 = 0), 16-bit move encoding, score constants |
-| `src/bitboard.*` | Attack tables, magic bitboards (found at startup with a fixed seed) |
+| `src/bitboard.*` | Attack tables; sliding attacks by arithmetic on the lines through a square |
 | `src/position.*` | Board, FEN, `do_move`/`undo_move`, Zobrist keys, draw detection |
 | `src/movegen.*` | Pseudo-legal move generation; `do_move` returns false for illegal moves |
 | `src/eval.*` | Evaluation entry point; PeSTO tables when no network is loaded |

@@ -3,25 +3,10 @@
 Bitboard PawnAttacks[2][64];
 Bitboard KnightAttacks[64];
 Bitboard KingAttacks[64];
-Magic RookMagics[64];
-Magic BishopMagics[64];
+SliderMasks LineMasks[64];
+uint8_t RankAttacks[8][64];
 
 namespace {
-
-Bitboard RookTable[0x19000];
-Bitboard BishopTable[0x1480];
-
-// xorshift64*; a fixed seed keeps the magics identical on every run.
-struct PRNG {
-    uint64_t s;
-    uint64_t rand() {
-        s ^= s >> 12;
-        s ^= s << 25;
-        s ^= s >> 27;
-        return s * 2685821657736338717ULL;
-    }
-    uint64_t sparse_rand() { return rand() & rand() & rand(); }
-};
 
 Bitboard leaper_attacks(Square s, const int (*deltas)[2], int count) {
     Bitboard attacks = 0;
@@ -33,66 +18,21 @@ Bitboard leaper_attacks(Square s, const int (*deltas)[2], int count) {
     return attacks;
 }
 
-Bitboard sliding_attacks(Square s, Bitboard occ, bool rook) {
-    static constexpr int RookDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
-    static constexpr int BishopDirs[4][2] = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
-    const auto& dirs = rook ? RookDirs : BishopDirs;
+// The squares from s along direction (df, dr) and its opposite, up to and including the first piece each way.
+Bitboard walk_line(Square s, Bitboard occ, int df, int dr) {
     Bitboard attacks = 0;
-    for (const auto& d : dirs) {
-        int f = file_of(s) + d[0], r = rank_of(s) + d[1];
+    for (int sign = 1; sign >= -1; sign -= 2) {
+        int f = file_of(s) + sign * df, r = rank_of(s) + sign * dr;
         while (f >= 0 && f < 8 && r >= 0 && r < 8) {
             Square t = make_square(f, r);
             attacks |= square_bb(t);
             if (occ & square_bb(t))
                 break;
-            f += d[0];
-            r += d[1];
+            f += sign * df;
+            r += sign * dr;
         }
     }
     return attacks;
-}
-
-void init_magics(Magic magics[], Bitboard table[], bool rook) {
-    static Bitboard occupancy[4096], reference[4096];
-    static int epoch[4096];
-    int attempt = 0;
-    Bitboard* next = table;
-    PRNG rng{rook ? 0x2545F4914F6CDD1DULL : 0x9E3779B97F4A7C15ULL};
-
-    for (Square s = 0; s < 64; ++s) {
-        Magic& m = magics[s];
-        Bitboard edges = ((RANK_1 | RANK_8) & ~rank_bb(s)) | ((FILE_A | FILE_H) & ~file_bb(s));
-        m.mask = sliding_attacks(s, 0, rook) & ~edges;
-        m.shift = 64 - popcount(m.mask);
-        m.attacks = next;
-
-        // Enumerate every subset of the mask (Carry-Rippler).
-        int size = 0;
-        Bitboard b = 0;
-        do {
-            occupancy[size] = b;
-            reference[size] = sliding_attacks(s, b, rook);
-            ++size;
-            b = (b - m.mask) & m.mask;
-        } while (b);
-        next += size;
-
-        for (int i = 0; i < size;) {
-            do
-                m.magic = rng.sparse_rand();
-            while (popcount((m.mask * m.magic) >> 56) < 6);
-
-            ++attempt;
-            for (i = 0; i < size; ++i) {
-                unsigned idx = m.index(occupancy[i]);
-                if (epoch[idx] < attempt) {
-                    epoch[idx] = attempt;
-                    m.attacks[idx] = reference[i];
-                } else if (m.attacks[idx] != reference[i])
-                    break;
-            }
-        }
-    }
 }
 
 } // namespace
@@ -108,8 +48,9 @@ void Bitboards::init() {
         KingAttacks[s] = leaper_attacks(s, KingDeltas, 8);
         PawnAttacks[WHITE][s] = leaper_attacks(s, WhitePawnDeltas, 2);
         PawnAttacks[BLACK][s] = leaper_attacks(s, BlackPawnDeltas, 2);
+        LineMasks[s] = {walk_line(s, 0, 1, 1), walk_line(s, 0, 0, 1), walk_line(s, 0, 1, -1), 0};
     }
-
-    init_magics(RookMagics, RookTable, true);
-    init_magics(BishopMagics, BishopTable, false);
+    for (int file = 0; file < 8; ++file)
+        for (int inner = 0; inner < 64; ++inner)
+            RankAttacks[file][inner] = uint8_t(walk_line(make_square(file, 0), Bitboard(inner) << 1, 1, 0));
 }

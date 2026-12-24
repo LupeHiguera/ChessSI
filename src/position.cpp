@@ -279,11 +279,13 @@ std::string Position::pretty() const {
 
 bool Position::attacked(Square s, Color by) const {
     Bitboard occ = pieces();
-    return (PawnAttacks[~by][s] & pieces(by, PAWN))
+    if ((PawnAttacks[~by][s] & pieces(by, PAWN))
         || (KnightAttacks[s] & pieces(by, KNIGHT))
-        || (KingAttacks[s] & pieces(by, KING))
-        || (bishop_attacks(s, occ) & (pieces(by, BISHOP) | pieces(by, QUEEN)))
-        || (rook_attacks(s, occ) & (pieces(by, ROOK) | pieces(by, QUEEN)));
+        || (KingAttacks[s] & pieces(by, KING)))
+        return true;
+    const BothSliders seen = slider_attacks(s, occ);
+    return (seen.bishop & (pieces(by, BISHOP) | pieces(by, QUEEN)))
+        || (seen.rook & (pieces(by, ROOK) | pieces(by, QUEEN)));
 }
 
 bool Position::do_move(Move m) {
