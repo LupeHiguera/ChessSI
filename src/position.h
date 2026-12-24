@@ -58,6 +58,10 @@ public:
     // the position's third occurrence.
     bool is_draw(int ply) const;
 
+    // Whether one reversible move of a piece other than a pawn joins this position to an earlier one
+    // of the search line. ply: distance from the search root; the root and the game before it do not count.
+    bool upcoming_repetition(int ply) const;
+
     // The NNUE accumulator for this ply, or nullptr if none matches the loaded network.
     const int16_t* accumulator() const;
 

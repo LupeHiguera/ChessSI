@@ -9,6 +9,7 @@
 # Settings (environment variables), as in sprt.sh:
 #   NAME=nnue-sprt   name for the binary and PGN, so several tests can run at once
 #   REF=HEAD         commit to build the binary from
+#   HASH=16          hash per engine in MB; use HASH=128 with TC=60+0.6 (see sprt.sh)
 #   TC=10+0.1  ELO0=0 ELO1=10  ALPHA=0.05 BETA=0.05  ROUNDS=100000  CONCURRENCY=N  CPUS=list
 #   BOOK=path        EPD opening book (default: books/UHO_Lichess_4852_v1.epd)
 #   FASTCHESS=path   fastchess binary (default: fastchess on PATH)
@@ -21,7 +22,7 @@ cd "$(dirname "$0")/.."
 new=$(realpath "${1:?usage: scripts/nnue-sprt.sh <new.nnue> <base.nnue>}")
 base=$(realpath "${2:?usage: scripts/nnue-sprt.sh <new.nnue> <base.nnue>}")
 NAME=${NAME:-nnue-sprt} REF=${REF:-HEAD}
-TC=${TC:-10+0.1} ELO0=${ELO0:-0} ELO1=${ELO1:-10} ALPHA=${ALPHA:-0.05} BETA=${BETA:-0.05}
+TC=${TC:-10+0.1} HASH=${HASH:-16} ELO0=${ELO0:-0} ELO1=${ELO1:-10} ALPHA=${ALPHA:-0.05} BETA=${BETA:-0.05}
 ROUNDS=${ROUNDS:-100000}
 BOOK=${BOOK:-books/UHO_Lichess_4852_v1.epd}
 FASTCHESS=${FASTCHESS:-fastchess}
@@ -35,12 +36,12 @@ rm -rf "engines/$NAME-src"; mkdir "engines/$NAME-src"
 git archive "$REF" | tar -x -C "engines/$NAME-src"
 make -s -C "engines/$NAME-src" EXE="$PWD/engines/$NAME-bin"
 n=$(basename "$new" .nnue) b=$(basename "$base" .nnue)
-echo "binary from $(git rev-parse --short "$REF"); $n vs $b at $TC, SPRT [$ELO0, $ELO1], $CONCURRENCY games in parallel${CPUS:+ on cores $CPUS}"
+echo "binary from $(git rev-parse --short "$REF"); $n vs $b at $TC, Hash $HASH, SPRT [$ELO0, $ELO1], $CONCURRENCY games in parallel${CPUS:+ on cores $CPUS}"
 
 "$FASTCHESS" \
     -engine cmd="engines/$NAME-bin" name="$n" option.EvalFile="$new" \
     -engine cmd="engines/$NAME-bin" name="$b" option.EvalFile="$base" \
-    -each tc="$TC" option.Hash=16 option.Threads=1 \
+    -each tc="$TC" option.Hash="$HASH" option.Threads=1 \
     -openings file="$BOOK" format=epd order=random \
     -rounds "$ROUNDS" -games 2 -repeat -recover \
     -resign movecount=3 score=400 twosided=true \
