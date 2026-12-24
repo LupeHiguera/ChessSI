@@ -404,7 +404,8 @@ struct Searcher {
     }
 
     // The network's eval plus what correction history has learned for these pawns.
-    int corrected_eval() {
+    // raw is the evaluation before correction: the table's, or NO_EVAL to have it computed here.
+    int corrected_eval(int& raw) {
         Color us = pos.side_to_move();
         // The five entries lie anywhere in 320 KB of tables and are seldom in the first-level
         // cache: start loading them, evaluate, then read them.
@@ -415,7 +416,8 @@ struct Searcher {
         const int16_t* major = &pieceCorrHist[us][1][piece_index(pos, ROOK, QUEEN)];
         for (const int16_t* entry : {pawn, nonPawnWhite, nonPawnBlack, minor, major})
             __builtin_prefetch(entry);
-        int raw = evaluate(pos) * MatScale[popcount(pos.pieces())] / 1024;
+        if (raw == NO_EVAL)
+            raw = std::clamp(evaluate(pos) * MatScale[popcount(pos.pieces())] / 1024, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
         int nonPawn = *nonPawnWhite + *nonPawnBlack;
         int pieces = *minor * CorrMinor + *major * CorrMajor;
         int correction = (*pawn + nonPawn / 2 + pieces / 64) / 16;
@@ -548,17 +550,33 @@ struct Searcher {
         if (stopped)
             return 0;
 
-        int standPat = corrected_eval();
-        if (ply >= MAX_PLY - 1 || standPat >= beta)
-            return standPat;
-        alpha = std::max(alpha, standPat);
+        const TTEntry* tte = TT.probe(pos.key()); // any entry is deep enough here
+        const Move ttMove = tte ? tte->move : MOVE_NONE;
+        const int ttScore = tte ? score_from_tt(tte->score, ply) : 0;
+        const Bound ttBound = tte ? Bound(tte->bound) : BOUND_NONE;
+        int raw = tte ? tte->eval() : NO_EVAL;
+        if (beta - alpha == 1
+            && (ttBound == BOUND_EXACT || (ttBound == BOUND_LOWER && ttScore >= beta) || (ttBound == BOUND_UPPER && ttScore <= alpha)))
+            return ttScore;
+
+        int best = corrected_eval(raw);
+        if (std::abs(ttScore) < VALUE_MATE_IN_MAX_PLY
+            && (ttBound == BOUND_EXACT || (ttBound == BOUND_LOWER && ttScore > best) || (ttBound == BOUND_UPPER && ttScore < best)))
+            best = ttScore;
+        if (ply >= MAX_PLY - 1 || best >= beta) {
+            if (!tte)
+                TT.store(pos.key(), MOVE_NONE, score_to_tt(best, ply), 0, BOUND_LOWER, raw);
+            return best;
+        }
+        const int originalAlpha = alpha;
+        alpha = std::max(alpha, best);
 
         MoveList list;
         generate(pos, list, NOISY_MOVES);
         int scores[256 + ScorePad];
-        score_moves(list, scores, MOVE_NONE, -1);
+        score_moves(list, scores, ttMove, -1);
 
-        int best = standPat;
+        Move bestMove = MOVE_NONE;
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
             if (!see_ge(m, 0)) // losing captures cannot raise the stand-pat score
@@ -576,11 +594,14 @@ struct Searcher {
                 best = score;
                 if (score > alpha) {
                     alpha = score;
+                    bestMove = m;
                     if (score >= beta)
                         break;
                 }
             }
         }
+        const Bound bound = best >= beta ? BOUND_LOWER : best > originalAlpha ? BOUND_EXACT : BOUND_UPPER;
+        TT.store(pos.key(), bestMove, score_to_tt(best, ply), 0, bound, raw);
         return best;
     }
 
@@ -624,7 +645,8 @@ struct Searcher {
                 return ttScore;
         }
 
-        int staticEval = inCheck ? -VALUE_INF : corrected_eval();
+        int raw = tte ? tte->eval() : NO_EVAL;
+        int staticEval = inCheck ? -VALUE_INF : corrected_eval(raw);
         evalStack[ply] = staticEval;
         // Improving: the static eval is above the one at our previous move (two plies back, or four
         // when that node was in check; true when neither is known), as in Stockfish.
@@ -726,7 +748,7 @@ struct Searcher {
                 if (stopped)
                     return 0;
                 if (v >= probcutBeta) {
-                    TT.store(pos.key(), m, score_to_tt(v, ply), depth - 3, BOUND_LOWER);
+                    TT.store(pos.key(), m, score_to_tt(v, ply), depth - 3, BOUND_LOWER, raw);
                     return v;
                 }
             }
@@ -906,7 +928,7 @@ struct Searcher {
                         *e = int16_t(h);
                     }
             }
-            TT.store(pos.key(), bestMove, score_to_tt(best, ply), depth, bound);
+            TT.store(pos.key(), bestMove, score_to_tt(best, ply), depth, bound, raw);
         }
         return best;
     }
