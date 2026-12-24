@@ -445,7 +445,8 @@ void apply_threats(const int16_t* prev, int16_t* acc, const NNUE::Delta& d, cons
     Bitboard sliders = 0, leapers = 0;
     for (Bitboard b = changed; b;) {
         const Square s = pop_lsb(b);
-        sliders |= (bishop_attacks(s, kept) & diagonal) | (rook_attacks(s, kept) & straight);
+        const BothSliders seen = slider_attacks(s, kept);
+        sliders |= (seen.bishop & diagonal) | (seen.rook & straight);
         leapers |= (PawnAttacks[BLACK][s] & pos.pieces(WHITE, PAWN)) | (PawnAttacks[WHITE][s] & pos.pieces(BLACK, PAWN))
                  | (KnightAttacks[s] & pos.pieces(KNIGHT));
     }
