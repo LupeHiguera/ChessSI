@@ -1,11 +1,23 @@
 # Networks
 
 Every network ChessSI has used as its default, newest first. All are trained only on ChessSI's own
-games and searches (see the rules in `AGENTS.md`). The default is the Makefile's `EVALFILE`; any file
-here can also be loaded with `setoption name EvalFile value <path>`.
+games and searches (see the rules in `AGENTS.md`). The default is the Makefile's `EVALFILE`. The engine reads the
+formats CSNF and CSNR (net47's two files), also with `setoption name EvalFile value <path>`. An older file needs an engine
+of its time: check out the commit that added it.
 
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
+
+## net47-csnr-k12-h1024-t256.nnue
+
+Net47 in the form the search reads (format CSNR, described in `src/nnue.cpp`), made from the file below with
+`./chesssi savenet nets/net47-csnf-k12-h1024-t256.nnue nets/net47-csnr-k12-h1024-t256.nnue`.
+
+The board's rows go from int16 to int8, in steps of 4/255 in place of 1/255, and the threats' rows stand in the engine's
+order. The engine reads all tables where they lie in its own program file, so any number of running engines share one copy
+in memory. SHA-256 `b788831211020469e9a288c0cf0a8f6f86e3e1d9d14ee550c2cf8bed500918c7`.
+
+**Result.** +7.18 ± 5.49 against net47 with 16-bit rows, 3,726 games at 10+0.1, SPRT [0, 10] nElo passed, no game lost on time.
 
 ## net47-csnf-k12-h1024-t256.nnue
 
