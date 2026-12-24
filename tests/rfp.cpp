@@ -26,7 +26,7 @@ void check(const char* name, const std::string& fen, int depth, int alpha, int b
     limits.nodes = 200000;
     Searcher s(pos, limits);
     if (expected == Stop) s.nodes = 1023;
-    const int score = s.search(alpha, beta, depth, ply);
+    const int score = s.search(alpha, beta, depth, ply, false);
     bool ok = pos.fen() == originalFen && pos.key() == originalKey
            && pos.is_draw(INT_MAX) == originalDraw;
     if (expected == Cut) ok &= !s.stopped && s.nodes == 1 && score == staticEval;
@@ -78,7 +78,7 @@ void check_context(const char* name, bool throughNull) {
     const int ply = throughNull ? 2 : 1;
     if (throughNull) s.moveStack[0] = MOVE_NONE;
     s.moveStack[ply - 1] = predecessor;
-    const int score = s.search(0, 1, 3, ply);
+    const int score = s.search(0, 1, 3, ply, false);
     bool ok = !s.stopped && s.nodes == 1 && score == staticEval
            && staticEval - RfpMargin * 3 >= 1 // eligible at this depth of 3 with the widest margin
            && pos.rule50() == (throughNull ? 2 : 1)
@@ -130,7 +130,8 @@ int main() {
           1, -2001, -2000, SearchTree);
     check("pawn-only ending searches", "4k3/P7/2K5/8/8/8/8/8 w - - 0 1",
           1, -2001, -2000, SearchTree);
-    check("depth six searches", rook, 6, -2001, -2000, SearchTree);
+    check("the deepest eligible depth", rook, RfpDepth, -2001, -2000, Cut);
+    check("one ply deeper searches", rook, RfpDepth + 1, -2001, -2000, SearchTree);
     check("mate-band window searches", rook, 1, -VALUE_MATE_IN_MAX_PLY - 1,
           -VALUE_MATE_IN_MAX_PLY, SearchTree);
     check("insufficient static margin searches", rook, 1, 999, 1000, SearchTree);

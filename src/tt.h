@@ -17,6 +17,7 @@ struct TTEntry {
     int8_t depth;
     uint8_t bound;
     uint8_t generation;
+    uint8_t pv; // the position was searched with an open window, now or when an earlier entry said so
 
     bool holds(uint64_t key) const { return (keyEval ^ key) << 16 == 0 && bound != BOUND_NONE; }
     int eval() const { return int16_t(keyEval >> 48); }
@@ -48,7 +49,7 @@ public:
     // stays while it is more than eight plies deep for each search since.
     // With keep > 0, a result that is not exact and at least that many plies shallower than this position's entry
     // from the same search gives it only its best move. Entries from earlier searches are overwritten.
-    void store(uint64_t key, Move move, int score, int depth, Bound bound, int eval, int keep = 0);
+    void store(uint64_t key, Move move, int score, int depth, Bound bound, bool pv, int eval, int keep = 0);
 
 private:
     size_t index(uint64_t key) const { return size_t((__uint128_t(key) * table.size()) >> 64); }

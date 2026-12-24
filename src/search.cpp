@@ -103,35 +103,65 @@ struct TuneRegistration {
 #endif
 
 PARAM(RfpMargin, 77, 30, 200)
-PARAM(RfpDepth, 5, 2, 10)
+PARAM(RfpDepth, 6, 2, 10) // the deepest node reverse futility pruning ends
+PARAM(RfpWorse, 30, -200, 400) // less margin when the opponent's last move lowered its eval
+PARAM(NmpDepth, 4, 1, 8) // the least depth that tries a null move
 PARAM(NmpBase, 3, 1, 6)
 PARAM(NmpDepthDiv, 3, 2, 8)
 PARAM(NmpEvalDiv, 200, 50, 600)
 PARAM(NmpEvalMax, 3, 0, 6)
-PARAM(IirDepth, 4, 2, 8)
-PARAM(LmpBase, 6, 2, 16)
-PARAM(LmpDepth, 7, 3, 12)
-PARAM(FutMargin, 127, 40, 300)
-PARAM(FutDepth, 6, 2, 12)
+PARAM(NmpNear, 60, 0, 400) // a null search failing by less than this costs the node a ply
+PARAM(IirDepth, 5, 2, 8) // the least depth that loses a ply without a TT move
+PARAM(LmpBase, 8, 2, 16) // quiet moves tried at any depth before late move pruning
+PARAM(LmpMul, 192, 32, 768) // and 256ths of depth squared more
+PARAM(LmpNotImp, 384, 128, 1024) // 1024ths of that number when the eval is not improving
+PARAM(LmpDepth, 9, 3, 12) // the deepest node with late move pruning
+PARAM(FutBase, 170, -200, 600) // futility margin, in raw eval units
+PARAM(FutMargin, 110, 40, 300) // and more per ply that the late move reduction would leave
+PARAM(FutDepth, 10, 2, 12) // the most such plies with futility pruning
 PARAM(SeeQuiet, 60, 10, 150)
 PARAM(SeeCapture, 30, 5, 90)
-PARAM(SeeDepth, 6, 2, 12)
-PARAM(SingDepth, 8, 4, 12)
+PARAM(SeeDepth, 8, 2, 12) // the deepest node with SEE pruning
+PARAM(SingDepth, 6, 4, 12) // the least depth that tests the TT move for a singular extension
+PARAM(SingTtMargin, 4, 1, 8) // plies its TT entry may be shallower than the node
 PARAM(SingMargin, 16, 4, 64) // sixteenths of a point per ply of depth
 PARAM(DextMargin, 30, 5, 120)
+PARAM(NegExtCut, 1, 0, 4) // plies less for a TT move that is not singular at an expected cut node
 PARAM(HistMul, 300, 100, 600)
 PARAM(HistOff, 250, 0, 600)
 PARAM(HistMax, 1600, 600, 4000)
+PARAM(TtCutBonus, 1024, 0, 3072) // 1024ths of a cutoff's history bonus for the quiet TT move of a TT cutoff
+PARAM(EdMul, 31, 0, 100) // history for the opponent's quiet move per raw unit that it changed the static eval
+PARAM(EdMax, 4200, 0, 12000) // the most it gains that way
+PARAM(ContKeep, 712, 0, 1024) // 1024ths of the continuation history kept for the next search
+PARAM(OrdMain, 640, 0, 3072) // 1024ths of quiet history's weight beside the continuation entries
 PARAM(LmrBase, 82, 20, 160) // hundredths
 PARAM(LmrDiv, 225, 100, 320) // hundredths
-PARAM(LmrMoves, 4, 1, 10)
+PARAM(LmrMoves, 3, 1, 10) // moves searched before the first reduction
+// More or less reduction, in 1/1024 of a ply:
+PARAM(LmrCut, 1536, -1024, 3072) // more at an expected cut node
+PARAM(LmrTtPv, 512, -1024, 3072) // less at a node that is or was in a principal variation
+PARAM(LmrCutoffs, 512, -1024, 3072) // more after more than LmrCutoffN beta cutoffs one ply on
+PARAM(LmrCutoffN, 3, 0, 12) // see LmrCutoffs
+PARAM(LmrAlpha, 640, -2048, 2048) // more per 512 raw units (at most) that the static eval lies below alpha
+PARAM(NvPhaseLmr, 400, -1024, 1024) // more with over 16 pieces on the board, less with fewer
+PARAM(NvTrust, 60, 1, 1000) // a reduced search that fails low is repeated deeper if the child's static eval is this much above alpha
+PARAM(DeeperMargin, 65, 0, 200) // a re-search goes a ply deeper if the reduced one beat the best score by this and 2 a ply
+PARAM(ShallowMul, 2, 0, 12) // and a ply shallower if by less than this a ply
+PARAM(HindDown, 2, 1, 6) // a node entered with this reduction or more loses a ply if the move into it cost HindMargin
+PARAM(HindMargin, 180, 1, 800) // raw eval units, by the static evals before and after it
 PARAM(AspDelta, 22, 8, 60)
+PARAM(AspSq, 26000, 5000, 200000) // the first window also grows by score squared over this
+PARAM(AspReduce, 3, 0, 5) // plies a run of fail highs may take off the next tries
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
-PARAM(CorrMajor, 32, 0, 128)
+PARAM(CorrMajor, 48, 0, 128) // the same
+PARAM(CorrNonPawn, 44, 0, 128) // the same, for each side's table
+PARAM(CorrGain, 346, 64, 512) // 1024ths of the eval's error per ply of depth that the tables learn
 PARAM(EvalKeep, 1, 0, 1) // 1: a node that reverse futility ends stores its evaluation, as quiescence does, so that a second visit needs no network run
 PARAM(TtKeep, 5, 0, 16) // plies deeper at which a table entry survives a new result for its position; 0 is off
-constexpr int DeeperMargin = 45;
 constexpr int ProbCutMargin = 280; // raw eval units above beta
+PARAM(ProbCutDepth, 6, 5, 12) // the least depth with ProbCut
+PARAM(ProbCutSee, 42, 0, 100) // SEE hundredths asked per raw unit between the static eval and the ProbCut bound
 PARAM(CaptSplit, 1, 0, 1) // 1 = capture history moves the SEE line between good and losing captures
 PARAM(UpRep, 2, 0, 2) // 1: one move from repeating the line, a node is worth at least a draw; 2: and correction history learns it
 PARAM(ProbCutRet, 1024, 0, 1024) // 1024ths of ProbCutMargin taken off the score ProbCut returns
@@ -146,14 +176,14 @@ constexpr int MatScale[33] = {
     874, 891, 907, 921, 933, 944, 954, 963, 971, 978, 985,
     991, 996, 1001, 1005, 1008, 1012, 1015, 1017, 1020, 1022, 1024};
 
-// Late move reduction in plies, by depth and move number (both capped at 63).
+// Late move reduction in 1/1024 of a ply, by depth and move number (both capped at 63).
 struct ReductionTable {
     int r[64][64] = {};
     ReductionTable() { fill(); }
     void fill() {
         for (int d = 1; d < 64; ++d)
             for (int n = 1; n < 64; ++n)
-                r[d][n] = int(LmrBase / 100.0 + std::log(d) * std::log(n) / (LmrDiv / 100.0));
+                r[d][n] = int(1024 * (LmrBase / 100.0 + std::log(d) * std::log(n) / (LmrDiv / 100.0)));
     }
 };
 #ifdef TUNE
@@ -179,7 +209,7 @@ int16_t mainPieceCorrHist[2][2][CorrHistSize]; // [side to move][minor, major][h
 // Continuation history: how a quiet move fared immediately after the move one ply back and the move
 // two plies back. Both distances share one table, indexed
 // [earlier piece * 64 + its target][moved piece * 64 + its target]. The main thread keeps it for
-// the game and halves it at each new search. Zeroing it on every `go` was the first try, and that
+// the game and shrinks it at each new search (ContKeep). Zeroing it on every `go` was the first try, and that
 // pre-screen failed: the table never held more than one search. Helper threads leave it unused
 // (about 1.2 MB each). Entries are int16_t: gravity keeps them within +/-16,384, and half the
 // footprint of int leaves more of a core's L2 to the network and the TT.
@@ -240,7 +270,8 @@ struct Searcher {
     Move pv[MAX_PLY + 1][MAX_PLY + 1];
     int pvLength[MAX_PLY + 1];
     Move killers[MAX_PLY + 1][2] = {};
-    int16_t history[2][64][64] = {}; // [side to move][from][to], quiet moves only
+    int16_t history[2][4][64][64] = {}; // [side to move][enemy attacks from * 2 + to][from][to], quiet moves only
+    Bitboard threats[MAX_PLY + 1] = {}; // what the enemy attacks at each ply of the current line (see find_threats)
     int16_t ownCorrHist[2][CorrHistSize] = {};
     int16_t (*corrHist)[CorrHistSize] = ownCorrHist; // the main thread's points to mainCorrHist
     int16_t ownNonPawnCorrHist[2][2][CorrHistSize] = {};
@@ -255,6 +286,9 @@ struct Searcher {
     int doubleExt[MAX_PLY + 2] = {};    // double extensions on the line to each ply
     Piece pieceStack[MAX_PLY + 1] = {}; // piece that played it
     int evalStack[MAX_PLY + 1] = {};    // static eval at each ply of the current line; -VALUE_INF in check
+    int reduction[MAX_PLY + 2] = {};    // late move reduction, in plies, of the search that entered each ply
+    int cutoffs[MAX_PLY + 3] = {};      // beta cutoffs at each ply since the node two plies up began its moves
+    bool formerPv[MAX_PLY + 1] = {};    // whether the node at each ply is or was in a principal variation
     int16_t (*contHist)[ContHistStride] = nullptr; // the main thread's points to mainContHist
     uint64_t rootNodes[64][64] = {}; // [from][to]: nodes spent under each root move, this whole search
 
@@ -373,12 +407,9 @@ struct Searcher {
                 scores[i] = 80'000;
             else if (ply >= 0 && m == killers[ply][1])
                 scores[i] = 70'000;
-            else if (ply >= 0) {
-                scores[i] = history[pos.side_to_move()][from_sq(m)][to_sq(m)];
-                for (int back = 1; back <= 2; ++back)
-                    if (const int16_t* c = cont_entry(ply, back, pos.piece_on(from_sq(m)), to_sq(m)))
-                        scores[i] += *c;
-            } else
+            else if (ply >= 0)
+                scores[i] = quiet_history(ply, pos.side_to_move(), m, pos.piece_on(from_sq(m)));
+            else
                 scores[i] = 0;
         }
         for (int i = list.size; i < list.size + ScorePad; ++i) // pick_move reads eight at a time
@@ -394,6 +425,34 @@ struct Searcher {
         if (!contHist || ply < back || moveStack[ply - back] == MOVE_NONE)
             return nullptr;
         return &contHist[pieceStack[ply - back] * 64 + to_sq(moveStack[ply - back])][pc * 64 + to];
+    }
+
+    // Side c's history entry for quiet move m, played at `ply`. It goes also by whether the enemy
+    // attacks the move's two squares: leaving an attacked square and entering one are different moves.
+    int16_t& history_entry(int ply, Color c, Move m) {
+        const int attacked = 2 * bool(threats[ply] & square_bb(from_sq(m))) + bool(threats[ply] & square_bb(to_sq(m)));
+        return history[c][attacked][from_sq(m)][to_sq(m)];
+    }
+
+    // The history of quiet move m of piece pc: its own entry and the continuation entries one and two plies back.
+    int quiet_history(int ply, Color c, Move m, Piece pc) {
+        int h = history_entry(ply, c, m) * OrdMain / 1024;
+        for (int back : {1, 2})
+            if (const int16_t* e = cont_entry(ply, back, pc, to_sq(m)))
+                h += *e;
+        return h;
+    }
+
+    // Notes every square the enemy attacks at this ply.
+    void find_threats(int ply) {
+        const Color them = ~pos.side_to_move();
+        Bitboard all = 0;
+        for (Bitboard b = pos.pieces(them); b;) {
+            const Square s = pop_lsb(b);
+            const PieceType pt = type_of(pos.piece_on(s));
+            all |= pt == PAWN ? PawnAttacks[them][s] : attacks_bb(pt, s, pos.pieces());
+        }
+        threats[ply] = all;
     }
 
     // Moves an entry toward +/-MaxHistory so the history and both continuation
@@ -417,7 +476,7 @@ struct Searcher {
     }
 
     void update_history(int ply, Move m, int bonus) {
-        int16_t& e = history[pos.side_to_move()][from_sq(m)][to_sq(m)];
+        int16_t& e = history_entry(ply, pos.side_to_move(), m);
         int h = e;
         gravity(h, bonus);
         e = int16_t(h);
@@ -446,7 +505,7 @@ struct Searcher {
             raw = std::clamp(evaluate(pos) * MatScale[popcount(pos.pieces())] / 1024, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
         int nonPawn = *nonPawnWhite + *nonPawnBlack;
         int pieces = *minor * CorrMinor + *major * CorrMajor;
-        int correction = (*pawn + nonPawn / 2 + pieces / 64) / 16;
+        int correction = (*pawn + nonPawn * CorrNonPawn / 64 + pieces / 64) / 16;
         return std::clamp(raw + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
     }
 
@@ -454,7 +513,8 @@ struct Searcher {
     // keeps it within +/-CorrHistLimit.
     void update_corrhist(int diff, int depth) {
         int16_t& e = corrHist[pos.side_to_move()][pawn_index(pos)];
-        int bonus = std::clamp(diff * depth / 4, -CorrHistLimit / 4, CorrHistLimit / 4);
+        // A gap of 4,096 reaches the cap at any depth, so clamping it first only prevents overflow.
+        int bonus = std::clamp(std::clamp(diff, -4096, 4096) * depth * CorrGain / 1024, -CorrHistLimit / 4, CorrHistLimit / 4);
         e = int16_t(e + bonus - e * std::abs(bonus) / CorrHistLimit);
         for (Color c : {WHITE, BLACK}) {
             int16_t& n = nonPawnCorrHist[pos.side_to_move()][c][nonpawn_index(pos, c)];
@@ -609,6 +669,7 @@ struct Searcher {
         const Move ttMove = tte ? tte->move : MOVE_NONE;
         const int ttScore = tte ? score_from_tt(tte->score, ply) : 0;
         const Bound ttBound = tte ? Bound(tte->bound) : BOUND_NONE;
+        const bool ttPv = tte && tte->pv;
         int raw = tte ? tte->eval() : NO_EVAL;
         if (beta - alpha == 1
             && (ttBound == BOUND_EXACT || (ttBound == BOUND_LOWER && ttScore >= beta) || (ttBound == BOUND_UPPER && ttScore <= alpha)))
@@ -620,7 +681,7 @@ struct Searcher {
             best = ttScore;
         if (ply >= MAX_PLY - 1 || best >= beta) {
             if (!tte)
-                TT.store(pos.key(), MOVE_NONE, score_to_tt(best, ply), 0, BOUND_LOWER, raw);
+                TT.store(pos.key(), MOVE_NONE, score_to_tt(best, ply), 0, BOUND_LOWER, false, raw);
             return best;
         }
         const int originalAlpha = alpha;
@@ -656,11 +717,12 @@ struct Searcher {
             }
         }
         const Bound bound = best >= beta ? BOUND_LOWER : best > originalAlpha ? BOUND_EXACT : BOUND_UPPER;
-        TT.store(pos.key(), bestMove, score_to_tt(best, ply), 0, bound, raw);
+        TT.store(pos.key(), bestMove, score_to_tt(best, ply), 0, bound, ttPv, raw);
         return best;
     }
 
-    int search(int alpha, int beta, int depth, int ply) {
+    // cutNode: a null-window node that is expected to fail high.
+    int search(int alpha, int beta, int depth, int ply, bool cutNode) {
         pvLength[ply] = 0;
         bool inCheck = pos.in_check();
         if (inCheck && depth <= 0) // extend a check only at the horizon, where quiescence would stand pat in it
@@ -709,11 +771,19 @@ struct Searcher {
         int ttScore = tte ? score_from_tt(tte->score, ply) : 0;
         int ttDepth = tte ? tte->depth : -1;
         Bound ttBound = tte ? Bound(tte->bound) : BOUND_NONE;
+        if (!excludedMove) // a singular search keeps its node's own flag
+            formerPv[ply] = pvNode || (tte && tte->pv);
+        const bool ttPv = formerPv[ply];
         if (tte && !pvNode && ttDepth >= depth) {
             if (ttBound == BOUND_EXACT
                 || (ttBound == BOUND_LOWER && ttScore >= beta)
-                || (ttBound == BOUND_UPPER && ttScore <= alpha))
+                || (ttBound == BOUND_UPPER && ttScore <= alpha)) {
+                if (ttScore >= beta && ttMove != MOVE_NONE && is_quiet(ttMove) && pos.piece_on(from_sq(ttMove)) != NO_PIECE) {
+                    find_threats(ply);
+                    update_history(ply, ttMove, std::min(HistMul * depth - HistOff, HistMax) * TtCutBonus / 1024);
+                }
                 return ttScore;
+            }
         }
 
         int raw = tte ? tte->eval() : NO_EVAL;
@@ -735,11 +805,18 @@ struct Searcher {
             && evalStack[ply - 1] != -VALUE_INF && pos.captured_piece() == NO_PIECE
             && move_type(moveStack[ply - 1]) != PROMOTION) {
             Move prev = moveStack[ply - 1];
-            int16_t& e = history[~pos.side_to_move()][from_sq(prev)][to_sq(prev)];
+            int16_t& e = history_entry(ply - 1, ~pos.side_to_move(), prev);
             int h = e;
-            gravity(h, std::clamp(-23 * (evalStack[ply - 1] + staticEval), -4300, 3200) + 1400);
+            gravity(h, std::clamp(-EdMul * (evalStack[ply - 1] + staticEval), -4300, EdMax) + 1400);
             e = int16_t(h);
         }
+
+        // What the move into this node cost the side that played it, by both static evals.
+        const int moveCost = !inCheck && !root && evalStack[ply - 1] != -VALUE_INF ? staticEval + evalStack[ply - 1] : 0;
+        // Hindsight (Stockfish, Stormphrax, PlentyChess, Reckless): the parent reduced that move before either
+        // eval was known. If the move cost a lot, one more ply goes.
+        if (!excludedMove && reduction[ply] >= HindDown && depth >= 2 && moveCost >= HindMargin)
+            --depth;
 
         // The TT score, where its bound allows, is a sharper estimate than the static eval: an exact
         // score, a lower bound above it or an upper bound below it replaces it for reverse futility and
@@ -757,12 +834,13 @@ struct Searcher {
             && pos.rule50() + depth < 100
             && std::abs(beta) < VALUE_MATE_IN_MAX_PLY
             && (pos.pieces(pos.side_to_move()) & ~(pos.pieces(PAWN) | pos.pieces(KING)))) {
-            if (std::abs(eval) < VALUE_MATE_IN_MAX_PLY && eval - RfpMargin * (depth - improving) >= beta) {
+            const int margin = std::max(0, RfpMargin * (depth - improving) - RfpWorse * (moveCost > 0));
+            if (std::abs(eval) < VALUE_MATE_IN_MAX_PLY && eval - margin >= beta) {
                 // A static advantage cannot override stalemate.
                 if (!has_legal_move())
                     return 0;
                 if (EvalKeep && !tte)
-                    TT.store(pos.key(), MOVE_NONE, score_to_tt(staticEval, ply), 0, BOUND_LOWER, raw);
+                    TT.store(pos.key(), MOVE_NONE, score_to_tt(staticEval, ply), 0, BOUND_LOWER, ttPv, raw);
                 return eval;
             }
         }
@@ -773,17 +851,20 @@ struct Searcher {
         // above beta, the more the null-move search is reduced (up to 3 plies).
         Color us = pos.side_to_move();
         bool hasPieces = pos.pieces(us) & ~pos.pieces(PAWN) & ~pos.pieces(KING);
-        if (!pvNode && !inCheck && !root && !excludedMove && depth >= 3 && hasPieces && moveStack[ply - 1] != MOVE_NONE
+        if (!pvNode && !inCheck && !root && !excludedMove && depth >= NmpDepth && hasPieces && moveStack[ply - 1] != MOVE_NONE
             && eval >= beta) {
             int R = NmpBase + depth / NmpDepthDiv + std::min((eval - beta) / NmpEvalDiv, NmpEvalMax);
             moveStack[ply] = MOVE_NONE;
             pos.do_null_move();
-            int score = -search(-beta, -beta + 1, depth - 1 - R, ply + 1);
+            reduction[ply + 1] = 0;
+            int score = -search(-beta, -beta + 1, depth - 1 - R, ply + 1, !cutNode);
             pos.undo_null_move();
             if (stopped)
                 return 0;
             if (score >= beta)
                 return score >= VALUE_MATE_IN_MAX_PLY ? beta : score;
+            if (score > beta - NmpNear)
+                --depth;
         }
 
         // Internal iterative reductions: with no TT move the ordering here is
@@ -797,10 +878,10 @@ struct Searcher {
         // holds a null-window search four plies shallower at beta + ProbCutMargin will almost surely
         // beat beta at full depth. Quiescence screens each capture first. Not tried when the TT
         // already says the score is below that bound.
-        if (!pvNode && !inCheck && !excludedMove && depth >= 5 && std::abs(beta) < VALUE_MATE_IN_MAX_PLY
+        if (!pvNode && !inCheck && !excludedMove && depth >= ProbCutDepth && std::abs(beta) < VALUE_MATE_IN_MAX_PLY
             && !(ttDepth >= depth - 3 && ttScore < beta + ProbCutMargin)) {
             int probcutBeta = beta + ProbCutMargin;
-            int seeThreshold = (probcutBeta - staticEval) * 3 / 10; // raw eval units to SEE units (337 to 100)
+            int seeThreshold = (probcutBeta - staticEval) * ProbCutSee / 100; // stricter than the plain conversion, 337 raw eval units to 100 SEE units
             MoveList noisy;
             generate(pos, noisy, NOISY_MOVES);
             int noisyScores[256 + ScorePad];
@@ -817,14 +898,15 @@ struct Searcher {
                 moveStack[ply] = m;
                 pieceStack[ply] = moved;
                 doubleExt[ply + 1] = doubleExt[ply];
+                reduction[ply + 1] = 0;
                 int v = -qsearch(-probcutBeta, -probcutBeta + 1, ply + 1);
                 if (v >= probcutBeta)
-                    v = -search(-probcutBeta, -probcutBeta + 1, depth - 4, ply + 1);
+                    v = -search(-probcutBeta, -probcutBeta + 1, depth - 4, ply + 1, !cutNode);
                 pos.undo_move(m);
                 if (stopped)
                     return 0;
                 if (v >= probcutBeta) {
-                    TT.store(pos.key(), m, score_to_tt(v, ply), depth - 3, BOUND_LOWER, raw, TtKeep);
+                    TT.store(pos.key(), m, score_to_tt(v, ply), depth - 3, BOUND_LOWER, ttPv, raw, TtKeep);
                     return std::abs(v) < VALUE_MATE_IN_MAX_PLY ? v - ProbCutMargin * ProbCutRet / 1024 : v;
                 }
             }
@@ -833,7 +915,9 @@ struct Searcher {
         MoveList list;
         generate(pos, list, ALL_MOVES);
         int scores[256 + ScorePad];
+        find_threats(ply);
         score_moves(list, scores, ttMove, ply);
+        cutoffs[ply + 2] = 0;
 
         int originalAlpha = alpha;
         int best = -VALUE_INF;
@@ -844,9 +928,10 @@ struct Searcher {
         Move capturesTried[256]; // normal captures only
         int captureCount = 0;
         CheckSquares checkSquares;
-        // Off the PV alpha stays the same until a cutoff, and quietCount and best never fall, so once
-        // late move or futility pruning skips a quiet move it would skip every later one that does not
-        // give check: drop those together, once a node and only when eight or more moves remain.
+        // Off the PV alpha stays the same until a cutoff, quietCount, legalMoves and best never fall, and
+        // neither rule looks at the move's own history, so once late move or futility pruning skips a quiet
+        // move it would skip every later one that does not give check: drop those together, once a node and
+        // only when eight or more moves remain.
         int trimBefore = list.size - 8;
 
         for (int i = 0; i < list.size; ++i) {
@@ -857,10 +942,11 @@ struct Searcher {
 
             // Late move pruning: near the leaves, quiet moves this far down
             // the ordering almost never matter, so skip them once a move has
-            // kept us out of a mate score. Half as many when the eval is not improving.
+            // kept us out of a mate score. Fewer when the eval is not improving.
             // Moves that give check are kept.
             if (!pvNode && !inCheck && quiet && depth <= LmpDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2) && !quiet_gives_check(m, checkSquares)) {
+                && quietCount >= (LmpBase * 256 + LmpMul * depth * depth) * (improving ? 1024 : LmpNotImp) / (256 * 1024)
+                && !quiet_gives_check(m, checkSquares)) {
                 if (i < trimBefore) {
                     trimBefore = 0;
                     trim_quiets(list, scores, i + 1, excludedMove, checkSquares);
@@ -870,12 +956,15 @@ struct Searcher {
 
             // Futility pruning: if even a generous margin over the static
             // eval cannot reach alpha, a quiet move will not either, unless it gives check.
-            if (!pvNode && !inCheck && quiet && depth <= FutDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && staticEval + FutMargin * depth <= alpha && !quiet_gives_check(m, checkSquares)) {
+            // The margin goes by the depth that this move's late move reduction would leave.
+            const int lmrDepth = std::max(0, depth - 1 - ((Reductions.r[std::min(depth, 63)][std::min(legalMoves + 1, 63)] + 1024 * !improving) >> 10));
+            const int futValue = staticEval + FutBase + FutMargin * lmrDepth;
+            if (!pvNode && !inCheck && quiet && lmrDepth <= FutDepth && best > -VALUE_MATE_IN_MAX_PLY
+                && futValue <= alpha && !quiet_gives_check(m, checkSquares)) {
                 // The pruned quiets could have reached the futility value, so the node's upper bound
                 // is no lower than that (as Stockfish lifts bestValue to futilityValue).
-                if (std::abs(staticEval + FutMargin * depth) < VALUE_MATE_IN_MAX_PLY)
-                    best = std::max(best, staticEval + FutMargin * depth);
+                if (std::abs(futValue) < VALUE_MATE_IN_MAX_PLY)
+                    best = std::max(best, futValue);
                 if (i < trimBefore) {
                     trimBefore = 0;
                     trim_quiets(list, scores, i + 1, excludedMove, checkSquares);
@@ -893,11 +982,11 @@ struct Searcher {
             // its TT score, that move is the only good one here, so search it a ply deeper.
             // When even the reduced search beats beta, several moves do: cut (multi-cut).
             int extension = 0;
-            if (!root && m == ttMove && depth >= SingDepth && ttDepth >= depth - 3 && ttBound != BOUND_UPPER
+            if (!root && m == ttMove && depth >= SingDepth && ttDepth >= depth - SingTtMargin && ttBound != BOUND_UPPER
                 && std::abs(ttScore) < VALUE_MATE_IN_MAX_PLY && ply < 2 * rootDepth) {
                 int singularBeta = ttScore - depth * SingMargin / 16;
                 excluded[ply] = m;
-                int singularScore = search(singularBeta - 1, singularBeta, (depth - 1) / 2, ply);
+                int singularScore = search(singularBeta - 1, singularBeta, (depth - 1) / 2, ply, cutNode);
                 excluded[ply] = MOVE_NONE;
                 if (stopped)
                     return 0;
@@ -909,6 +998,8 @@ struct Searcher {
                     return singularBeta;
                 else if (ttScore >= beta)
                     extension = -1;
+                else if (cutNode)
+                    extension = -NegExtCut;
             }
 
             Piece moved = pos.piece_on(from_sq(m));
@@ -923,36 +1014,41 @@ struct Searcher {
 
             int newDepth = depth - 1 + extension;
             doubleExt[ply + 1] = doubleExt[ply] + (extension == 2);
+            reduction[ply + 1] = 0;
             int score;
             if (legalMoves == 1)
-                score = -search(-beta, -alpha, newDepth, ply + 1);
+                score = -search(-beta, -alpha, newDepth, ply + 1, !pvNode && !cutNode);
             else {
                 // Late quiet moves are searched shallower first, and only
                 // re-searched at full depth if they beat alpha.
                 int r = 0;
                 if (depth >= 3 && legalMoves > LmrMoves && quiet && !inCheck && !pos.in_check()) {
                     r = Reductions.r[std::min(depth, 63)][std::min(legalMoves, 63)];
-                    if (pvNode)
-                        --r;
-                    if (!improving)
-                        ++r;
-                    int qh = history[us][from_sq(m)][to_sq(m)];
-                    for (int back : {1, 2})
-                        if (const int16_t* c = cont_entry(ply, back, moved, to_sq(m)))
-                            qh += *c;
-                    r -= qh / 8192;
-                    r = std::clamp(r, 0, depth - 2);
+                    r += 1024 * !improving - 1024 * pvNode + LmrCut * cutNode - LmrTtPv * ttPv + LmrCutoffs * (cutoffs[ply + 1] > LmrCutoffN)
+                       + LmrAlpha * std::clamp(alpha - staticEval, -512, 512) / 512 + NvPhaseLmr * (popcount(pos.pieces()) - 16) / 16;
+                    r -= quiet_history(ply, us, m, moved) / 8192 * 1024;
+                    r = std::clamp(r >> 10, 0, depth - 2); // from here on in plies
                 }
-                score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1);
+                reduction[ply + 1] = r;
+                evalStack[ply + 1] = -VALUE_INF; // so that afterwards it is this child's, if it got as far as an eval
+                score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1, true);
+                // The move failed although its child's static eval says it is good: half the reduction and again.
+                while (!stopped && score <= alpha && r >= 2 && evalStack[ply + 1] != -VALUE_INF && -evalStack[ply + 1] > alpha + NvTrust) {
+                    r /= 2;
+                    reduction[ply + 1] = r;
+                    evalStack[ply + 1] = -VALUE_INF;
+                    score = -search(-alpha - 1, -alpha, newDepth - r, ply + 1, true);
+                }
+                reduction[ply + 1] = 0;
                 // The reduced search beat alpha: re-search at full depth, a ply deeper when it beat the
                 // best score by a wide margin, a ply shallower when it barely did (Stockfish).
                 if (score > alpha && r > 0) {
-                    int reDepth = newDepth + (score > best + DeeperMargin + 2 * newDepth) - (score < best + newDepth);
+                    int reDepth = newDepth + (score > best + DeeperMargin + 2 * newDepth) - (score < best + ShallowMul * newDepth);
                     if (reDepth > newDepth - r)
-                        score = -search(-alpha - 1, -alpha, reDepth, ply + 1);
+                        score = -search(-alpha - 1, -alpha, reDepth, ply + 1, pvNode || !cutNode);
                 }
                 if (score > alpha && score < beta)
-                    score = -search(-beta, -alpha, newDepth, ply + 1);
+                    score = -search(-beta, -alpha, newDepth, ply + 1, false);
             }
             pos.undo_move(m);
             if (root)
@@ -970,6 +1066,7 @@ struct Searcher {
                         pv[ply][j + 1] = pv[ply + 1][j];
                     pvLength[ply] = pvLength[ply + 1] + 1;
                     if (score >= beta) {
+                        ++cutoffs[ply];
                         if (quiet) {
                             if (m != killers[ply][0]) {
                                 killers[ply][1] = killers[ply][0];
@@ -1018,7 +1115,7 @@ struct Searcher {
                 && move_type(moveStack[ply - 1]) != PROMOTION) {
                 Move prev = moveStack[ply - 1];
                 int bonus = std::min(HistMul * depth - HistOff, HistMax);
-                int16_t* entries[3] = {&history[~us][from_sq(prev)][to_sq(prev)],
+                int16_t* entries[3] = {&history_entry(ply - 1, ~us, prev),
                                        cont_entry(ply - 1, 1, pieceStack[ply - 1], to_sq(prev)),
                                        cont_entry(ply - 1, 2, pieceStack[ply - 1], to_sq(prev))};
                 for (int16_t* e : entries)
@@ -1028,7 +1125,7 @@ struct Searcher {
                         *e = int16_t(h);
                     }
             }
-            TT.store(pos.key(), bestMove, score_to_tt(best, ply), depth, bound, raw, TtKeep);
+            TT.store(pos.key(), bestMove, score_to_tt(best, ply), depth, bound, ttPv, raw, TtKeep);
         }
         return best;
     }
@@ -1037,21 +1134,25 @@ struct Searcher {
     // around the last score and widen whichever side fails until the score
     // lands inside it.
     int search_root(int depth, int prevScore) {
-        int delta = AspDelta;
+        int delta = AspDelta + prevScore * prevScore / AspSq;
         int alpha = -VALUE_INF, beta = VALUE_INF;
+        int failHighs = 0;
         if (depth >= 4) {
             alpha = std::max(prevScore - delta, -VALUE_INF);
             beta = std::min(prevScore + delta, int(VALUE_INF));
         }
         while (true) {
-            int score = search(alpha, beta, depth, 0);
+            int score = search(alpha, beta, std::max(1, depth - failHighs), 0, false);
             if (stopped)
                 return score;
-            if (score <= alpha)
+            if (score <= alpha) {
+                beta = (alpha + beta) / 2;
+                failHighs = 0;
                 alpha = std::max(score - delta, -VALUE_INF);
-            else if (score >= beta)
+            } else if (score >= beta) {
                 beta = std::min(score + delta, int(VALUE_INF));
-            else
+                failHighs = std::min(failHighs + 1, AspReduce);
+            } else
                 return score;
             delta *= 2;
         }
@@ -1162,7 +1263,7 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
     TT.new_search();
     for (auto& prev : mainContHist)
         for (int16_t& h : prev)
-            h /= 2;
+            h = h * ContKeep / 1024;
     Searcher s(pos, limits);
     s.contHist = mainContHist;
     s.corrHist = mainCorrHist;
