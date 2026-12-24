@@ -128,6 +128,7 @@ PARAM(LmrMoves, 4, 1, 10)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
+PARAM(EvalKeep, 1, 0, 1) // 1: a node that reverse futility ends stores its evaluation, as quiescence does, so that a second visit needs no network run
 PARAM(TtKeep, 5, 0, 16) // plies deeper at which a table entry survives a new result for its position; 0 is off
 constexpr int DeeperMargin = 45;
 constexpr int ProbCutMargin = 280; // raw eval units above beta
@@ -726,9 +727,14 @@ struct Searcher {
             && pos.rule50() + depth < 100
             && std::abs(beta) < VALUE_MATE_IN_MAX_PLY
             && (pos.pieces(pos.side_to_move()) & ~(pos.pieces(PAWN) | pos.pieces(KING)))) {
-            if (std::abs(eval) < VALUE_MATE_IN_MAX_PLY && eval - RfpMargin * (depth - improving) >= beta)
+            if (std::abs(eval) < VALUE_MATE_IN_MAX_PLY && eval - RfpMargin * (depth - improving) >= beta) {
                 // A static advantage cannot override stalemate.
-                return has_legal_move() ? eval : 0;
+                if (!has_legal_move())
+                    return 0;
+                if (EvalKeep && !tte)
+                    TT.store(pos.key(), MOVE_NONE, score_to_tt(staticEval, ply), 0, BOUND_LOWER, raw);
+                return eval;
+            }
         }
 
         // Null-move pruning: if passing the turn still fails high, a real move
