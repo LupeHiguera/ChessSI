@@ -14,6 +14,7 @@ code matters, but so does the record: **every idea is measured and logged, inclu
 | `make pgo` | The same engine built twice, with a profile of its own bench. `make pgo CXX=clang++` also links with `lld` and needs `llvm-profdata`; it searches 9.6% faster than `make` with gcc 13 |
 | `make test` | Perft suite: move generation vs known node counts. Must print `0 failed` |
 | `./chesssi bench` | Fixed-depth search over 14 positions; last line is `<nodes> nodes <nps> nps` |
+| `./chesssi savenet <net> <out>` | Turn a network from the trainer into the form to compile in (`EVALFILE`), which all running engines share |
 | `make debug` | `./chesssi-debug` with AddressSanitizer + UBSan, for crashes |
 | `scripts/sprt.sh [base-ref]` | SPRT the working tree against a git ref (default `HEAD`) with fastchess |
 | `scripts/run-idea.sh <name>` | The whole loop for one idea: perft, bench, pre-screen, then the full SPRT unless the pre-screen rejects it |
