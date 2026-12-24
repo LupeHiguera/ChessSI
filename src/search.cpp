@@ -128,8 +128,12 @@ PARAM(LmrMoves, 4, 1, 10)
 PARAM(AspDelta, 22, 8, 60)
 PARAM(CorrMinor, 32, 0, 128) // sixty-fourths of the pawn table's weight
 PARAM(CorrMajor, 32, 0, 128)
+PARAM(TtKeep, 5, 0, 16) // plies deeper at which a table entry survives a new result for its position; 0 is off
 constexpr int DeeperMargin = 45;
 constexpr int ProbCutMargin = 280; // raw eval units above beta
+PARAM(CaptSplit, 1, 0, 1) // 1 = capture history moves the SEE line between good and losing captures
+PARAM(UpRep, 2, 0, 2) // 1: one move from repeating the line, a node is worth at least a draw; 2: and correction history learns it
+PARAM(ProbCutRet, 1024, 0, 1024) // 1024ths of ProbCutMargin taken off the score ProbCut returns
 
 // The network's evaluation times MatScale[pieces on the board] / 1024. A given evaluation wins less often with
 // fewer pieces: in 20 million self-play positions of generation 30 the scale S that best fits
@@ -181,6 +185,10 @@ int16_t mainPieceCorrHist[2][2][CorrHistSize]; // [side to move][minor, major][h
 constexpr int ContHistStride = 12 * 64;
 static_assert(NO_PIECE == 12, "continuation history is indexed by piece 0..11");
 int16_t mainContHist[ContHistStride][ContHistStride];
+
+// Capture history: how searched captures fared, by [moving piece][target][captured type]. The main
+// thread's table lasts the whole game, as with correction history.
+int16_t mainCaptHist[12][64][6];
 
 int pawn_index(const Position& pos) {
     uint64_t h = pos.pieces(WHITE, PAWN) * 0x9E3779B97F4A7C15ull ^ pos.pieces(BLACK, PAWN) * 0xC2B2AE3D27D4EB4Full;
@@ -238,6 +246,8 @@ struct Searcher {
     int16_t (*nonPawnCorrHist)[2][CorrHistSize] = ownNonPawnCorrHist; // main thread: mainNonPawnCorrHist
     int16_t ownPieceCorrHist[2][2][CorrHistSize] = {};
     int16_t (*pieceCorrHist)[2][CorrHistSize] = ownPieceCorrHist; // main thread: mainPieceCorrHist
+    int16_t ownCaptHist[12][64][6] = {};
+    int16_t (*captHist)[64][6] = ownCaptHist; // main thread: mainCaptHist
     Move moveStack[MAX_PLY + 1] = {}; // move played at each ply; MOVE_NONE = null move
     Move excluded[MAX_PLY + 1] = {};  // move a singular search leaves out at each ply
     int rootDepth = 0;
@@ -351,7 +361,9 @@ struct Searcher {
                 // after the quiet moves. Quiet scores are history plus two
                 // continuation entries, each within +/-16,384, so above -49,152.
                 int mvvLva = PieceValue[type_of(pos.piece_on(to_sq(m)))] * 10 - type_of(pos.piece_on(from_sq(m)));
-                scores[i] = (ply >= 0 && !see_ge(m, 0) ? -100'000 : 100'000) + mvvLva;
+                // With CaptSplit a good record lowers the SEE a capture needs, a bad one raises it.
+                int threshold = CaptSplit && ply >= 0 && move_type(m) == NORMAL ? -capt_entry(m) / 32 : 0;
+                scores[i] = (ply >= 0 && !see_ge(m, threshold) ? -100'000 : 100'000) + mvvLva;
             }
             else if (move_type(m) == PROMOTION && promotion_type(m) == QUEEN)
                 scores[i] = 90'000;
@@ -388,6 +400,18 @@ struct Searcher {
     static void gravity(int& h, int bonus) {
         constexpr int MaxHistory = 16384;
         h += bonus - h * std::abs(bonus) / MaxHistory;
+    }
+
+    // The capture-history entry of a normal capture that has not been made yet.
+    int16_t& capt_entry(Move m) {
+        return captHist[pos.piece_on(from_sq(m))][to_sq(m)][type_of(pos.piece_on(to_sq(m)))];
+    }
+
+    void update_capt_history(Move m, int bonus) {
+        int16_t& e = capt_entry(m);
+        int h = e;
+        gravity(h, bonus);
+        e = int16_t(h);
     }
 
     void update_history(int ply, Move m, int bonus) {
@@ -629,6 +653,22 @@ struct Searcher {
             }
             if (ply >= MAX_PLY - 1)
                 return evaluate(pos);
+            // The side to move can close a cycle and hold a draw. The score depends on the path, so it
+            // stays out of the table.
+            if (UpRep && alpha < 0 && excluded[ply] == MOVE_NONE && pos.upcoming_repetition(ply)) {
+                alpha = 0;
+                if (alpha >= beta) {
+                    // What the normal path below learns from a lower bound above the static eval.
+                    if (UpRep == 2 && !inCheck) {
+                        const TTEntry* entry = TT.probe(pos.key());
+                        int raw = entry ? entry->eval() : NO_EVAL;
+                        int staticEval = corrected_eval(raw);
+                        if (staticEval < 0)
+                            update_corrhist(-staticEval, depth);
+                    }
+                    return 0;
+                }
+            }
         }
 
         // A singular search (one move excluded) neither reads nor writes this node's TT entry.
@@ -748,8 +788,8 @@ struct Searcher {
                 if (stopped)
                     return 0;
                 if (v >= probcutBeta) {
-                    TT.store(pos.key(), m, score_to_tt(v, ply), depth - 3, BOUND_LOWER, raw);
-                    return v;
+                    TT.store(pos.key(), m, score_to_tt(v, ply), depth - 3, BOUND_LOWER, raw, TtKeep);
+                    return std::abs(v) < VALUE_MATE_IN_MAX_PLY ? v - ProbCutMargin * ProbCutRet / 1024 : v;
                 }
             }
         }
@@ -765,6 +805,8 @@ struct Searcher {
         int legalMoves = 0;
         Move quietsTried[256];
         int quietCount = 0;
+        Move capturesTried[256]; // normal captures only
+        int captureCount = 0;
         CheckSquares checkSquares;
 
         for (int i = 0; i < list.size; ++i) {
@@ -892,12 +934,21 @@ struct Searcher {
                             for (int j = 0; j < quietCount; ++j)
                                 update_history(ply, quietsTried[j], -bonus);
                         }
+                        if (CaptSplit) {
+                            int bonus = std::min(HistMul * depth - HistOff, HistMax);
+                            if (!quiet && move_type(m) == NORMAL)
+                                update_capt_history(m, bonus);
+                            for (int j = 0; j < captureCount; ++j)
+                                update_capt_history(capturesTried[j], -bonus);
+                        }
                         break;
                     }
                 }
             }
             if (quiet)
                 quietsTried[quietCount++] = m;
+            else if (CaptSplit && move_type(m) == NORMAL)
+                capturesTried[captureCount++] = m;
         }
 
         if (legalMoves == 0) // with a move excluded, the excluded move was the only legal one
@@ -928,7 +979,7 @@ struct Searcher {
                         *e = int16_t(h);
                     }
             }
-            TT.store(pos.key(), bestMove, score_to_tt(best, ply), depth, bound, raw);
+            TT.store(pos.key(), bestMove, score_to_tt(best, ply), depth, bound, raw, TtKeep);
         }
         return best;
     }
@@ -1051,6 +1102,7 @@ void Search::clear() {
     std::fill(&mainCorrHist[0][0], &mainCorrHist[0][0] + 2 * CorrHistSize, 0);
     std::fill(&mainNonPawnCorrHist[0][0][0], &mainNonPawnCorrHist[0][0][0] + 4 * CorrHistSize, 0);
     std::fill(&mainPieceCorrHist[0][0][0], &mainPieceCorrHist[0][0][0] + 4 * CorrHistSize, 0);
+    std::fill(&mainCaptHist[0][0][0], &mainCaptHist[0][0][0] + 12 * 64 * 6, 0);
 }
 
 void Search::set_threads(int n) {
@@ -1067,6 +1119,7 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
     s.corrHist = mainCorrHist;
     s.nonPawnCorrHist = mainNonPawnCorrHist;
     s.pieceCorrHist = mainPieceCorrHist;
+    s.captHist = mainCaptHist;
     s.set_time_limits();
     SearchResult result;
     int maxDepth = std::min(limits.depth, MAX_PLY - 1);
