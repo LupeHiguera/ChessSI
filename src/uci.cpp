@@ -101,8 +101,9 @@ void go(Position pos, std::istringstream& is) {
     SearchLimits limits;
     std::string token;
     while (is >> token) {
-        if (token == "wtime") is >> limits.time[WHITE];
-        else if (token == "btime") is >> limits.time[BLACK];
+        // 0 in SearchLimits means that no clock was given, so an empty clock counts as 1 ms.
+        if (token == "wtime") is >> limits.time[WHITE], limits.time[WHITE] = std::max<int64_t>(1, limits.time[WHITE]);
+        else if (token == "btime") is >> limits.time[BLACK], limits.time[BLACK] = std::max<int64_t>(1, limits.time[BLACK]);
         else if (token == "winc") is >> limits.inc[WHITE];
         else if (token == "binc") is >> limits.inc[BLACK];
         else if (token == "movestogo") is >> limits.movestogo;
