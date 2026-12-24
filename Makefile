@@ -67,6 +67,9 @@ test: $(EXE) $(EXE)-rfp-tests $(EXE)-nnue-generation-tests
 	./$(EXE) perftsuite tests/perft.epd 5
 	./$(EXE)-rfp-tests
 	./$(EXE)-nnue-generation-tests
+ifneq ($(EVALFILE),)
+	bash tests/evalfile.sh ./$(EXE) $(abspath $(EVALFILE))
+endif
 
 # Search boundaries for the shallow reverse futility trial.
 $(EXE)-rfp-tests: tests/rfp.cpp $(SRCS) $(HDRS)
