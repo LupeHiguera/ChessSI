@@ -5,6 +5,7 @@ first, then `docs/PLAN.md` for the why and `docs/IDEAS.md` for what to try next.
 
 ChessSI is a chess engine built mostly by AI, used as a benchmark of what AI can do in research. The
 code matters, but so does the record: **every idea is measured and logged, including the failures.**
+The target is first place on the CCRL Blitz list for one CPU (owner's decision, 2026-12-23).
 
 ## Commands
 
@@ -47,9 +48,13 @@ The engine speaks UCI on stdin. Extra commands: `perft <depth>`, `d` (show board
 
 ## The development loop
 
-One idea per cycle. Do not batch ideas: a combined result says nothing about each one. The one exception,
-by the owner's decision of 2026-11-25: threat inputs and the narrower first layer they need are tested as
-one step, with a control network for the width change alone trained and screened beside it.
+One idea per cycle. Do not batch ideas: a combined result says nothing about each one. Two exceptions, by
+the owner's decision:
+
+- Threat inputs and the narrower first layer they need are tested as one step, with a control network for
+  the width change alone trained and screened beside it (2026-11-25).
+- Several small search switches may be tested as one package. The list is fixed before the match, and the
+  log row names every switch and claims the Elo for the package only (2026-12-23).
 
 1. Pick the idea with the largest expected gain, from the queue in `docs/IDEAS.md` or a new one: network
    and architecture steps come before small search changes, and an idea expected to gain under 3 Elo waits
@@ -66,7 +71,10 @@ one step, with a control network for the width change alone trained and screened
    true value sits at a bound; 14 of the 38 CPU tests from 2026-10-28 to 2026-11-24 ended undecided.) A change whose value grows with search depth, such
    as a network architecture or a pruning rule, that ends inconclusive or fails with a positive Elo estimate
    at 10+0.1 may be retested at `TC=60+0.6` with the same bounds; a pass there accepts it, and the log keeps
-   both results (owner's decision, 2026-11-25).
+   both results (owner's decision, 2026-11-25). A gainer's match may instead be capped at 8,000 games: if it
+   reaches the cap undecided, an LLR above 0 accepts it. The cap must be fixed before the match starts, and the
+   log row says that it was used. About 10% of worthless changes pass this way, against 3 to 4% under the older
+   practice (calculated; owner's decision, 2026-12-23).
 5. Add a row to the log in `docs/IDEAS.md`, pass or fail: date, model, kind (Known or Novel), idea,
    result, Elo with its error bar, games. The model column names the AI that proposed and wrote the
    change. That column is the benchmark data, so fill it in honestly.
