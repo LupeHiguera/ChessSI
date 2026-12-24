@@ -19,7 +19,7 @@ const TTEntry* TranspositionTable::probe(uint64_t key) const {
     return nullptr;
 }
 
-void TranspositionTable::store(uint64_t key, Move move, int score, int depth, Bound bound, int eval, int keep) {
+void TranspositionTable::store(uint64_t key, Move move, int score, int depth, Bound bound, bool pv, int eval, int keep) {
     TTBucket& b = table[index(key)];
     TTEntry* e = nullptr;
     for (TTEntry& c : b.entries)
@@ -51,5 +51,5 @@ void TranspositionTable::store(uint64_t key, Move move, int score, int depth, Bo
     // Keep the old best move when this search found none for the same position.
     if (move == MOVE_NONE && e->holds(key))
         move = e->move;
-    *e = {key << 16 >> 16 | uint64_t(uint16_t(eval)) << 48, move, int16_t(score), int8_t(depth), uint8_t(bound), generation};
+    *e = {key << 16 >> 16 | uint64_t(uint16_t(eval)) << 48, move, int16_t(score), int8_t(depth), uint8_t(bound), generation, pv};
 }
