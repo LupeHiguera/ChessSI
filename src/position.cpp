@@ -3,7 +3,9 @@
 #include "nnue.h"
 #include "tt.h"
 
+#include <cstdlib>
 #include <sstream>
+#include <utility>
 
 namespace {
 
@@ -18,6 +20,27 @@ uint64_t side;
 int CastlingMask[64];
 
 const std::string PieceChars = "PNBRQKpnbrqk";
+
+// Every move of a knight, bishop, rook, queen or king between two squares, found by the change it
+// makes to the position key (Marcel van Kervinck's method, as in Stockfish). Two-choice hashing:
+// 3,668 moves in 8,192 slots, each in one of its two.
+uint64_t Cuckoo[8192];
+Move CuckooMove[8192];
+int cuckoo_h1(uint64_t key) { return int(key & 0x1fff); }
+int cuckoo_h2(uint64_t key) { return int((key >> 16) & 0x1fff); }
+
+// The squares strictly between two squares on a common rank, file or diagonal; empty otherwise.
+Bitboard between(Square a, Square b) {
+    int df = file_of(b) - file_of(a), dr = rank_of(b) - rank_of(a);
+    if (a == b || (df && dr && std::abs(df) != std::abs(dr)))
+        return 0;
+    df = (df > 0) - (df < 0);
+    dr = (dr > 0) - (dr < 0);
+    Bitboard squares = 0;
+    for (int f = file_of(a) + df, r = rank_of(a) + dr; make_square(f, r) != b; f += df, r += dr)
+        squares |= square_bb(make_square(f, r));
+    return squares;
+}
 
 } // namespace
 
@@ -46,6 +69,26 @@ void Position::init() {
     CastlingMask[make_square(0, 7)] &= ~BLACK_OOO;
     CastlingMask[make_square(7, 7)] &= ~BLACK_OO;
     CastlingMask[make_square(4, 7)] &= ~(BLACK_OO | BLACK_OOO);
+
+    for (Piece pc = 0; pc < NO_PIECE; ++pc) {
+        if (type_of(pc) == PAWN)
+            continue;
+        for (Square s1 = 0; s1 < 64; ++s1)
+            for (Square s2 = s1 + 1; s2 < 64; ++s2) {
+                if (!(attacks_bb(type_of(pc), s1, 0) & square_bb(s2)))
+                    continue;
+                Move move = make_move(s1, s2);
+                uint64_t key = Zobrist::psq[pc][s1] ^ Zobrist::psq[pc][s2] ^ Zobrist::side;
+                int i = cuckoo_h1(key);
+                while (true) { // an occupant moves to its other slot
+                    std::swap(Cuckoo[i], key);
+                    std::swap(CuckooMove[i], move);
+                    if (move == MOVE_NONE)
+                        break;
+                    i = i == cuckoo_h1(key) ? cuckoo_h2(key) : cuckoo_h1(key);
+                }
+            }
+    }
 }
 
 void Position::put_piece(Piece p, Square s) {
@@ -397,6 +440,29 @@ bool Position::is_draw(int ply) const {
     for (int i = 4; i <= lookback; i += 2)
         if (states[states.size() - 1 - i].key == st.key && (i < ply || ++earlier == 2))
             return true;
+    return false;
+}
+
+// The position i plies back (i odd, so the other side to move) differs from this one by a single piece of
+// the side to move on one of two squares, with nothing between them.
+bool Position::upcoming_repetition(int ply) const {
+    const StateInfo& st = states.back();
+    int lookback = std::min(std::min(st.rule50, st.pliesFromNull), int(states.size()) - 1);
+    for (int i = 3; i <= lookback && i < ply; i += 2) {
+        uint64_t moveKey = st.key ^ states[states.size() - 1 - i].key;
+        int slot = cuckoo_h1(moveKey);
+        if (Cuckoo[slot] != moveKey) {
+            slot = cuckoo_h2(moveKey);
+            if (Cuckoo[slot] != moveKey)
+                continue;
+        }
+        Move move = CuckooMove[slot];
+        Piece moved = piece_on(from_sq(move));
+        if (moved == NO_PIECE)
+            moved = piece_on(to_sq(move));
+        if (color_of(moved) == side_to_move() && !(between(from_sq(move), to_sq(move)) & pieces()))
+            return true;
+    }
     return false;
 }
 

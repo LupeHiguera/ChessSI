@@ -32,6 +32,8 @@ struct alignas(64) TTBucket {
 // A new result takes its position's entry in the bucket if it has one, else the least valuable:
 // an empty entry, then one from an earlier search, then the shallowest. As with one entry per
 // bucket, a deeper result for another position written during this search is not replaced.
+// The position's own entry is overwritten, except by a depth 0 result or, when the caller asks,
+// by one several plies shallower (see store).
 class TranspositionTable {
 public:
     void resize(size_t megabytes);
@@ -44,7 +46,9 @@ public:
     void prefetch(uint64_t key) const { __builtin_prefetch(table.data() + index(key)); }
     // Quiescence stores at depth 0. Such a result leaves this position's deeper one alone, and one from an earlier search
     // stays while it is more than eight plies deep for each search since.
-    void store(uint64_t key, Move move, int score, int depth, Bound bound, int eval);
+    // With keep > 0, a result that is not exact and at least that many plies shallower than this position's entry
+    // from the same search gives it only its best move. Entries from earlier searches are overwritten.
+    void store(uint64_t key, Move move, int score, int depth, Bound bound, int eval, int keep = 0);
 
 private:
     size_t index(uint64_t key) const { return size_t((__uint128_t(key) * table.size()) >> 64); }
