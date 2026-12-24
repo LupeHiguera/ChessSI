@@ -4,7 +4,11 @@
 #   scripts/sprt.sh [base-ref]          base-ref defaults to HEAD
 #
 # Settings (environment variables):
-#   TC=10+0.1        time control; confirm winners with TC=60+0.6
+#   TC=10+0.1        time control; confirm winners with TC=60+0.6 HASH=128
+#   HASH=16          hash per engine in MB. Time per move over hash size, against CCRL Blitz (2'+1", 128 MB)
+#                    at this PC's speed (calculated): 10+0.1 with 16 MB about 1.05 times, 60+0.6 with 16 MB
+#                    about 6.3 times, 60+0.6 with 128 MB about 0.8 times. A match needs
+#                    2 x CONCURRENCY x HASH MB for the tables: 3.75 GB for 15 games at 128
 #   ELO0=0 ELO1=10   SPRT bounds in normalized Elo; use ELO0=-5 ELO1=0 for simplifications
 #   ALPHA=0.05 BETA=0.05  SPRT error rates (false pass, false fail)
 #   ROUNDS=100000    maximum game pairs before stopping undecided
@@ -23,6 +27,7 @@ cd "$(dirname "$0")/.."
 
 BASE_REF=${1:-HEAD}
 TC=${TC:-10+0.1}
+HASH=${HASH:-16}
 ELO0=${ELO0:-0}
 ELO1=${ELO1:-10}
 ALPHA=${ALPHA:-0.05}
@@ -49,12 +54,12 @@ make -s -C engines/base-src EXE="$PWD/engines/base"
 
 echo "new  ($(git rev-parse --short HEAD)+working tree): bench $(engines/new bench | tail -1 | cut -d' ' -f1)"
 echo "base ($BASE_REF): bench $(engines/base bench | tail -1 | cut -d' ' -f1)"
-echo "SPRT [$ELO0, $ELO1] alpha $ALPHA beta $BETA at $TC, $CONCURRENCY games in parallel${CPUS:+ on cores $CPUS}, at most $ROUNDS pairs"
+echo "SPRT [$ELO0, $ELO1] alpha $ALPHA beta $BETA at $TC, Hash $HASH, $CONCURRENCY games in parallel${CPUS:+ on cores $CPUS}, at most $ROUNDS pairs"
 
 "$FASTCHESS" \
     -engine cmd=engines/new name=new \
     -engine cmd=engines/base name=base \
-    -each tc="$TC" option.Hash=16 option.Threads=1 \
+    -each tc="$TC" option.Hash="$HASH" option.Threads=1 \
     -openings file="$BOOK" format=epd order=random \
     -rounds "$ROUNDS" -games 2 -repeat -recover \
     -resign movecount=3 score=400 twosided=true \
