@@ -265,6 +265,8 @@ struct Searcher {
             // increment would search until told to stop.
             baseSoft = softLimit = std::max<int64_t>(1, std::min(available, available / movesToGo + limits.inc[us] * 3 / 4));
             hardLimit = std::min(available, softLimit * 3);
+            if (limits.movestogo > 1) // the moves still to come before the next time control need time too
+                hardLimit = std::min(hardLimit, std::max(softLimit, available / 2));
         }
     }
 
