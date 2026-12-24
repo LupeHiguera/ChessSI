@@ -97,6 +97,23 @@ void check_context(const char* name, bool throughNull) {
 
 } // namespace
 
+// Plays moves from the start position; the last one must, or must not, complete a third occurrence.
+void check_repetition(const char* name, const std::string& moves, bool expected) {
+    Position pos;
+    bool ok = pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    std::istringstream is(moves);
+    for (std::string text; is >> text;) {
+        const Move found = parse_uci_move(pos, text);
+        ok &= found != MOVE_NONE && pos.do_move(found);
+    }
+    ok &= pos.is_draw(1) == expected;
+    if (ok) ++passed;
+    else {
+        ++failed;
+        std::cout << "FAIL " << name << '\n';
+    }
+}
+
 int main() {
     Bitboards::init();
     Position::init();
@@ -137,6 +154,13 @@ int main() {
         check("mate in one at 99 half-moves", fen, 4, -VALUE_INF, VALUE_INF, SearchTree, 0, true, VALUE_MATE - 1);
     check_context("real predecessor enables RFP before NMP", false);
     check_context("null descendant retains RFP eligibility", true);
+    // The double step leaves an en passant capture on the board that a pin forbids (games found by Astra).
+    check_repetition("third occurrence behind a pinned en passant pawn", "e2e4 e7e6 f2f4 d8e7 f4f5 e6f5 e4e5 d7d5 "
+                     "g1f3 b8c6 f3g1 c6b8 b1c3 g8f6 c3b1 f6g8", true);
+    check_repetition("a legal en passant capture makes another position", "e2e4 e7e6 f2f4 a7a6 f4f5 e6f5 e4e5 d7d5 "
+                     "g1f3 b8c6 f3g1 c6b8 b1c3 g8f6 c3b1 f6g8", false);
+    check_repetition("the same for Black's pawn", "h2h3 e7e5 e2e3 f7f5 d1e2 f5f4 e3f4 e5e4 d2d4 "
+                     "g8f6 b1c3 f6g8 c3b1 b8c6 g1f3 c6b8 f3g1", true);
     std::cout << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;
 }

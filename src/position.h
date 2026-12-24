@@ -42,6 +42,7 @@ public:
     Piece captured_piece() const { return states.back().captured; }
 
     bool attacked(Square s, Color by) const;
+    bool can_take_en_passant(Color us, Square ep) const;
     bool in_check() const { return attacked(king_square(stm), ~stm); }
 
     // Plays a pseudo-legal move and returns whether it was legal (the mover's
