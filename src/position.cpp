@@ -176,7 +176,7 @@ bool Position::set(const std::string& fen) {
     st.ep = SQ_NONE;
     if (ep.size() == 2 && ep[0] >= 'a' && ep[0] <= 'h' && (ep[1] == '3' || ep[1] == '6')) {
         Square s = make_square(ep[0] - 'a', ep[1] - '1');
-        if (PawnAttacks[~stm][s] & pieces(stm, PAWN))
+        if ((PawnAttacks[~stm][s] & pieces(stm, PAWN)) && can_take_en_passant(stm, s))
             st.ep = s;
     }
     st.rule50 = rule50;
@@ -288,6 +288,21 @@ bool Position::attacked(Square s, Color by) const {
         || (seen.rook & (pieces(by, ROOK) | pieces(by, QUEEN)));
 }
 
+// Whether a pawn of `us` may take en passant on `ep` without leaving its king in check. Only then is the square part of
+// the position: two positions with the same legal moves must have the same key, or a repetition goes unseen.
+bool Position::can_take_en_passant(Color us, Square ep) const {
+    const Square king = lsb(pieces(us, KING)), taken = us == WHITE ? ep - 8 : ep + 8;
+    const Bitboard bishops = pieces(~us, BISHOP) | pieces(~us, QUEEN), rooks = pieces(~us, ROOK) | pieces(~us, QUEEN);
+    if (KnightAttacks[king] & pieces(~us, KNIGHT))
+        return false;
+    for (Bitboard b = PawnAttacks[~us][ep] & pieces(us, PAWN); b;) {
+        const BothSliders seen = slider_attacks(king, (pieces() & ~square_bb(pop_lsb(b)) & ~square_bb(taken)) | square_bb(ep));
+        if (!(seen.bishop & bishops) && !(seen.rook & rooks))
+            return true;
+    }
+    return false;
+}
+
 bool Position::do_move(Move m) {
     StateInfo prev = states.back();
     states.push_back(prev);
@@ -346,7 +361,7 @@ bool Position::do_move(Move m) {
                 st.key ^= Zobrist::psq[pc][to] ^ Zobrist::psq[promo][to];
             } else if (to - from == 16 || from - to == 16) {
                 Square ep = (from + to) / 2;
-                if (PawnAttacks[us][ep] & pieces(them, PAWN)) {
+                if ((PawnAttacks[us][ep] & pieces(them, PAWN)) && can_take_en_passant(them, ep)) {
                     st.ep = ep;
                     st.key ^= Zobrist::epFile[file_of(ep)];
                 }
