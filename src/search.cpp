@@ -303,12 +303,13 @@ struct Searcher {
         Bitboard bishops = pos.pieces(us, BISHOP) | pos.pieces(us, QUEEN), rooks = pos.pieces(us, ROOK) | pos.pieces(us, QUEEN);
         cs.direct[PAWN] = PawnAttacks[~us][ksq];
         cs.direct[KNIGHT] = KnightAttacks[ksq];
-        cs.direct[BISHOP] = bishop_attacks(ksq, occ);
-        cs.direct[ROOK] = rook_attacks(ksq, occ);
-        cs.direct[QUEEN] = cs.direct[BISHOP] | cs.direct[ROOK];
+        const BothSliders seen = slider_attacks(ksq, occ), empty = slider_attacks(ksq, 0);
+        cs.direct[BISHOP] = seen.bishop;
+        cs.direct[ROOK] = seen.rook;
+        cs.direct[QUEEN] = seen.bishop | seen.rook;
         cs.direct[KING] = 0;
         cs.blockers = 0;
-        for (Bitboard snipers = (bishop_attacks(ksq, 0) & bishops) | (rook_attacks(ksq, 0) & rooks); snipers;) {
+        for (Bitboard snipers = (empty.bishop & bishops) | (empty.rook & rooks); snipers;) {
             Bitboard between = Lines.between[ksq][pop_lsb(snipers)] & occ;
             if (between && !(between & (between - 1)))
                 cs.blockers |= between;
@@ -473,12 +474,13 @@ struct Searcher {
         Bitboard occ = pos.pieces() ^ square_bb(from) ^ square_bb(to);
         Bitboard bishops = pos.pieces(BISHOP) | pos.pieces(QUEEN);
         Bitboard rooks = pos.pieces(ROOK) | pos.pieces(QUEEN);
+        const BothSliders seen = slider_attacks(to, occ);
         Bitboard attackers = (PawnAttacks[BLACK][to] & pos.pieces(WHITE, PAWN))
                            | (PawnAttacks[WHITE][to] & pos.pieces(BLACK, PAWN))
                            | (KnightAttacks[to] & pos.pieces(KNIGHT))
                            | (KingAttacks[to] & pos.pieces(KING))
-                           | (bishop_attacks(to, occ) & bishops)
-                           | (rook_attacks(to, occ) & rooks);
+                           | (seen.bishop & bishops)
+                           | (seen.rook & rooks);
         Color stm = color_of(pos.piece_on(from));
         bool result = true;
         while (true) {
@@ -541,6 +543,34 @@ struct Searcher {
         std::swap(list.moves[i], list.moves[best]);
         std::swap(scores[i], scores[best]);
         return list.moves[i];
+    }
+
+    // Drops the quiet moves from `first` on that do not give check, once pruning will skip them all.
+    // The rest must come out of pick_move in the same order as before: equal scores could change
+    // places, so on a tie among them, or with more than eight, the list stays as it is.
+    void trim_quiets(MoveList& list, int* scores, int first, Move excludedMove, CheckSquares& cs) const {
+        Move keep[8];
+        int keepScores[8];
+        int n = 0;
+        for (int j = first; j < list.size; ++j) {
+            Move m = list.moves[j];
+            if (m == excludedMove || (is_quiet(m) && !quiet_gives_check(m, cs)))
+                continue;
+            if (n == 8)
+                return;
+            for (int k = 0; k < n; ++k)
+                if (keepScores[k] == scores[j])
+                    return;
+            keep[n] = m;
+            keepScores[n++] = scores[j];
+        }
+        for (int k = 0; k < n; ++k) {
+            list.moves[first + k] = keep[k];
+            scores[first + k] = keepScores[k];
+        }
+        list.size = first + n;
+        for (int j = list.size; j < list.size + ScorePad; ++j) // pick_move reads eight at a time
+            scores[j] = INT_MIN;
     }
 
     int qsearch(int alpha, int beta, int ply) {
@@ -766,6 +796,10 @@ struct Searcher {
         Move quietsTried[256];
         int quietCount = 0;
         CheckSquares checkSquares;
+        // Off the PV alpha stays the same until a cutoff, and quietCount and best never fall, so once
+        // late move or futility pruning skips a quiet move it would skip every later one that does not
+        // give check: drop those together, once a node and only when eight or more moves remain.
+        int trimBefore = list.size - 8;
 
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
@@ -778,8 +812,13 @@ struct Searcher {
             // kept us out of a mate score. Half as many when the eval is not improving.
             // Moves that give check are kept.
             if (!pvNode && !inCheck && quiet && depth <= LmpDepth && best > -VALUE_MATE_IN_MAX_PLY
-                && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2) && !quiet_gives_check(m, checkSquares))
+                && quietCount >= (LmpBase + depth * depth) / (improving ? 1 : 2) && !quiet_gives_check(m, checkSquares)) {
+                if (i < trimBefore) {
+                    trimBefore = 0;
+                    trim_quiets(list, scores, i + 1, excludedMove, checkSquares);
+                }
                 continue;
+            }
 
             // Futility pruning: if even a generous margin over the static
             // eval cannot reach alpha, a quiet move will not either, unless it gives check.
@@ -789,6 +828,10 @@ struct Searcher {
                 // is no lower than that (as Stockfish lifts bestValue to futilityValue).
                 if (std::abs(staticEval + FutMargin * depth) < VALUE_MATE_IN_MAX_PLY)
                     best = std::max(best, staticEval + FutMargin * depth);
+                if (i < trimBefore) {
+                    trimBefore = 0;
+                    trim_quiets(list, scores, i + 1, excludedMove, checkSquares);
+                }
                 continue;
             }
 
