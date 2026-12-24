@@ -129,12 +129,13 @@ void set_option(std::istringstream& is) {
 
     if (name == "Hash" && !value.empty())
         TT.resize(std::max(1, std::stoi(value)));
-    else if (name == "EvalFile" && value == "<embedded>")
-        NNUE::load_embedded();
-    else if (name == "EvalFile" && !value.empty() && value != "<empty>")
-        UCI::send(NNUE::load(value) ? "info string loaded network " + value
-                                    : "info string could not load network " + value);
-    else if (name == "Threads" && !value.empty())
+    else if (name == "EvalFile" && !value.empty() && value != "<empty>") {
+        const bool embedded = value == "<embedded>", ok = embedded ? NNUE::load_embedded() : NNUE::load(value);
+        if (ok) // the table and the histories hold the old network's scores
+            Search::clear();
+        if (!embedded)
+            UCI::send((ok ? "info string loaded network " : "info string could not load network ") + value);
+    } else if (name == "Threads" && !value.empty())
         Search::set_threads(std::clamp(std::stoi(value), 1, MaxThreads));
 #ifdef TUNE
     else if (!value.empty())
