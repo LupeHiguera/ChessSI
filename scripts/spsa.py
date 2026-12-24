@@ -82,7 +82,7 @@ class Run:
                 a_end = p["r_end"] * p["c_end"] ** 2
                 a = a_end * (A_RATIO * n + n) ** ALPHA / (A_RATIO * n + k) ** ALPHA
                 delta = random.choice((-1, 1))
-                plan.append((p, c, a / c, delta))
+                plan.append((p, c, a / c ** 2, delta))
             return plan
 
     def play(self, plan, cpu):
