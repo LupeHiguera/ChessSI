@@ -169,6 +169,14 @@ int UCI::loop(int argc, char* argv[]) {
                          argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 5000, argc > 6 ? std::atoi(argv[6]) : 8);
             return 0;
         }
+        if (cmd == "savenet") {
+            // chesssi savenet <network from the trainer> <network to compile in>
+            if (argc < 4 || !NNUE::load(argv[2]) || !NNUE::save(argv[3])) {
+                std::cerr << "usage: chesssi savenet <network> <out-file>" << std::endl;
+                return 1;
+            }
+            return 0;
+        }
         if (cmd == "perftsuite") {
             bool ok = perft_suite(argc > 2 ? argv[2] : "tests/perft.epd", argc > 3 ? std::atoi(argv[3]) : 5);
             return ok ? 0 : 1;
