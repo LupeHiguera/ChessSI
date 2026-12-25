@@ -38,11 +38,12 @@ assert T.cosine_lr(2e-4, 1e-6, 0) == 2e-4 and math.isclose(T.cosine_lr(2e-4, 1e-
 assert math.isclose(T.cosine_lr(2e-4, 1e-6, 0.5), (2e-4 + 1e-6) / 2)
 print("learning rate: from start to final along a cosine")
 
-base = dict(spread_order=True, decided_keep=1.0, decided_score=1000.0, ft_decay=0.0, lr_final=None, seed=45, shards=["/a/g1s", "/a/g2s/"])
+base = dict(spread_order=True, decided_keep=1.0, decided_score=1000.0, ft_decay=0.0, lr_final=None, output_curve=None, seed=45, shards=["/a/g1s", "/a/g2s/"])
 conflicts = lambda saved, **now: T.resume_conflicts(saved, argparse.Namespace(**{**base, **now}))
 assert conflicts(base) == [] and conflicts(base, shards=["/b/g1s", "/b/g2s"]) == []
 assert conflicts(base, seed=46) == ["seed"] and conflicts(base, shards=["/a/g2s", "/a/g1s"]) == ["shards"]
 assert conflicts(base, spread_order=False) == ["spread_order"] and conflicts(base, ft_decay=0.01) == ["ft_decay"]
+assert conflicts(base, output_curve=[[272.0, 544.0]] * 8) == ["output_curve"]
 old = {"seed": 45, "shards": base["shards"]}  # a checkpoint from before the options
 assert conflicts(old, spread_order=False, seed=46) == [] and conflicts(old) == ["spread_order"]
 print("resume: refused when the recipe, the spread order's seed or its directories changed")

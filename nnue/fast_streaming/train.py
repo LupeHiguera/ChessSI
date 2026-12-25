@@ -38,6 +38,7 @@ import argparse
 import functools
 import glob
 import hashlib
+import json
 import os
 import math
 import random
@@ -1343,6 +1344,54 @@ def ptr(t):
     return np.uint64(t.data_ptr())
 
 
+# head_losses with --output-curve: the main head's points are 0.5 * (sigmoid(a * x - c) + sigmoid(a * x + c)) of its output x, where
+# a = SCALE / S and c = o / S are its output bucket's pair in `curve`. The other heads keep sigmoid(x). A module of its own, so that a
+# run without the option compiles exactly what it did before.
+CURVE_CODE = r"""
+    extern "C" __global__ void head_losses_curve(
+        float* __restrict__ part, const float* __restrict__ bias, const long long* __restrict__ bucket,
+        const float* target0, const float* target1, const float* target2, float weight0, float weight1, float weight2,
+        float* __restrict__ dy, float* __restrict__ grad_bias, double* __restrict__ sums, int n, int heads,
+        const float* __restrict__ curve
+    ) {
+        __shared__ float s_bias[MAXHEADS * OUTB], s_sum[MAXHEADS];
+        const int tid = threadIdx.x, i = blockIdx.x * blockDim.x + tid;
+        const float* target[MAXHEADS] = {target0, target1, target2};
+        const float weight[MAXHEADS] = {weight0, weight1, weight2};
+        if (tid < MAXHEADS * OUTB) s_bias[tid] = 0.0f;
+        if (tid < MAXHEADS) s_sum[tid] = 0.0f;
+        __syncthreads();
+        for (int q = 0; q < heads && i < n; ++q) {
+            float* p = part + (size_t)q * 2 * n + i;
+            const int b = (int)bucket[i];
+            const float x = p[0] + p[n] + bias[q * OUTB + b], a = q ? 1.0f : curve[2 * b], c = q ? 0.0f : curve[2 * b + 1];
+            const float lo = 1.0f / (1.0f + expf(-(a * x - c))), hi = 1.0f / (1.0f + expf(-(a * x + c)));
+            const float e = 0.5f * (lo + hi) - target[q][i];
+            const float d = 2.0f * weight[q] / n * e * 0.5f * a * (lo * (1.0f - lo) + hi * (1.0f - hi));
+            p[0] = p[n] = 0.0f;
+            dy[(size_t)q * n + i] = d;
+            atomicAdd(&s_bias[q * OUTB + b], d);
+            atomicAdd(&s_sum[q], e * e);
+        }
+        __syncthreads();
+        if (tid < heads * OUTB) atomicAdd(grad_bias + tid, s_bias[tid]);
+        if (tid < heads) atomicAdd(sums + tid, (double)s_sum[tid]);
+    }
+"""
+
+
+@functools.cache
+def curve_kernel():
+    import cupy
+    return cupy.RawModule(code=f"#define OUTB {OUT_BUCKETS}\n#define MAXHEADS 3\n" + CURVE_CODE).get_function("head_losses_curve")
+
+
+def curve_tensor(rows, dev):
+    """SCALE / S and o / S of the 8 output buckets, from their pairs S, o."""
+    assert len(rows) == OUT_BUCKETS and all(s > 0 and o >= 0 for s, o in rows), rows
+    return torch.tensor([[SCALE / s, o / s] for s, o in rows], dtype=torch.float32, device=dev)
+
+
 class ThreatTrainer:
     """Trains a --threat-inputs network by launching its kernels directly: through autograd and torch's optimizer, Python
     took longer to issue a step than a 5080 takes to run it.
@@ -1396,6 +1445,7 @@ class ThreatTrainer:
         self.half, self.threat_half = (torch.empty_like(x, dtype=torch.float16) for x in (self.grad, self.threat_grad))
         self.loss_sums = torch.zeros(3, dtype=torch.float64, device=self.dev)  # of each head, over the positions seen
         self.rows = 0
+        self.curve = None  # curve_tensor() of --output-curve
         self.refresh()
 
     def refresh(self):
@@ -1433,10 +1483,11 @@ class ThreatTrainer:
             ptr(self.pre), ptr(self.part), n, h // 4, t // 4, heads))
         slots = range(3)
         grad_bias = np.uint64(self.small_grad.data_ptr() + 4 * heads * OUT_BUCKETS * h)
-        run["head_losses"](((n // 2 + 255) // 256,), (256,), (
+        loss, extra = (run["head_losses"], ()) if self.curve is None else (curve_kernel(), (ptr(self.curve),))
+        loss(((n // 2 + 255) // 256,), (256,), (
             ptr(self.part), biases, ptr(bucket), *(ptr(targets[q]) if q < heads else np.uint64(0) for q in slots),
             *(np.float32(self.head_weights[q] if q < heads else 0) for q in slots),
-            ptr(self.dy), grad_bias, ptr(self.loss_sums), n // 2, heads))
+            ptr(self.dy), grad_bias, ptr(self.loss_sums), n // 2, heads, *extra))
         return ids, threat_ids, key, order
 
     def backward(self, ids, threat_ids, key, order):
@@ -1993,7 +2044,7 @@ def shard_order(dir_of, seed, epoch, spread):
 def resume_conflicts(saved, args):
     """The options that must be the ones a run was started with, or its resumed epochs would follow another recipe. A run
     from before an option existed has its default. The spread order also depends on the seed and the directories."""
-    names = {"spread_order": False, "decided_keep": 1.0, "decided_score": 1000.0, "ft_decay": 0.0, "lr_final": None}
+    names = {"spread_order": False, "decided_keep": 1.0, "decided_score": 1000.0, "ft_decay": 0.0, "lr_final": None, "output_curve": None}
     out = [n for n, default in names.items() if saved.get(n, default) != getattr(args, n)]
     if args.spread_order:
         base = lambda dirs: [os.path.basename(os.path.normpath(d)) for d in dirs]
@@ -2124,6 +2175,8 @@ def train_streaming(args):
         ema_params = [p.detach().clone() for p in net.parameters()]
 
     trainer = ThreatTrainer(net, opt, ema_params, args.ema, (1.0, args.aux_weight, args.teacher_col_weight), args.ft_decay) if args.threat_inputs > 0 else None
+    if args.output_curve:
+        trainer.curve = curve_tensor(args.output_curve, dev)
 
     def forward(occ, pcs, w, target, future, teach):
         ids, bucket = decode_views_cuda(occ, pcs, w, bucket_lut_i32, args.mirror, args.out_buckets)
@@ -2354,6 +2407,9 @@ def main():
     ap.add_argument("--decided-keep", type=float, default=1.0,
                     help="with --shards: train on this share of the rows whose score is at least --decided-score")
     ap.add_argument("--decided-score", type=float, default=1000.0)
+    ap.add_argument("--output-curve", metavar="FILE",
+                    help="JSON with \"curve\": 8 pairs S, o. The main head's points become the mean of sigmoid((v - o) / S) and sigmoid((v + o) / S) of its "
+                         "value v = 400 x output, with its output bucket's pair, in place of sigmoid(output). Needs --threat-inputs, --shards and --lambda 0")
     ap.add_argument("--ft-decay", type=float, default=0.0,
                     help="with --threat-inputs: AdamW's decoupled weight decay on the first layer's piece weights")
     ap.add_argument("--lr-final", type=float,
@@ -2406,6 +2462,11 @@ def main():
     if args.shards:
         if args.data or args.policy_weight > 0 or args.teacher:
             ap.error("--shards takes no data files, --policy-weight or --teacher")
+        if args.output_curve is not None:
+            if args.threat_inputs <= 0 or args.lam != 0:
+                ap.error("--output-curve needs --threat-inputs and --lambda 0")
+            with open(args.output_curve) as f:
+                args.output_curve = [[float(x) for x in row] for row in json.load(f)["curve"]]
         if args.ft_decay and not args.threat_inputs:
             ap.error("--ft-decay needs --threat-inputs")
         if args.lr_final is not None and args.decided_keep < 1:
