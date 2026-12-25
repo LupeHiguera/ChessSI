@@ -4,6 +4,15 @@
 #include <iostream>
 #include <optional>
 
+// Self-play's game loop too, from a position of our choice and with a scripted search.
+namespace Search { SearchResult scripted(Position& pos, const SearchLimits&, bool); }
+std::string playFrom;
+#define think scripted
+#define StartFEN playFrom
+#include "../src/datagen.cpp"
+#undef think
+#undef StartFEN
+
 void UCI::send(const std::string&) {}
 
 namespace {
@@ -142,6 +151,37 @@ void check_clock() {
     bad ? ++failed : ++passed;
 }
 
+// The scripted search: always the same network value for White, scaled as the search scales it, and a quiet move.
+int networkValue = 0, pliesPlayed = 0;
+SearchResult Search::scripted(Position& pos, const SearchLimits&, bool) {
+    ++pliesPlayed;
+    SearchResult r;
+    const int white = networkValue * MatScale[popcount(pos.pieces())] / 1024;
+    r.score = pos.side_to_move() == WHITE ? white : -white;
+    for (Move m : legal_moves(pos))
+        if (r.best == MOVE_NONE || is_noisy(pos, r.best)) r.best = m;
+    return r;
+}
+
+// Self-play calls a game won after six plies with a network value of 2,500 or more, whatever the number of pieces.
+void check_win_line() {
+    for (const char* fen : {"8/5B1K/8/1R6/5k2/8/8/8 w - - 1 99", // drawn at last in a game of generation 34
+                            "4k3/pp6/8/8/8/8/6PP/R3K3 w - - 0 40", "r3k2r/pppp4/8/8/8/8/4PPPP/R3K2R w KQkq - 0 20",
+                            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"})
+        for (int value : {2510, -2510, 2490, -2490}) {
+            playFrom = fen, networkValue = value, pliesPlayed = 0;
+            std::mt19937_64 rng(1);
+            std::vector<Sample> samples;
+            const double result = play_game(rng, 0, 0, samples);
+            const bool won = pliesPlayed == WinPlies && result == (value > 0 ? 1.0 : 0.0);
+            const bool ok = std::abs(value) >= WinScore ? won : pliesPlayed > WinPlies;
+            if (!ok)
+                std::cout << "FAIL self-play win line: value " << value << ", result " << result << " after " << pliesPlayed
+                          << " plies from " << fen << '\n';
+            ok ? ++passed : ++failed;
+        }
+}
+
 int main() {
     Bitboards::init();
     Position::init();
@@ -169,6 +209,7 @@ int main() {
           "7k/4p3/4P3/p3P3/P3P3/P1b5/PRb5/K7 w - - 0 1", 1, 0, 1, Draw);
     check("mirrored stalemate overrides static advantage",
           "k7/prB5/p1B5/p3p3/P3p3/4p3/4P3/7K b - - 0 1", 1, 0, 1, Draw);
+    check("the ply limit gives the scaled eval", rook, 3, -VALUE_INF, VALUE_INF, Cut, MAX_PLY - 1);
     check("draw exit precedes pruning", "4k3/8/2K5/8/8/8/8/R7 w - - 100 1",
           3, 0, 1, Draw);
     check("stop exit precedes pruning", rook, 3, 0, 1, Stop);
@@ -182,6 +223,7 @@ int main() {
         check("mate in one at 99 half-moves", fen, 4, -VALUE_INF, VALUE_INF, SearchTree, 0, true, VALUE_MATE - 1);
     check_context("real predecessor enables RFP before NMP", false);
     check_context("null descendant retains RFP eligibility", true);
+    check_win_line();
     // The double step leaves an en passant capture on the board that a pin forbids (games found by Astra).
     check_repetition("third occurrence behind a pinned en passant pawn", "e2e4 e7e6 f2f4 d8e7 f4f5 e6f5 e4e5 d7d5 "
                      "g1f3 b8c6 f3g1 c6b8 b1c3 g8f6 c3b1 f6g8", true);

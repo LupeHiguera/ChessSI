@@ -21,7 +21,7 @@ endif
 # The network compiled in as the default evaluation (OpenBench passes EVALFILE too). Empty: PeSTO.
 # nets/README.md records where each network came from. Written by `chesssi savenet`, all running processes share it; a
 # file straight from the trainer works too, with a copy in every process.
-EVALFILE ?= nets/net47-csnr-k12-h1024-t256.nnue
+EVALFILE ?= nets/net50-csnr-k12-h1024-t256.nnue
 ifneq ($(EVALFILE),)
     NETFLAGS := -DEVALFILE='"$(abspath $(EVALFILE))"'
 endif
@@ -68,9 +68,11 @@ test: $(EXE) $(EXE)-rfp-tests $(EXE)-nnue-generation-tests
 	./$(EXE) perftsuite tests/perft.epd 5
 	./$(EXE)-rfp-tests
 	./$(EXE)-nnue-generation-tests
+	bash tests/bench.sh ./$(EXE)
 ifneq ($(EVALFILE),)
 	bash tests/evalfile.sh ./$(EXE) $(abspath $(EVALFILE))
 	bash tests/draw.sh ./$(EXE)
+	bash tests/dead_draw.sh ./$(EXE)
 endif
 
 # Search boundaries for the shallow reverse futility trial.

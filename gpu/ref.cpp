@@ -48,6 +48,11 @@ bool is_noisy(const Position& pos, Move m) {
     return pos.piece_on(to_sq(m)) != NO_PIECE || move_type(m) == EN_PASSANT || move_type(m) == PROMOTION;
 }
 
+// Neither side can mate: bare kings, or one knight or bishop beside them. Such a game can only be drawn.
+bool insufficient(const Position& pos) {
+    return popcount(pos.pieces()) <= 3 && !(pos.pieces(PAWN) | pos.pieces(ROOK) | pos.pieces(QUEEN));
+}
+
 } // namespace
 
 int score_mode(const char* path, uint64_t nodes) {
@@ -119,9 +124,10 @@ int main(int argc, char* argv[]) {
                 std::cout << "#ply " << ply << " " << move_to_uci(r.best) << " " << r.score << " " << r.nodes << "\n";
             if (!pos.in_check() && !is_noisy(pos, r.best) && std::abs(r.score) < VALUE_MATE_IN_MAX_PLY)
                 samples.push_back({pos.fen(), whiteScore, whiteEval});
-            if (whiteScore >= WinScore)
+            const int unscaled = Search::unscaled(whiteScore, popcount(pos.pieces()));
+            if (unscaled >= WinScore)
                 winStreak = winStreak > 0 ? winStreak + 1 : 1;
-            else if (whiteScore <= -WinScore)
+            else if (unscaled <= -WinScore)
                 winStreak = winStreak < 0 ? winStreak - 1 : -1;
             else
                 winStreak = 0;
@@ -133,6 +139,8 @@ int main(int argc, char* argv[]) {
                 result = 0.0;
                 break;
             }
+            if (insufficient(pos))
+                break; // drawn
             pos.do_move(r.best);
         }
         const char* resultText = result == 1.0 ? "1.0" : result == 0.0 ? "0.0" : "0.5";

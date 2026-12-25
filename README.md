@@ -13,25 +13,31 @@ Updated 2026-12-23.
 | --- | --- |
 | **Rating** | **3676 ± 21** on the CCRL Blitz scale, measured 2026-12-23. This is our own estimate, not an official CCRL rating |
 | **Last step** | Against the same opponents and openings as on 2026-12-19 (3654), it lost 74 games of 1,260 where it had lost 106 |
-| **Default network** | net47, which also sees which pieces attack which ("threat inputs") |
+| **Default network** | net50, which also sees which pieces attack which ("threat inputs") |
 | **Goal** | Beat Stockfish. The top of the CCRL Blitz list was about 3790 to 3804 in late November |
 | **Who does what** | Claude leads, builds and tests. Astra (GPT-6) researches new ideas. The owner approves merges |
 
-### Happening now
+### Happening now (2026-12-25)
 
-1. **Matches on the processor.** Six changes are queued against `main`, one after another. The first uses
-   more of the clock on each move.
-2. **Better training games.** The program that makes our training games now has the engine's current search, and net47
-   plays them on both graphics cards. The code waits for approval in pull requests #149 and #150.
-3. **The next network.** Two changes to the training recipe failed a quick check, so net49 keeps net47's
-   recipe. It needs new games: the cards are making them now.
-4. **Why we lose.** Astra will take the games lost to the strongest opponents and check whether a longer
-   search or a better evaluation would have saved them.
+Seven changes reached `main` since the last rating, each tested against the version before it at 10+0.1:
+
+| Change | Elo |
+| --- | --- |
+| Package of five changes to the hash table and the search | +9.1 ± 6.6 |
+| 38 search terms from a screen on the graphics cards | +10.4 ± 7.1 |
+| Draws at the end of a search count as draws | +3.6 ± 4.0 (had to show no harm) |
+| Quiet moves in the order of their fitted chance to refute | +11.6 ± 7.6 |
+| Clock terms from the same screen | +4.1 ± 3.8 |
+| net49: more games and weight decay | +11.4 ± 7.7 |
+| net50: a better link from value to expected points in the last training stages | +6.5 ± 5.1 |
+
+These numbers do not simply add up, and self-play gains shrink against other engines.
 
 ### Next
 
-- Decide whether to train net49 in full, at about one billion new positions.
-- Finish the match of a smaller, faster version of net47 against net47.
+- A new rating run against the same seven engines.
+- A match of everything accepted at 60+0.6.
+- The next screen of search terms on the graphics cards.
 
 ## Rating history
 

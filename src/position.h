@@ -67,17 +67,25 @@ public:
     // The NNUE accumulator for this ply, or nullptr if none matches the loaded network.
     const int16_t* accumulator() const;
 
+    // Whether the next moves may leave their threat updates waiting (resolve_threats). The search clears it below a position
+    // without a table entry, whose children are nearly all evaluated. A hint about speed only: no value depends on it.
+    bool lateThreats = true;
+
 private:
     void put_piece(Piece p, Square s);
     void remove_piece(Square s);
     void move_piece(Square from, Square to);
     uint64_t compute_key() const;
     void push_accumulator(const NNUE::Delta& delta, bool apply = true);
+    void resolve_threats() const;
 
     // One NNUE accumulator per ply, 2 * accHidden values each, for network accGeneration (0: none).
     // The first accTop values are in use. The buffer only grows, so moves never resize it (a resize
     // would zero-fill each new accumulator before the update overwrites it).
-    NNUE::Vector<int16_t> accStack;
+    // The top one's threats wait in threatDelta while threatsDue is set; every one below is complete.
+    mutable NNUE::Vector<int16_t> accStack;
+    mutable NNUE::Delta threatDelta;
+    mutable bool threatsDue = false;
     size_t accTop = 0;
     int accGeneration = 0;
     int accHidden = 0;

@@ -49,11 +49,27 @@ rm -rf engines/base-src
 mkdir engines/base-src
 git archive "$BASE_REF" | tar -x -C engines/base-src
 
+# make compares times only, and git archive gives files the time of their commit: without the rm, an engine left here
+# from a newer ref would be kept and played as the older one.
+rm -f engines/new engines/base
 make -s EXE=engines/new
 make -s -C engines/base-src EXE="$PWD/engines/base"
 
-echo "new  ($(git rev-parse --short HEAD)+working tree): bench $(engines/new bench | tail -1 | cut -d' ' -f1)"
-echo "base ($BASE_REF): bench $(engines/base bench | tail -1 | cut -d' ' -f1)"
+# The node count of an engine's bench; a crash or a last line without one stops the script.
+bench() {
+    local out nodes
+    out=$("$1" bench) || { echo "BENCH FAILED: $1 (exit $?)" >&2; exit 1; }
+    nodes=$(tail -1 <<< "$out" | cut -d' ' -f1)
+    [[ $nodes =~ ^[0-9]+$ ]] || { echo "BENCH FAILED: $1 printed no node count" >&2; exit 1; }
+    echo "$nodes"
+}
+new_bench=$(bench engines/new)
+base_bench=$(bench engines/base)
+echo "new  ($(git rev-parse --short HEAD)+working tree): bench $new_bench"
+echo "base ($BASE_REF): bench $base_bench"
+if [ "$new_bench" = "$base_bench" ]; then
+    echo "NOTE: equal benches: right for a speedup or refactor, wrong for a change to the search or evaluation"
+fi
 echo "SPRT [$ELO0, $ELO1] alpha $ALPHA beta $BETA at $TC, Hash $HASH, $CONCURRENCY games in parallel${CPUS:+ on cores $CPUS}, at most $ROUNDS pairs"
 
 "$FASTCHESS" \

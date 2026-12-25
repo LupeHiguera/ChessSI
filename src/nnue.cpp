@@ -806,7 +806,10 @@ void NNUE::refresh(const Position& pos, int16_t* acc) {
 
 void NNUE::apply(const int16_t* prev, int16_t* acc, const Delta& d, const Position& pos) {
     apply_board(prev, acc, d, pos);
-    apply_threats(prev + 2 * net.hidden, acc + 2 * net.hidden, d, pos);
+}
+
+void NNUE::apply_threats(const int16_t* prev, int16_t* acc, const Delta& d, const Position& pos) {
+    ::apply_threats(prev + 2 * net.hidden, acc + 2 * net.hidden, d, pos);
 #ifdef CHECK_ACC
     check(acc, d, pos);
 #endif
