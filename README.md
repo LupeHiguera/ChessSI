@@ -13,13 +13,13 @@ Updated 2026-12-23.
 | --- | --- |
 | **Rating** | **3676 ± 21** on the CCRL Blitz scale, measured 2026-12-23. This is our own estimate, not an official CCRL rating |
 | **Last step** | Against the same opponents and openings as on 2026-12-19 (3654), it lost 74 games of 1,260 where it had lost 106 |
-| **Default network** | net49, which also sees which pieces attack which ("threat inputs") |
+| **Default network** | net50, which also sees which pieces attack which ("threat inputs") |
 | **Goal** | Beat Stockfish. The top of the CCRL Blitz list was about 3790 to 3804 in late November |
 | **Who does what** | Claude leads, builds and tests. Astra (GPT-6) researches new ideas. The owner approves merges |
 
 ### Happening now (2026-12-25)
 
-Six changes reached `main` since the last rating, each tested against the version before it at 10+0.1:
+Seven changes reached `main` since the last rating, each tested against the version before it at 10+0.1:
 
 | Change | Elo |
 | --- | --- |
@@ -29,6 +29,7 @@ Six changes reached `main` since the last rating, each tested against the versio
 | Quiet moves in the order of their fitted chance to refute | +11.6 ± 7.6 |
 | Clock terms from the same screen | +4.1 ± 3.8 |
 | net49: more games and weight decay | +11.4 ± 7.7 |
+| net50: a better link from value to expected points in the last training stages | +6.5 ± 5.1 |
 
 These numbers do not simply add up, and self-play gains shrink against other engines.
 
