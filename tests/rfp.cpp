@@ -114,6 +114,34 @@ void check_repetition(const char* name, const std::string& moves, bool expected)
     }
 }
 
+// Every clock must leave a limit of at least 1 ms (0 means none) and keep a reserve: a quarter of what is left
+// without moves to go, and with them half of it once the plan itself does not need more.
+void check_clock() {
+    int bad = 0, seen = 0;
+    for (const char* fen : {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "8/8/4k3/8/8/3K4/8/R7 w - - 0 120"}) {
+        Position pos;
+        if (!pos.set(fen)) std::exit(2);
+        SearchLimits limits;
+        for (int movestogo : {0, 1, 2, 40})
+            for (int64_t inc : {0, 100, 1000})
+                for (int64_t other : {0, 1, 1000, 200000})
+                    for (int64_t time = 1; time < 200000; time += 1 + time / 16) {
+                        limits.movestogo = movestogo;
+                        limits.time[WHITE] = time;
+                        limits.time[BLACK] = other;
+                        limits.inc[WHITE] = limits.inc[BLACK] = inc;
+                        Searcher s(pos, limits);
+                        s.set_time_limits();
+                        const int64_t left = std::max<int64_t>(1, time - 50);
+                        const int64_t most = movestogo == 0 ? std::max<int64_t>(1, left * 3 / 4) : movestogo == 1 ? left : std::max(s.softLimit, left / 2);
+                        bad += s.softLimit < 1 || s.softLimit > s.hardLimit || s.hardLimit > most;
+                        ++seen;
+                    }
+    }
+    std::cout << (bad ? "FAIL" : "PASS") << " time limits: " << bad << " of " << seen << " clocks wrong\n";
+    bad ? ++failed : ++passed;
+}
+
 int main() {
     Bitboards::init();
     Position::init();
@@ -161,6 +189,7 @@ int main() {
                      "g1f3 b8c6 f3g1 c6b8 b1c3 g8f6 c3b1 f6g8", false);
     check_repetition("the same for Black's pawn", "h2h3 e7e5 e2e3 f7f5 d1e2 f5f4 e3f4 e5e4 d2d4 "
                      "g8f6 b1c3 f6g8 c3b1 b8c6 g1f3 c6b8 f3g1", true);
+    check_clock();
     std::cout << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;
 }
