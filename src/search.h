@@ -36,6 +36,9 @@ void set_threads(int n);
 // Iterative deepening from the root. Prints UCI "info" lines when verbose.
 SearchResult think(Position& pos, const SearchLimits& limits, bool verbose);
 
+// A search score without the material scale of a position with `pieces` pieces on the board.
+int unscaled(int score, int pieces);
+
 #ifdef TUNE
 // The tunable search constants: as UCI option lines, or as "name, int, default, min, max" lines.
 std::string tune_list(bool uci);

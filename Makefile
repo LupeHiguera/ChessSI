@@ -68,9 +68,11 @@ test: $(EXE) $(EXE)-rfp-tests $(EXE)-nnue-generation-tests
 	./$(EXE) perftsuite tests/perft.epd 5
 	./$(EXE)-rfp-tests
 	./$(EXE)-nnue-generation-tests
+	bash tests/bench.sh ./$(EXE)
 ifneq ($(EVALFILE),)
 	bash tests/evalfile.sh ./$(EXE) $(abspath $(EVALFILE))
 	bash tests/draw.sh ./$(EXE)
+	bash tests/dead_draw.sh ./$(EXE)
 endif
 
 # Search boundaries for the shallow reverse futility trial.

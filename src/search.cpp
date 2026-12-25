@@ -166,8 +166,8 @@ PARAM(FiftyCut, 90, 0, 100) // no table cutoffs from this many half-moves withou
 PARAM(TmMoves, 21, 8, 80) // a move's plan is this part of the clock ...
 PARAM(TmInc, 968, 0, 1536) // ... and this share of the increment
 PARAM(TmHard, 4096, 1024, 10240) // the hard limit over the plan
-PARAM(TmPhase, -200, -1024, 1024) // a longer plan with many pieces, a shorter one with few: by this at 32 and at 0
-PARAM(TmPly, -200, -1024, 1024) // a longer plan early in the game, a shorter one late: by this at ply 0 and from ply 160 on
+PARAM(TmPhase, -200, -1024, 1024) // the plan changes by this with 32 pieces and by the opposite with none; negative: a shorter plan with many pieces
+PARAM(TmPly, -200, -1024, 1024) // and by this at ply 0 and the opposite from ply 160 on; negative: a shorter plan early in the game
 PARAM(TmLead, 512, -1024, 1024) // a longer plan with more time left than the opponent, by this when it has none
 // The factors on any plan: by how many iterations the best move has held, and by the share s of the nodes it took.
 PARAM(TmStab0, 3072, 512, 5120)
@@ -213,7 +213,7 @@ const ReductionTable Reductions;
 // Correction history (Caissa 2023, then Alexandria and Stockfish): how far the static eval has
 // been off from search results in positions with the same pawns and side to move. The main
 // thread's table lasts the whole game; helper threads keep their own, fresh for each search.
-// Entries are in 1/16 cp, so a correction never exceeds 64 cp.
+// Entries are in 1/16 of an eval unit: the pawn table moves the eval by at most 64 units, all five tables by at most 232.
 constexpr int CorrHistSize = 16384;
 constexpr int CorrHistLimit = 1024;
 int16_t mainCorrHist[2][CorrHistSize];
@@ -931,8 +931,10 @@ struct Searcher {
                     return -VALUE_MATE + ply;
                 return 0;
             }
-            if (ply >= MAX_PLY - 1)
-                return evaluate(pos);
+            if (ply >= MAX_PLY - 1) {
+                int raw = NO_EVAL;
+                return corrected_eval(raw); // scaled and kept out of the mate range, as everywhere
+            }
             // The side to move can close a cycle and hold a draw. The score depends on the path, so it
             // stays out of the table.
             if (UpRep && alpha < 0 && excluded[ply] == MOVE_NONE && pos.upcoming_repetition(ply)) {
@@ -1438,6 +1440,10 @@ bool Search::tune_set(const std::string& name, int value) {
     return false;
 }
 #endif
+
+int Search::unscaled(int score, int pieces) {
+    return score * 1024 / MatScale[pieces];
+}
 
 void Search::clear() {
     TT.clear();

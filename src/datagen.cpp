@@ -38,6 +38,11 @@ bool is_noisy(const Position& pos, Move m) {
     return pos.piece_on(to_sq(m)) != NO_PIECE || move_type(m) == EN_PASSANT || move_type(m) == PROMOTION;
 }
 
+// Neither side can mate: bare kings, or one knight or bishop beside them. Such a game can only be drawn.
+bool insufficient(const Position& pos) {
+    return popcount(pos.pieces()) <= 3 && !(pos.pieces(PAWN) | pos.pieces(ROOK) | pos.pieces(QUEEN));
+}
+
 // Plays one game and returns its result from White's side (1, 0.5 or 0), or -1 if the random
 // opening already ended it. Quiet positions with a non-mate score go into `samples`.
 double play_game(std::mt19937_64& rng, uint64_t nodes, int randomPlies, std::vector<Sample>& samples) {
@@ -69,9 +74,11 @@ double play_game(std::mt19937_64& rng, uint64_t nodes, int randomPlies, std::vec
         if (!pos.in_check() && !is_noisy(pos, r.best) && std::abs(r.score) < VALUE_MATE_IN_MAX_PLY)
             samples.push_back({pos.fen(), whiteScore, whiteEval});
 
-        if (whiteScore >= WinScore)
+        // Without the material scale, so that WinScore means the same with few pieces left as with many.
+        const int unscaled = Search::unscaled(whiteScore, popcount(pos.pieces()));
+        if (unscaled >= WinScore)
             winStreak = winStreak > 0 ? winStreak + 1 : 1;
-        else if (whiteScore <= -WinScore)
+        else if (unscaled <= -WinScore)
             winStreak = winStreak < 0 ? winStreak - 1 : -1;
         else
             winStreak = 0;
@@ -79,6 +86,8 @@ double play_game(std::mt19937_64& rng, uint64_t nodes, int randomPlies, std::vec
             return 1.0;
         if (winStreak <= -WinPlies)
             return 0.0;
+        if (insufficient(pos)) // stops here, not before the search, so that the data keep one such position a game
+            return 0.5;
 
         pos.do_move(r.best);
     }

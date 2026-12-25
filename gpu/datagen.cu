@@ -1264,6 +1264,12 @@ __device__ bool is_draw(Game* g, int ply) {
     return __reduce_add_sync(0xffffffffu, found) >= 2;
 }
 
+// Neither side can mate: bare kings, or one knight or bishop beside them. Ends games, not lines of the search.
+__device__ bool insufficient(const Game* g) {
+    u64 heavy = g->byType[PAWN] | g->byType[ROOK] | g->byType[QUEEN];
+    return !heavy && __popcll(g->byType[KNIGHT] | g->byType[BISHOP]) <= 1;
+}
+
 // ---- Move generation (src/movegen.cpp order) ----
 __device__ __forceinline__ void add(u16* list, int& n, int from, int to, int type, int promo) {
     list[n++] = (u16)(from | (to << 6) | ((promo - KNIGHT) << 12) | type);
@@ -2296,13 +2302,15 @@ extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, co
         __syncwarp();
     }
     int ws = g->winStreak;
-    if (whiteScore >= WIN_SCORE) ws = ws > 0 ? ws + 1 : 1;
-    else if (whiteScore <= -WIN_SCORE) ws = ws < 0 ? ws - 1 : -1;
+    const int unscaled = whiteScore * 1024 / MAT_SCALE[__popcll(occupied(g))]; // Search::unscaled
+    if (unscaled >= WIN_SCORE) ws = ws > 0 ? ws + 1 : 1;
+    else if (unscaled <= -WIN_SCORE) ws = ws < 0 ? ws - 1 : -1;
     else ws = 0;
     __syncwarp();
     g->winStreak = ws;
     if (ws >= WIN_PLIES) { g->result = 1.0f; g->done = 1; return; }
     if (ws <= -WIN_PLIES) { g->result = 0.0f; g->done = 1; return; }
+    if (insufficient(g)) { g->result = 0.5f; g->ply = pl0 + 1; g->done = 1; return; } // after the search, so that the data keep one such position a game
     do_move(g, best, net, acc, tb);
     // Keep only the new position's accumulator, in slot 0 (the values are the same at any depth).
     short* top = acc_slot(acc, g->accTop);
@@ -2490,10 +2498,6 @@ extern "C" __global__ void datagen_profile(const Game* games, int n, long long* 
 // its own network at every ply. Games end as in our fastchess SPRTs: checkmate, stalemate, threefold
 // repetition, the fifty-move rule, insufficient material, or the native fastchess score adjudicators.
 // The GPU also draws at its 600-ply limit.
-__device__ bool insufficient(const Game* g) {
-    u64 heavy = g->byType[PAWN] | g->byType[ROOK] | g->byType[QUEEN];
-    return !heavy && __popcll(g->byType[KNIGHT] | g->byType[BISHOP]) <= 1;
-}
 __device__ bool threefold(Game* g) {
     __syncwarp();
     int n = g->nstates;

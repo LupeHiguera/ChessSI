@@ -231,6 +231,9 @@ int UCI::loop(int argc, char* argv[]) {
         } else if (token == "bench") {
             int depth = BenchDepth;
             is >> depth;
+            Search::stop = true; // a running search would share the tables; "go infinite" ends only this way
+            wait_for_search();
+            Search::stop = false; // a search that finds it set gives up at its first look
             bench(depth);
         } else if (token == "d")
             std::cout << pos.pretty() << std::endl;
