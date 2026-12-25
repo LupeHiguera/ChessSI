@@ -2,11 +2,30 @@
 
 Every network ChessSI has used as its default, newest first. All are trained only on ChessSI's own
 games and searches (see the rules in `AGENTS.md`). The default is the Makefile's `EVALFILE`. The engine reads the
-formats CSNF and CSNR (net47's two files), also with `setoption name EvalFile value <path>`. An older file needs an engine
+formats CSNF and CSNR (the two files of net47 and net49), also with `setoption name EvalFile value <path>`. An older file needs an engine
 of its time: check out the commit that added it.
 
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
+
+## net49-csnr-k12-h1024-t256.nnue
+
+Net49 has net47's architecture. This is the form the search reads (CSNR), made with `./chesssi savenet` from
+`net49-csnf-k12-h1024-t256.nnue`, the trainer's export, which the GPU kernel and the trainer read.
+SHA-256 `fdcaa441902acba22319594530a4b953ef0ece040f6706bdb5ae57988907d50b` (CSNR) and `59cd974c1ff6bc7b14cce4edd297b01a0856eb5401966a58fc0d5c0de950bdfb` (CSNF).
+
+**Changes against net47.** Two, tested together:
+- New games join every stage (shards `g31s`, 807.6 million training positions, self-play at 5,000 nodes a move): generation 31, played by
+  net45l20 (files `gpu0-6101`, `6102`, `gpu1-6001` to `6003`), and six files of generation 32, played by net45t (`gpu0-7101`, `7103`,
+  `7104`, `gpu1-7001`, `7004`, `7005`). The wide stage used 8,145,235,445 training positions in place of 7,337,591,923, and the later
+  stages 5,397,953,154 in place of 4,590,309,632.
+- The first layer's piece weights have a decoupled weight decay of 0.01 in the wide stage (`--ft-decay 0.01`).
+
+**Recipe.** Net47's otherwise: seed 45, 24 epochs at 0.0014, then 3 on game results only at 0.0002, then one at 0.00001. The file is the raw
+export of the last epoch (`.e01`). About 6.2 hours on an RTX 5080.
+
+**Result.** +11.39 ± 7.68 against net47 in the same engine (`main` `9f234c6b`), 2,106 games at 10+0.1, SPRT [0, 10] nElo passed (LLR 2.95), no
+game lost on time. How much each of the two changes gives is not known.
 
 ## net47-csnr-k12-h1024-t256.nnue
 

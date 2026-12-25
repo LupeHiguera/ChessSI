@@ -21,7 +21,7 @@ endif
 # The network compiled in as the default evaluation (OpenBench passes EVALFILE too). Empty: PeSTO.
 # nets/README.md records where each network came from. Written by `chesssi savenet`, all running processes share it; a
 # file straight from the trainer works too, with a copy in every process.
-EVALFILE ?= nets/net47-csnr-k12-h1024-t256.nnue
+EVALFILE ?= nets/net49-csnr-k12-h1024-t256.nnue
 ifneq ($(EVALFILE),)
     NETFLAGS := -DEVALFILE='"$(abspath $(EVALFILE))"'
 endif
