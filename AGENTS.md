@@ -21,7 +21,7 @@ The target is first place on the CCRL Blitz list for one CPU (owner's decision, 
 | `scripts/run-idea.sh <name>` | The whole loop for one idea: perft, bench, pre-screen, then the full SPRT unless the pre-screen rejects it |
 | `scripts/nnue-sprt.sh <new.nnue> <base.nnue>` | SPRT two networks in one binary built from `REF` (default `HEAD`); `NAME` lets several run at once |
 | `scripts/datagen.sh <gen> "<cores>"` | Self-play training data, one process per core, from `REF`; `scripts/datagen.sh stop` stops it |
-| `scripts/idea-queue.sh <queue-file>` | `run-idea.sh` for each `<branch> [base-ref]` line in turn, rebased onto the base in its own worktree, and `nnue-sprt.sh` for each `nnue <name> <new> <base>` line; re-reads the file between tests; summaries in `engines/queue.log` |
+| `scripts/idea-queue.sh <queue-file>` | `run-idea.sh` for each `<branch> [base-ref]` line in turn, rebased onto the base in its own worktree, and `nnue-sprt.sh` for each `nnue <name> <new> <base> [ref]` line (binary built from ref, default `origin/main`; refused networks are skipped); re-reads the file between tests; summaries with the count of time losses and crashes in `engines/queue.log` |
 | `scripts/gauntlet.sh` | Rate `HEAD` against engines with known CCRL ratings |
 | `scripts/ccrl-gauntlet.sh` | The same under CCRL Blitz-style conditions: 2'+1" scaled by a Stockfish 10 bench, Hash 128, the pool in `~/gauntlet/ccrl/pool` |
 

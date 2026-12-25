@@ -8,9 +8,11 @@
 # true +5 idea scores below 0 about a third of the time). FULL=1 runs it anyway. CPUS, CONCURRENCY and the other sprt.sh
 # settings apply to both runs. SPRT_ROUNDS caps the full SPRT at that many game pairs, after which it
 # stops undecided (ROUNDS would also resize the pre-screen). To test several ideas at once, give each
-# its own worktree.
+# its own worktree. After each of the two matches "problems: N of G games" counts the games lost on time or by a crash,
+# a stall or an illegal move (see problems.sh); it is a report and changes neither the verdict nor the exit code.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. scripts/problems.sh
 name=${1:?usage: scripts/run-idea.sh <name> [base-ref]}
 base=${2:-HEAD}
 pin() { if [ -n "${CPUS:-}" ]; then taskset -c "$CPUS" "$@"; else "$@"; fi; }
@@ -31,6 +33,8 @@ rm -f "engines/$name-pre.log" "engines/$name-sprt.log"
 scripts/prescreen.sh "$base" > "engines/$name-pre.log" 2>&1
 pre_rc=$?
 echo "pre-screen:"; grep -E 'Elo:|Games:|LLR:|H0 was|H1 was' "engines/$name-pre.log" | tail -4
+problems "engines/$name-pre.log"
+grep '^NOTE:' "engines/$name-pre.log" # sprt.sh's, on equal benches
 if [ "$pre_rc" -ne 0 ] || ! grep -q "Finished match" "engines/$name-pre.log"; then
     echo "PRE-SCREEN DID NOT RUN (exit $pre_rc):"; tail -3 "engines/$name-pre.log"; exit 2
 fi
@@ -42,7 +46,7 @@ fi
 ROUNDS="${SPRT_ROUNDS:-${ROUNDS:-100000}}" scripts/sprt.sh "$base" > "engines/$name-sprt.log" 2>&1
 sprt_rc=$?
 echo "sprt:"; grep -E 'Elo:|Games:|LLR:|H0 was|H1 was' "engines/$name-sprt.log" | tail -4
+problems "engines/$name-sprt.log"
 if [ "$sprt_rc" -ne 0 ] || ! grep -q "Finished match" "engines/$name-sprt.log"; then
     echo "SPRT DID NOT RUN (exit $sprt_rc):"; tail -3 "engines/$name-sprt.log"; exit 2
 fi
-echo "problems: $(cat "engines/$name-pre.log" "engines/$name-sprt.log" | grep -ciE 'loses on time|illegal|crash|disconnect')"
