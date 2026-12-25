@@ -159,6 +159,8 @@ PARAM(CorrNonPawn, 44, 0, 128) // the same, for each side's table
 PARAM(CorrGain, 346, 64, 512) // 1024ths of the eval's error per ply of depth that the tables learn
 PARAM(EvalKeep, 1, 0, 1) // 1: a node that reverse futility ends stores its evaluation, as quiescence does, so that a second visit needs no network run
 PARAM(TtKeep, 5, 0, 16) // plies deeper at which a table entry survives a new result for its position; 0 is off
+PARAM(DrawLeaf, 1, 0, 1) // 1: a repetition or the fiftieth move at the horizon scores 0, not the eval
+PARAM(FiftyCut, 90, 0, 100) // no table cutoffs from this many half-moves without progress on; 0: always allowed
 constexpr int ProbCutMargin = 280; // raw eval units above beta
 PARAM(ProbCutDepth, 6, 5, 12) // the least depth with ProbCut
 PARAM(ProbCutSee, 42, 0, 100) // SEE hundredths asked per raw unit between the static eval and the ProbCut bound
@@ -671,7 +673,7 @@ struct Searcher {
         const Bound ttBound = tte ? Bound(tte->bound) : BOUND_NONE;
         const bool ttPv = tte && tte->pv;
         int raw = tte ? tte->eval() : NO_EVAL;
-        if (beta - alpha == 1
+        if (beta - alpha == 1 && (!FiftyCut || pos.rule50() < FiftyCut)
             && (ttBound == BOUND_EXACT || (ttBound == BOUND_LOWER && ttScore >= beta) || (ttBound == BOUND_UPPER && ttScore <= alpha)))
             return ttScore;
 
@@ -727,8 +729,14 @@ struct Searcher {
         bool inCheck = pos.in_check();
         if (inCheck && depth <= 0) // extend a check only at the horizon, where quiescence would stand pat in it
             depth = 1;
-        if (depth <= 0)
+        if (depth <= 0) {
+            if (DrawLeaf && pos.is_draw(ply)) { // a node in check has depth 1 by now, so this hides no mate
+                ++nodes;
+                check_limits();
+                return 0;
+            }
             return qsearch(alpha, beta, ply);
+        }
 
         ++nodes;
         check_limits();
@@ -774,7 +782,9 @@ struct Searcher {
         if (!excludedMove) // a singular search keeps its node's own flag
             formerPv[ply] = pvNode || (tte && tte->pv);
         const bool ttPv = formerPv[ply];
-        if (tte && !pvNode && ttDepth >= depth) {
+        // The table's key leaves out the fifty-move clock, so near the limit a stored score may be a win
+        // that the clock no longer allows.
+        if (tte && !pvNode && ttDepth >= depth && (!FiftyCut || pos.rule50() < FiftyCut)) {
             if (ttBound == BOUND_EXACT
                 || (ttBound == BOUND_LOWER && ttScore >= beta)
                 || (ttBound == BOUND_UPPER && ttScore <= alpha)) {

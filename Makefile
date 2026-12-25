@@ -70,6 +70,7 @@ test: $(EXE) $(EXE)-rfp-tests $(EXE)-nnue-generation-tests
 	./$(EXE)-nnue-generation-tests
 ifneq ($(EVALFILE),)
 	bash tests/evalfile.sh ./$(EXE) $(abspath $(EVALFILE))
+	bash tests/draw.sh ./$(EXE)
 endif
 
 # Search boundaries for the shallow reverse futility trial.
