@@ -38,6 +38,7 @@ public:
     Square ep_square() const { return states.back().ep; }
     int castling_rights() const { return states.back().castling; }
     int rule50() const { return states.back().rule50; }
+    int game_ply() const { return 2 * (fullmove - 1) + (stm == BLACK); }
     uint64_t key() const { return states.back().key; }
     Piece captured_piece() const { return states.back().captured; }
 

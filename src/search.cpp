@@ -16,6 +16,7 @@
 
 #include "eval.h"
 #include "movegen.h"
+#include "reach.h"
 #include "tt.h"
 #include "uci.h"
 
@@ -113,7 +114,7 @@ PARAM(NmpEvalMax, 3, 0, 6)
 PARAM(NmpNear, 60, 0, 400) // a null search failing by less than this costs the node a ply
 PARAM(IirDepth, 5, 2, 8) // the least depth that loses a ply without a TT move
 PARAM(LmpBase, 8, 2, 16) // quiet moves tried at any depth before late move pruning
-PARAM(LmpMul, 192, 32, 768) // and 256ths of depth squared more
+PARAM(LmpMul, 115, 32, 768) // and 256ths of depth squared more
 PARAM(LmpNotImp, 384, 128, 1024) // 1024ths of that number when the eval is not improving
 PARAM(LmpDepth, 9, 3, 12) // the deepest node with late move pruning
 PARAM(FutBase, 170, -200, 600) // futility margin, in raw eval units
@@ -161,6 +162,21 @@ PARAM(EvalKeep, 1, 0, 1) // 1: a node that reverse futility ends stores its eval
 PARAM(TtKeep, 5, 0, 16) // plies deeper at which a table entry survives a new result for its position; 0 is off
 PARAM(DrawLeaf, 1, 0, 1) // 1: a repetition or the fiftieth move at the horizon scores 0, not the eval
 PARAM(FiftyCut, 90, 0, 100) // no table cutoffs from this many half-moves without progress on; 0: always allowed
+// The clock without moves to go. Shares and factors are in 1/1024.
+PARAM(TmMoves, 21, 8, 80) // a move's plan is this part of the clock ...
+PARAM(TmInc, 968, 0, 1536) // ... and this share of the increment
+PARAM(TmHard, 4096, 1024, 10240) // the hard limit over the plan
+PARAM(TmPhase, -200, -1024, 1024) // a longer plan with many pieces, a shorter one with few: by this at 32 and at 0
+PARAM(TmPly, -200, -1024, 1024) // a longer plan early in the game, a shorter one late: by this at ply 0 and from ply 160 on
+PARAM(TmLead, 512, -1024, 1024) // a longer plan with more time left than the opponent, by this when it has none
+// The factors on any plan: by how many iterations the best move has held, and by the share s of the nodes it took.
+PARAM(TmStab0, 3072, 512, 5120)
+PARAM(TmStab1, 1309, 512, 2560)
+PARAM(TmStab2, 922, 256, 2048)
+PARAM(TmStab3, 759, 256, 2048)
+PARAM(TmStab4, 672, 256, 2048)
+PARAM(TmShareAt, 1347, 1025, 3072) // (TmShareAt - s) * TmShareMul
+PARAM(TmShareMul, 1664, 0, 4096)
 constexpr int ProbCutMargin = 280; // raw eval units above beta
 PARAM(ProbCutDepth, 6, 5, 12) // the least depth with ProbCut
 PARAM(ProbCutSee, 42, 0, 100) // SEE hundredths asked per raw unit between the static eval and the ProbCut bound
@@ -307,13 +323,23 @@ struct Searcher {
             softLimit = hardLimit = std::max<int64_t>(1, limits.movetime - overhead);
         } else if (limits.time[us]) {
             int64_t available = std::max<int64_t>(1, limits.time[us] - overhead);
-            int movesToGo = limits.movestogo ? limits.movestogo : 25;
-            // At least 1 ms each: 0 means "no limit", which with a nearly empty clock and no
+            // Limits are at least 1 ms: 0 means "no limit", which with a nearly empty clock and no
             // increment would search until told to stop.
-            baseSoft = softLimit = std::max<int64_t>(1, std::min(available, available / movesToGo + limits.inc[us] * 3 / 4));
-            hardLimit = std::min(available, softLimit * 3);
-            if (limits.movestogo > 1) // the moves still to come before the next time control need time too
-                hardLimit = std::min(hardLimit, std::max(softLimit, available / 2));
+            if (limits.movestogo) {
+                baseSoft = softLimit = std::max<int64_t>(1, std::min(available, available / limits.movestogo + limits.inc[us] * 3 / 4));
+                hardLimit = std::min(available, softLimit * 3);
+                if (limits.movestogo > 1) // the moves still to come before the next time control need time too
+                    hardLimit = std::min(hardLimit, std::max(softLimit, available / 2));
+            } else {
+                int64_t plan = available / TmMoves + limits.inc[us] * TmInc / 1024;
+                plan += plan * (TmPhase * (popcount(pos.pieces()) - 16) / 16 + TmPly * (80 - std::min(pos.game_ply(), 160)) / 80) / 1024;
+                if (const int64_t other = limits.time[~us]; other > 0)
+                    plan += plan * TmLead / 1024 * ((limits.time[us] - other) * 1024 / (limits.time[us] + other)) / 1024;
+                // A quarter of the clock always stays, so a pause of the machine at the hard limit does not lose the game.
+                const int64_t most = std::max<int64_t>(1, available * 3 / 4);
+                baseSoft = softLimit = std::clamp<int64_t>(plan, 1, most);
+                hardLimit = std::min(most, softLimit * TmHard / 1024);
+            }
         }
     }
 
@@ -386,35 +412,127 @@ struct Searcher {
         return (cs.blockers & square_bb(from)) && !(Lines.line[cs.king][from] & square_bb(to));
     }
 
-    // Assigns each move an ordering score, best first.
-    void score_moves(MoveList& list, int* scores, Move ttMove, int ply) {
+    // The bands of the ordering scores. Quiet moves lie within +/-QuietBand; gpu/datagen.cu needs all within +/-2^21.
+    static constexpr int TtScore = 2'000'000, CaptureScore = 1'500'000, PromotionScore = 1'400'000, KillerScore = 1'300'000;
+    static constexpr int QuietBand = 1'000'000, Unscored = -QuietBand - 1;
+
+    // What orders the quiet moves of a node beside their histories (see score_quiets). The sets by piece type hold the
+    // squares from which our piece of that type would do what the name says.
+    struct QuietNode {
+        Bitboard safe[6];   // stand where nothing attacks it, or nothing worth less does and we support it
+        Bitboard heavy[6];  // attack an enemy piece worth more
+        Bitboard loose[6];  // guard one of our attacked pieces that nothing guards
+        Bitboard weak[6];   // attack an enemy piece that nothing guards
+        Bitboard chased;    // our pieces attacked by one worth less
+        Bitboard guards;    // our pawns and knights that guard an attacked piece: any move of theirs gives that up
+        // Our pieces that stand in their own line to such a square, or are the loose piece: asked move by move.
+        Bitboard apart, heavier[6], loosePieces, weakPieces, watched;
+    };
+
+    void fill(QuietNode& q) const {
+        const Color us = pos.side_to_move(), them = ~us;
+        const Bitboard occ = pos.pieces(), pawns = pos.pieces(us, PAWN), knights = pos.pieces(us, KNIGHT), king = pos.pieces(us, KING);
+        const Bitboard theirQueens = pos.pieces(them, QUEEN), theirRooks = pos.pieces(them, ROOK), theirKnights = pos.pieces(them, KNIGHT),
+                       theirBishops = pos.pieces(them, BISHOP);
+
+        // The enemy's attacks, from the cheapest attacker up.
+        const SliderReach rb(theirRooks, theirBishops, occ);
+        const Bitboard byPawn = pawn_reach(pos.pieces(them, PAWN), them), byMinor = byPawn | knight_reach(theirKnights) | rb.bishop, byRook = byMinor | rb.rook;
+        Bitboard attacked = byRook | KingAttacks[pos.king_square(them)];
+        if (theirQueens) {
+            const SliderReach queen(theirQueens, theirQueens, occ);
+            attacked |= queen.rook | queen.bishop;
+        }
+
+        // Ours: the squares we attack, and those we attack twice.
+        const Bitboard queens = pos.pieces(us, QUEEN), rooks = pos.pieces(us, ROOK), bishops = pos.pieces(us, BISHOP);
+        const SliderReach mine(rooks | queens, bishops | queens, occ);
+        Bitboard once = mine.rook | mine.bishop, twice = mine.twice;
+        auto add = [&](Bitboard a) {
+            twice |= once & a;
+            once |= a;
+        };
+        add(pawn_reach_west(pawns, us));
+        add(pawn_reach_east(pawns, us));
+        for (Bitboard b = knights; b;)
+            add(KnightAttacks[pop_lsb(b)]);
+        add(KingAttacks[pos.king_square(us)]);
+
+        const Bitboard free = ~attacked, minorSafe = free | (~byPawn & twice);
+        q.safe[PAWN] = free | once;
+        q.safe[KNIGHT] = q.safe[BISHOP] = minorSafe;
+        q.safe[ROOK] = free | (~byMinor & twice);
+        q.safe[QUEEN] = free | (~byRook & twice);
+        q.safe[KING] = free | twice;
+        q.chased = ((knights | bishops) & byPawn) | (rooks & byMinor) | (queens & byRook);
+
+        const Bitboard major = theirRooks | theirQueens, piece = major | theirKnights | theirBishops;
+        const SliderReach heavy(theirQueens, major, occ);
+        q.heavier[PAWN] = piece;
+        q.heavier[KNIGHT] = q.heavier[BISHOP] = major;
+        q.heavier[ROOK] = theirQueens;
+        q.heavier[QUEEN] = q.heavier[KING] = 0;
+        q.heavy[PAWN] = pawn_reach(piece, them);
+        q.heavy[KNIGHT] = knight_reach(major);
+        q.heavy[BISHOP] = heavy.bishop;
+        q.heavy[ROOK] = heavy.rook;
+        q.heavy[QUEEN] = q.heavy[KING] = 0;
+
+        q.watched = pos.pieces(us) & attacked;
+        q.loosePieces = q.watched & ~once;
+        q.weakPieces = pos.pieces(them) & free & ~pos.pieces(them, KING);
+        auto toward = [&](Bitboard targets, Bitboard* from) {
+            if (!targets) {
+                std::fill_n(from, 6, Bitboard(0));
+                return;
+            }
+            const SliderReach r(targets, targets, occ);
+            from[PAWN] = pawn_reach(targets, them);
+            from[KNIGHT] = knight_reach(targets);
+            from[BISHOP] = r.bishop;
+            from[ROOK] = r.rook;
+            from[QUEEN] = r.bishop | r.rook;
+            from[KING] = king_reach(targets);
+        };
+        toward(q.loosePieces, q.loose);
+        toward(q.weakPieces, q.weak);
+        Bitboard guard[6];
+        toward(q.watched, guard);
+        q.guards = (pawns & guard[PAWN]) | (knights & guard[KNIGHT]);
+        q.apart = (bishops & (guard[BISHOP] | q.weak[BISHOP] | q.heavy[BISHOP])) | (rooks & (guard[ROOK] | q.weak[ROOK] | q.heavy[ROOK]))
+                | (queens & (guard[QUEEN] | q.weak[QUEEN])) | (king & (guard[KING] | q.weak[KING])) | (q.loosePieces & ~pawns);
+    }
+
+    // Assigns each move an ordering score, best first. With `later` the quiet moves stay Unscored: half of the nodes are
+    // cut off before the first of them is due (score_quiets).
+    void score_moves(MoveList& list, int* scores, Move ttMove, int ply, bool later = false) {
         for (int i = 0; i < list.size; ++i) {
             Move m = list.moves[i];
             if (m == ttMove)
-                scores[i] = 1'000'000;
+                scores[i] = TtScore;
             else if (move_type(m) == EN_PASSANT)
-                scores[i] = 100'000 + PieceValue[PAWN] * 10 - PAWN;
+                scores[i] = CaptureScore + PieceValue[PAWN] * 10 - PAWN;
             else if (pos.piece_on(to_sq(m)) != NO_PIECE) {
-                // In the main search, captures that lose material by SEE go
-                // after the quiet moves. Quiet scores are history plus two
-                // continuation entries, each within +/-16,384, so above -49,152.
+                // In the main search, captures that lose material by SEE go after the quiet moves.
                 int mvvLva = PieceValue[type_of(pos.piece_on(to_sq(m)))] * 10 - type_of(pos.piece_on(from_sq(m)));
                 // With CaptSplit a good record lowers the SEE a capture needs, a bad one raises it.
                 int threshold = CaptSplit && ply >= 0 && move_type(m) == NORMAL ? -capt_entry(m) / 32 : 0;
-                scores[i] = (ply >= 0 && !see_ge(m, threshold) ? -100'000 : 100'000) + mvvLva;
+                scores[i] = (ply >= 0 && !see_ge(m, threshold) ? -CaptureScore : CaptureScore) + mvvLva;
             }
             else if (move_type(m) == PROMOTION && promotion_type(m) == QUEEN)
-                scores[i] = 90'000;
+                scores[i] = PromotionScore;
+            else if (later)
+                scores[i] = Unscored;
             else if (ply >= 0 && m == killers[ply][0])
-                scores[i] = 80'000;
+                scores[i] = KillerScore;
             else if (ply >= 0 && m == killers[ply][1])
-                scores[i] = 70'000;
+                scores[i] = KillerScore - 100'000;
             else if (ply >= 0)
                 scores[i] = quiet_history(ply, pos.side_to_move(), m, pos.piece_on(from_sq(m)));
             else
                 scores[i] = 0;
         }
-        for (int i = list.size; i < list.size + ScorePad; ++i) // pick_move reads eight at a time
+        for (int i = list.size; i < list.size + ScorePad; ++i) // best_move reads eight at a time
             scores[i] = INT_MIN;
     }
 
@@ -445,6 +563,61 @@ struct Searcher {
         return h;
     }
 
+    // Scores the quiet moves that score_moves left for later, from index i on: the log-odds that the move refutes this
+    // node, one unit of them being 13,653, the scale on which the move's own history entry has weight one. Fitted
+    // (listwise, on 16,000 nodes in which every quiet move was searched alone) to put a refuting move first.
+    void score_quiets(const MoveList& list, int* scores, int i, int ply, CheckSquares& checks) {
+        constexpr int Safe = 27580, Heavy[6] = {18022, 16110, 25941, 21299, 0, 0}, SafeCheck = 33450, Check = 20206, Chased = 39594,
+                      Loose = 13790, Leaves = 6417, Weak = 9148, Killer[2] = {9011, 6007};
+        QuietNode q;
+        fill(q);
+        const Color us = pos.side_to_move();
+        const int16_t *last = cont_entry(ply, 1, Piece(0), 0), *before = cont_entry(ply, 2, Piece(0), 0);
+        for (; i < list.size; ++i) {
+            if (scores[i] != Unscored)
+                continue;
+            const Move m = list.moves[i];
+            const Square from = from_sq(m), to = to_sq(m);
+            const Piece pc = pos.piece_on(from);
+            const PieceType pt = type_of(pc);
+            const Bitboard at = square_bb(to), left = square_bb(from);
+            if (move_type(m) == PROMOTION) {
+                scores[i] = quiet_history(ply, us, m, pc);
+                continue;
+            }
+            bool heavy = q.heavy[pt] & at, loose = q.loose[pt] & at, weak = q.weak[pt] & at, leaves = q.guards & left;
+            if (q.apart & left) {
+                const Bitboard now = attacks_bb(pt, from, pos.pieces()), then = attacks_bb(pt, to, pos.pieces() ^ left);
+                heavy = then & q.heavier[pt];
+                loose = then & q.loosePieces & ~left;
+                weak = then & q.weakPieces & ~now;
+                leaves = now & q.watched & ~then;
+            }
+            const bool safe = q.safe[pt] & at;
+            int s = 0;
+            if (safe)
+                s += Safe + (heavy ? Heavy[pt] : 0);
+            if (quiet_gives_check(m, checks))
+                s += safe ? SafeCheck : Check;
+            s += (q.chased & left ? Chased : 0) + (loose ? Loose : 0) + (weak ? Weak : 0) - (leaves ? Leaves : 0);
+            s += m == killers[ply][0] ? Killer[0] : m == killers[ply][1] ? Killer[1] : 0;
+            const int own = history_entry(ply, us, m), c1 = last ? last[pc * 64 + to] : 0, c2 = before ? before[pc * 64 + to] : 0;
+            scores[i] = s + own + c1 * 2432 / 1024 + c2 * 1391 / 1024;
+        }
+    }
+
+    // The next move of the main search. The quiet moves get their scores when the first of them is due.
+    Move pick_move(MoveList& list, int* scores, int i, int ply, CheckSquares& checks) {
+        int best = best_move(list, scores, i);
+        if (scores[best] == Unscored) {
+            score_quiets(list, scores, i, ply, checks);
+            best = best_move(list, scores, i);
+        }
+        std::swap(list.moves[i], list.moves[best]);
+        std::swap(scores[i], scores[best]);
+        return list.moves[i];
+    }
+
     // Notes every square the enemy attacks at this ply.
     void find_threats(int ply) {
         const Color them = ~pos.side_to_move();
@@ -457,9 +630,7 @@ struct Searcher {
         threats[ply] = all;
     }
 
-    // Moves an entry toward +/-MaxHistory so the history and both continuation
-    // entries together stay in the quiet band of the move ordering (below
-    // killers at 70,000, and above losing captures).
+    // Moves an entry toward +/-MaxHistory, so the ordering scores made of the entries stay within QuietBand.
     static void gravity(int& h, int bonus) {
         constexpr int MaxHistory = 16384;
         h += bonus - h * std::abs(bonus) / MaxHistory;
@@ -602,10 +773,10 @@ struct Searcher {
         return result;
     }
 
-    // Selection sort step: brings the best remaining move to index i, the first of the highest scores
-    // from i on. With AVX2: their maximum eight at a time, then the first index holding it (the
-    // INT_MIN padding past the list never wins: every real score is far above it).
-    static Move pick_move(MoveList& list, int* scores, int i) {
+    // The index of the best remaining move, the first of the highest scores from i on. With AVX2:
+    // their maximum eight at a time, then the first index holding it (the INT_MIN padding past the
+    // list never wins: every real score is far above it).
+    static int best_move(const MoveList& list, const int* scores, int i) {
         int best = i;
 #if defined(__AVX2__)
         __m256i top = _mm256_set1_epi32(INT_MIN);
@@ -627,6 +798,12 @@ struct Searcher {
             if (scores[j] > scores[best])
                 best = j;
 #endif
+        return best;
+    }
+
+    // Selection sort step: brings the best remaining move to index i.
+    static Move pick_move(MoveList& list, int* scores, int i) {
+        const int best = best_move(list, scores, i);
         std::swap(list.moves[i], list.moves[best]);
         std::swap(scores[i], scores[best]);
         return list.moves[i];
@@ -656,7 +833,7 @@ struct Searcher {
             scores[first + k] = keepScores[k];
         }
         list.size = first + n;
-        for (int j = list.size; j < list.size + ScorePad; ++j) // pick_move reads eight at a time
+        for (int j = list.size; j < list.size + ScorePad; ++j) // best_move reads eight at a time
             scores[j] = INT_MIN;
     }
 
@@ -926,7 +1103,9 @@ struct Searcher {
         generate(pos, list, ALL_MOVES);
         int scores[256 + ScorePad];
         find_threats(ply);
-        score_moves(list, scores, ttMove, ply);
+        const bool fitted = !inCheck;
+        CheckSquares checkSquares;
+        score_moves(list, scores, ttMove, ply, fitted);
         cutoffs[ply + 2] = 0;
 
         int originalAlpha = alpha;
@@ -937,7 +1116,6 @@ struct Searcher {
         int quietCount = 0;
         Move capturesTried[256]; // normal captures only
         int captureCount = 0;
-        CheckSquares checkSquares;
         // Off the PV alpha stays the same until a cutoff, quietCount, legalMoves and best never fall, and
         // neither rule looks at the move's own history, so once late move or futility pruning skips a quiet
         // move it would skip every later one that does not give check: drop those together, once a node and
@@ -945,7 +1123,7 @@ struct Searcher {
         int trimBefore = list.size - 8;
 
         for (int i = 0; i < list.size; ++i) {
-            Move m = pick_move(list, scores, i);
+            Move m = fitted ? pick_move(list, scores, i, ply, checkSquares) : pick_move(list, scores, i);
             if (m == excludedMove)
                 continue;
             bool quiet = is_quiet(m);
@@ -1285,7 +1463,7 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
     int maxDepth = std::min(limits.depth, MAX_PLY - 1);
 
     // Soft-limit scale by how many iterations in a row the best move has held (after Stash).
-    constexpr double StabilityScale[5] = {2.50, 1.20, 0.90, 0.80, 0.75};
+    const int StabilityScale[5] = {TmStab0, TmStab1, TmStab2, TmStab3, TmStab4};
     int stability = 0;
     Move prevBest = MOVE_NONE;
 
@@ -1335,14 +1513,14 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
         if (s.baseSoft) {
             stability = result.best == prevBest ? std::min(stability + 1, 4) : 0;
             prevBest = result.best;
-            double scale = StabilityScale[stability];
+            double scale = StabilityScale[stability] / 1024.0;
             if (depth > 1) // a 100 cp drop doubles the time, a 100 cp rise halves it
                 scale *= std::exp2(std::clamp(prevScore - score, -100, 100) / 100.0);
             // Node-based (after Alexandria and Ethereal): the share of this search's nodes spent under
             // the best move. A clear choice takes most of them and stops sooner, a close one takes
             // longer. 1.0 at a share of 0.7, so the average time stays about the same.
             if (depth > 7 && s.nodes && result.best != MOVE_NONE)
-                scale *= (1.5 - double(s.rootNodes[from_sq(result.best)][to_sq(result.best)]) / double(s.nodes)) * 1.25;
+                scale *= std::max(0.0, TmShareAt / 1024.0 - double(s.rootNodes[from_sq(result.best)][to_sq(result.best)]) / double(s.nodes)) * TmShareMul / 1024.0;
             s.softLimit = std::max<int64_t>(1, std::min(s.hardLimit, int64_t(double(s.baseSoft) * scale)));
         }
 
