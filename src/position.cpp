@@ -135,6 +135,7 @@ bool Position::set(const std::string& fen) {
         return false;
     is >> rule50 >> fullmove;
 
+    threatsDue = false; // the board they were to be listed from goes now, even if the FEN turns out bad
     byType[0] = byType[1] = byType[2] = byType[3] = byType[4] = byType[5] = 0;
     byColor[WHITE] = byColor[BLACK] = 0;
     for (Piece& p : board)
@@ -203,11 +204,24 @@ bool Position::set(const std::string& fen) {
 const int16_t* Position::accumulator() const {
     if (!accGeneration || accGeneration != NNUE::generation())
         return nullptr;
+    resolve_threats();
     return accStack.data() + accTop - 2 * size_t(accHidden);
 }
 
-// Pushes the next ply's accumulator: the current one with the move's piece changes applied. Does
-// nothing without accumulators (no network, or one loaded after set(): evaluate refreshes then).
+// Completes the top accumulator. One that is never read and has no child never gets its threats listed.
+// The listing needs the board the move led to: call this before any piece moves.
+void Position::resolve_threats() const {
+    if (!threatsDue || accGeneration != NNUE::generation())
+        return;
+    const size_t n = 2 * size_t(accHidden);
+    int16_t* acc = accStack.data() + accTop - n;
+    NNUE::apply_threats(acc - n, acc, threatDelta, *this);
+    threatsDue = false;
+}
+
+// Pushes the next ply's accumulator: the current one with the move's piece changes applied, its
+// threats left to resolve_threats. Does nothing without accumulators (no network, or one loaded after
+// set(): evaluate refreshes then).
 // With apply false (a move do_move rejects) it only reserves the slot, which undo_move pops: the
 // caller undoes such a move before anything reads its accumulator.
 void Position::push_accumulator(const NNUE::Delta& delta, bool apply) {
@@ -218,6 +232,7 @@ void Position::push_accumulator(const NNUE::Delta& delta, bool apply) {
         // frame, including ancestors that later moves can undo back to.
         accGeneration = 0;
         accTop = 0;
+        threatsDue = false;
         return;
     }
     size_t n = 2 * size_t(accHidden);
@@ -225,8 +240,13 @@ void Position::push_accumulator(const NNUE::Delta& delta, bool apply) {
         accStack.resize(2 * accStack.size()); // deeper than ever before; rare
     int16_t* acc = accStack.data() + accTop;
     accTop += n;
-    if (apply)
+    if (apply) {
         NNUE::apply(acc - n, acc, delta, *this);
+        threatDelta = delta;
+        threatsDue = true;
+        if (!lateThreats)
+            resolve_threats();
+    }
 }
 
 std::string Position::fen() const {
@@ -304,6 +324,7 @@ bool Position::can_take_en_passant(Color us, Square ep) const {
 }
 
 bool Position::do_move(Move m) {
+    resolve_threats();
     StateInfo prev = states.back();
     states.push_back(prev);
     StateInfo& st = states.back();
@@ -420,6 +441,7 @@ void Position::undo_move(Move m) {
 
     if (accGeneration)
         accTop -= 2 * size_t(accHidden);
+    threatsDue = false; // the parent was completed before this move was made
     states.pop_back();
 }
 

@@ -78,8 +78,10 @@ struct Delta {
 };
 
 void refresh(const Position& pos, int16_t* acc);
-// acc = prev updated for the move d that led to pos.
+// The board's part of acc = prev's updated for the move d that led to pos.
 void apply(const int16_t* prev, int16_t* acc, const Delta& d, const Position& pos);
+// The threats' part, which may wait until something reads acc. prev must be complete and pos still the position d led to.
+void apply_threats(const int16_t* prev, int16_t* acc, const Delta& d, const Position& pos);
 
 // Centipawns from the side to move's point of view.
 int evaluate(const Position& pos);

@@ -845,6 +845,7 @@ struct Searcher {
             return 0;
 
         const TTEntry* tte = TT.probe(pos.key()); // any entry is deep enough here
+        const bool lateThreats = tte != nullptr;
         const Move ttMove = tte ? tte->move : MOVE_NONE;
         const int ttScore = tte ? score_from_tt(tte->score, ply) : 0;
         const Bound ttBound = tte ? Bound(tte->bound) : BOUND_NONE;
@@ -876,6 +877,7 @@ struct Searcher {
             Move m = pick_move(list, scores, i);
             if (!see_ge(m, 0)) // losing captures cannot raise the stand-pat score
                 continue;
+            pos.lateThreats = lateThreats; // before each move: the child sets its own
             if (!pos.do_move(m)) {
                 pos.undo_move(m);
                 continue;
@@ -952,6 +954,7 @@ struct Searcher {
         // A singular search (one move excluded) neither reads nor writes this node's TT entry.
         Move excludedMove = excluded[ply];
         const TTEntry* tte = excludedMove ? nullptr : TT.probe(pos.key());
+        const bool lateThreats = excludedMove || tte != nullptr; // a singular search has no tte, but its node had an entry
         Move ttMove = tte ? tte->move : MOVE_NONE;
         int ttScore = tte ? score_from_tt(tte->score, ply) : 0;
         int ttDepth = tte ? tte->depth : -1;
@@ -1078,6 +1081,7 @@ struct Searcher {
                 if (!see_ge(m, seeThreshold))
                     continue;
                 Piece moved = pos.piece_on(from_sq(m));
+                pos.lateThreats = lateThreats;
                 if (!pos.do_move(m)) {
                     pos.undo_move(m);
                     continue;
@@ -1191,6 +1195,7 @@ struct Searcher {
             }
 
             Piece moved = pos.piece_on(from_sq(m));
+            pos.lateThreats = lateThreats; // before each move: the child sets its own
             if (!pos.do_move(m)) {
                 pos.undo_move(m);
                 continue;
