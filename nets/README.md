@@ -20,6 +20,8 @@ SHA-256 `fdcaa441902acba22319594530a4b953ef0ece040f6706bdb5ae57988907d50b` (CSNR
   `7104`, `gpu1-7001`, `7004`, `7005`). The wide stage used 8,145,235,445 training positions in place of 7,337,591,923, and the later
   stages 5,397,953,154 in place of 4,590,309,632.
 - The first layer's piece weights have a decoupled weight decay of 0.01 in the wide stage (`--ft-decay 0.01`).
+  That option is not in `main`'s trainer yet: net49 was trained with `nnue/fast_streaming/train.py` of commit `e12f92a8`, branch
+  `claude/net49-trainer-1225`.
 
 **Recipe.** Net47's otherwise: seed 45, 24 epochs at 0.0014, then 3 on game results only at 0.0002, then one at 0.00001. The file is the raw
 export of the last epoch (`.e01`). About 6.2 hours on an RTX 5080.
