@@ -24,6 +24,8 @@ digit.
 
 Loss: mean squared error between sigmoid(output) and a blend of sigmoid(score / SCALE) and the game
 result, both from the side to move: target = lambda * score + (1 - lambda) * result. With
+--output-curve, the main head's sigmoid(output) becomes a curve that is flat around a draw, fitted for each
+output bucket (tables in nnue/curves; only for a stage on game results alone). With
 --aux-weight, a second head (training only, not exported) also learns the win probability
 --future-plies later in the game. With --policy-weight, a third training-only head learns the
 from and to squares of the move played (cross-entropy), where the next recorded position shows it.
@@ -38,6 +40,7 @@ import argparse
 import functools
 import glob
 import hashlib
+import json
 import os
 import math
 import random
@@ -1258,12 +1261,14 @@ def fast_nnue_module():
         *e = a;
     }
 
+    __device__ __forceinline__ float4 scale4(float4 a, float s) { return make_float4(a.x * s, a.y * s, a.z * s, a.w * s); }
+
     // One pass over a weight table instead of six (gradient zeroing and summing, Adam, clip, EMA, half conversion).
     __global__ void update_factorized(
         float4* __restrict__ base, float4* __restrict__ base_m, float4* __restrict__ base_v, float4* base_ema,
         float4* __restrict__ res, float4* __restrict__ res_m, float4* __restrict__ res_v, float4* res_ema,
         float4* __restrict__ grad, uint2* __restrict__ half,
-        int K, int n4, float step_size, float beta1, float beta2, float root_bias2, float eps, float lim, float ema
+        int K, int n4, float shrink, float step_size, float beta1, float beta2, float root_bias2, float eps, float lim, float ema
     ) {
         const Adam c = {step_size, beta1, beta2, root_bias2, eps, lim, ema};
         int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1274,13 +1279,13 @@ def fast_nnue_module():
             grad[(size_t)k * n4 + i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             sum.x += g[k].x; sum.y += g[k].y; sum.z += g[k].z; sum.w += g[k].w;
         }
-        float4 b = adam4(base[i], sum, base_m + i, base_v + i, c);
+        float4 b = adam4(scale4(base[i], shrink), sum, base_m + i, base_v + i, c);
         b.x = clampf(b.x, lim); b.y = clampf(b.y, lim); b.z = clampf(b.z, lim); b.w = clampf(b.w, lim);
         base[i] = b;
         if (base_ema) ema4(base_ema + i, b, c);
         for (int k = 0; k < K; ++k) {
             size_t j = (size_t)k * n4 + i;
-            float4 r = adam4(res[j], g[k], res_m + j, res_v + j, c);
+            float4 r = adam4(scale4(res[j], shrink), g[k], res_m + j, res_v + j, c);
             r.x = clampf(r.x + b.x, lim) - b.x; r.y = clampf(r.y + b.y, lim) - b.y;
             r.z = clampf(r.z + b.z, lim) - b.z; r.w = clampf(r.w + b.w, lim) - b.w;
             res[j] = r;
@@ -1341,6 +1346,63 @@ def ptr(t):
     return np.uint64(t.data_ptr())
 
 
+# head_losses with --output-curve: the main head's points are 0.5 * (sigmoid(a * x - c) + sigmoid(a * x + c)) of its output x, where
+# a = SCALE / S and c = o / S are its output bucket's pair in `curve`. The other heads keep sigmoid(x). A module of its own, so that a
+# run without the option compiles exactly what it did before.
+CURVE_CODE = r"""
+    extern "C" __global__ void head_losses_curve(
+        float* __restrict__ part, const float* __restrict__ bias, const long long* __restrict__ bucket,
+        const float* target0, const float* target1, const float* target2, float weight0, float weight1, float weight2,
+        float* __restrict__ dy, float* __restrict__ grad_bias, double* __restrict__ sums, int n, int heads,
+        const float* __restrict__ curve
+    ) {
+        __shared__ float s_bias[MAXHEADS * OUTB], s_sum[MAXHEADS];
+        const int tid = threadIdx.x, i = blockIdx.x * blockDim.x + tid;
+        const float* target[MAXHEADS] = {target0, target1, target2};
+        const float weight[MAXHEADS] = {weight0, weight1, weight2};
+        if (tid < MAXHEADS * OUTB) s_bias[tid] = 0.0f;
+        if (tid < MAXHEADS) s_sum[tid] = 0.0f;
+        __syncthreads();
+        for (int q = 0; q < heads && i < n; ++q) {
+            float* p = part + (size_t)q * 2 * n + i;
+            const int b = (int)bucket[i];
+            const float x = p[0] + p[n] + bias[q * OUTB + b], a = q ? 1.0f : curve[2 * b], c = q ? 0.0f : curve[2 * b + 1];
+            const float lo = 1.0f / (1.0f + expf(-(a * x - c))), hi = 1.0f / (1.0f + expf(-(a * x + c)));
+            const float e = 0.5f * (lo + hi) - target[q][i];
+            const float d = 2.0f * weight[q] / n * e * 0.5f * a * (lo * (1.0f - lo) + hi * (1.0f - hi));
+            p[0] = p[n] = 0.0f;
+            dy[(size_t)q * n + i] = d;
+            atomicAdd(&s_bias[q * OUTB + b], d);
+            atomicAdd(&s_sum[q], e * e);
+        }
+        __syncthreads();
+        if (tid < heads * OUTB) atomicAdd(grad_bias + tid, s_bias[tid]);
+        if (tid < heads) atomicAdd(sums + tid, (double)s_sum[tid]);
+    }
+"""
+
+
+@functools.cache
+def curve_kernel():
+    import cupy
+    return cupy.RawModule(code=f"#define OUTB {OUT_BUCKETS}\n#define MAXHEADS 3\n" + CURVE_CODE).get_function("head_losses_curve")
+
+
+def read_curve(path):
+    """The pairs S, o of the 8 output buckets from --output-curve's file."""
+    with open(path) as f:
+        rows = [[float(x) for x in row] for row in json.load(f)["curve"]]
+    if len(rows) != OUT_BUCKETS or any(len(row) != 2 or not (0 < row[0] < math.inf and 0 <= row[1] < math.inf) for row in rows):
+        raise ValueError(f'"curve" must hold {OUT_BUCKETS} pairs S > 0, o >= 0')
+    return rows
+
+
+def curve_tensor(rows, dev):
+    """SCALE / S and o / S of the 8 output buckets, from their pairs S, o."""
+    assert len(rows) == OUT_BUCKETS and all(s > 0 and o >= 0 for s, o in rows), rows
+    return torch.tensor([[SCALE / s, o / s] for s, o in rows], dtype=torch.float32, device=dev)
+
+
 class ThreatTrainer:
     """Trains a --threat-inputs network by launching its kernels directly: through autograd and torch's optimizer, Python
     took longer to issue a step than a 5080 takes to run it.
@@ -1348,10 +1410,13 @@ class ThreatTrainer:
     Checkpoints keep torch's format: `opt` holds the Adam state, and the parameters other than the two weight tables, with
     their state and EMA, become views of one flat array each (`small`: the heads' weights, their biases, the first layer's
     bias). Gradients live here, zero between steps. So do the half-precision weights the forward pass reads: they are
-    current only while nothing else writes the parameters, so call refresh() after anything that does."""
+    current only while nothing else writes the parameters, so call refresh() after anything that does.
 
-    def __init__(self, net, opt, ema_params, decay, head_weights):
+    `ft_decay` is AdamW's decoupled decay, on the piece weights only (base_ft and bucket_ft)."""
+
+    def __init__(self, net, opt, ema_params, decay, head_weights, ft_decay=0.0):
         self.net, self.opt, self.ema_weight, self.dev = net, opt, 1.0 - decay, net.ft_bias.device
+        self.ft_decay = ft_decay
         heads = [x for x in (net.out, net.aux, net.teach) if x is not None]
         self.head_weights = [w for w, x in zip(head_weights, (net.out, net.aux, net.teach)) if x is not None]
         self.h, self.t = net.ft_bias.shape[0], net.full_threats.shape[1]
@@ -1391,6 +1456,7 @@ class ThreatTrainer:
         self.half, self.threat_half = (torch.empty_like(x, dtype=torch.float16) for x in (self.grad, self.threat_grad))
         self.loss_sums = torch.zeros(3, dtype=torch.float64, device=self.dev)  # of each head, over the positions seen
         self.rows = 0
+        self.curve = None  # curve_tensor() of --output-curve
         self.refresh()
 
     def refresh(self):
@@ -1428,10 +1494,11 @@ class ThreatTrainer:
             ptr(self.pre), ptr(self.part), n, h // 4, t // 4, heads))
         slots = range(3)
         grad_bias = np.uint64(self.small_grad.data_ptr() + 4 * heads * OUT_BUCKETS * h)
-        run["head_losses"](((n // 2 + 255) // 256,), (256,), (
+        loss, extra = (run["head_losses"], ()) if self.curve is None else (curve_kernel(), (ptr(self.curve),))
+        loss(((n // 2 + 255) // 256,), (256,), (
             ptr(self.part), biases, ptr(bucket), *(ptr(targets[q]) if q < heads else np.uint64(0) for q in slots),
             *(np.float32(self.head_weights[q] if q < heads else 0) for q in slots),
-            ptr(self.dy), grad_bias, ptr(self.loss_sums), n // 2, heads))
+            ptr(self.dy), grad_bias, ptr(self.loss_sums), n // 2, heads, *extra))
         return ids, threat_ids, key, order
 
     def backward(self, ids, threat_ids, key, order):
@@ -1457,7 +1524,8 @@ class ThreatTrainer:
         base, residual, threats, small = self.state
         n4 = net.base_ft.numel() // 4
         run["update_factorized"](((n4 + 255) // 256,), (256,), (
-            *base, *residual, ptr(self.grad), ptr(self.half), net.king_buckets, n4, *scalars, np.float32(1.98), ema))
+            *base, *residual, ptr(self.grad), ptr(self.half), net.king_buckets, n4, np.float32(1 - group["lr"] * self.ft_decay),
+            *scalars, np.float32(1.98), ema))
         n4 = net.full_threats.numel() // 4
         run["update_table"](((n4 + 255) // 256,), (256,), (
             *threats, ptr(self.threat_grad), ptr(self.threat_half), n4, n4, *scalars, np.float32(THREAT_CLIP), ema))
@@ -1978,6 +2046,21 @@ def concat_shuffled(parts, rng):
     return {c: np.concatenate([p[c] for p in parts])[perm] for c in parts[0]}
 
 
+def start_conflict(saved, args):
+    """Why a run may not start from a checkpoint trained with the options `saved`, or None. A resumed run keeps its win curve and its
+    decay. A fresh schedule (--init-pt) keeps a win curve too: without it, training would pull the values back to those of
+    sigmoid(output) and nothing would show it. It may take up a curve that the checkpoint was trained without. A stage that cannot take
+    a curve is refused too: --lambda is 0.75 when nobody gives it, so a forgotten --lambda 0 would look the same."""
+    curve, decay = saved.get("output_curve"), saved.get("ft_decay", 0.0)  # checkpoints from before the options hold neither
+    if curve != args.output_curve and (args.resume or curve is not None):
+        if not args.resume and (args.lam != 0 or args.teacher_blend > 0):
+            return f"--output-curve {curve}. Only a stage with --lambda 0 and no --teacher-blend can go on from it; start others from a checkpoint without a curve"
+        return f"--output-curve {curve}, not {args.output_curve}"
+    if args.resume and decay != args.ft_decay:
+        return f"--ft-decay {decay}, not {args.ft_decay}"
+    return None
+
+
 def train_streaming(args):
     """Training from shards on disk, so the data can be far larger than RAM. Each epoch reads every shard
     once, in a fresh random order, --group shards at a time: their kept training rows are loaded,
@@ -1989,6 +2072,9 @@ def train_streaming(args):
     import threading
 
     t0 = time.time()
+    if start := (args.out + ".pt" if args.resume else args.init_pt):
+        if conflict := start_conflict(torch.load(start, map_location="cpu", mmap=True).get("args", {}), args):
+            raise SystemExit(f"{start} was trained with {conflict}")
     torch.manual_seed(args.seed)
     items = shard_items(args.shards)
     for d in args.shards:
@@ -2067,7 +2153,10 @@ def train_streaming(args):
     if args.ema > 0 and not args.resume:
         ema_params = [p.detach().clone() for p in net.parameters()]
 
-    trainer = ThreatTrainer(net, opt, ema_params, args.ema, (1.0, args.aux_weight, args.teacher_col_weight)) if args.threat_inputs > 0 else None
+    trainer = ThreatTrainer(net, opt, ema_params, args.ema, (1.0, args.aux_weight, args.teacher_col_weight), args.ft_decay) if args.threat_inputs > 0 else None
+    if args.output_curve:
+        trainer.curve = curve_tensor(args.output_curve, dev)
+        print(f"win curve, S and o by output bucket: {args.output_curve}; the main head's losses are its own, not sigmoid(output)'s", flush=True)
 
     def forward(occ, pcs, w, target, future, teach):
         ids, bucket = decode_views_cuda(occ, pcs, w, bucket_lut_i32, args.mirror, args.out_buckets)
@@ -2295,6 +2384,11 @@ def main():
     ap.add_argument("--threat-vocab", type=int, default=3072, help="CSNT threat vocab: 3072 (v1, 4ch) or 6144 (v2, 8ch)")
     ap.add_argument("--threat-inputs", type=int, default=0,
                     help="with --shards: full threat inputs feeding this many of the --hidden units (exports CSNF)")
+    ap.add_argument("--ft-decay", type=float, default=0.0,
+                    help="with --threat-inputs: AdamW's decoupled weight decay on the first layer's piece weights")
+    ap.add_argument("--output-curve", metavar="FILE",
+                    help="with --threat-inputs and --lambda 0: JSON with \"curve\", a pair S, o for each output bucket. The main head's points become "
+                         "the mean of sigmoid((v - o) / S) and sigmoid((v + o) / S) of its value v = 400 x output (tables in nnue/curves)")
     ap.add_argument("--out-buckets", type=int, default=1, choices=(1, 4, 8),
                     help="material output buckets (with --pairwise, exports CSNO)")
     ap.add_argument("--init-pt", default=None,
@@ -2318,6 +2412,16 @@ def main():
     ap.add_argument("--teacher", help="an exported network whose evaluation a training-only head learns")
     ap.add_argument("--teacher-weight", type=float, default=1.0, help="weight of the teacher loss (with --teacher)")
     args = ap.parse_args()
+    streams_threats = bool(args.shards) and args.threat_inputs > 0
+    if args.ft_decay and not streams_threats:
+        ap.error("--ft-decay needs --shards and --threat-inputs")
+    if args.output_curve is not None:
+        if not streams_threats or args.lam != 0 or args.teacher_blend > 0:  # scores and the teacher give points by sigmoid(value / 400)
+            ap.error("--output-curve needs --shards, --threat-inputs and --lambda 0, and takes no --teacher-blend")
+        try:
+            args.output_curve = read_curve(args.output_curve)
+        except (OSError, KeyError, TypeError, ValueError) as e:
+            ap.error(f"--output-curve {args.output_curve}: {e!r}")
     if args.ft == "dense":
         try:
             screlu_kernels()

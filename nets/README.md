@@ -30,6 +30,9 @@ folders, then:
 - common: `--hidden 1024 --king-buckets 12 --pairwise --out-buckets 8 --threat-inputs 256 --batch 32768 --seed 45 --aux-weight 1.0 --future-plies 4
   --group 6 --ema 0.999 --lambda 0.00 --export-ema --output-curve nnue/curves/net47.json`
 
+`main`'s trainer has `--output-curve` too since then, and agrees with that commit within the card's rounding on a test shard. It does not
+know `--export-ema`, which only writes one more file: leave it out.
+
 **Result.** +6.51 ± 5.05 against net49 in the same engine (`main` `9f234c6b`), 4,272 games at 10+0.1, SPRT [0, 10] nElo passed (LLR 2.98), no
 game lost on time. In endings with 2 to 5 pieces its values are about 1.4 times net49's; elsewhere the size is the same.
 
@@ -45,8 +48,8 @@ SHA-256 `fdcaa441902acba22319594530a4b953ef0ece040f6706bdb5ae57988907d50b` (CSNR
   `7104`, `gpu1-7001`, `7004`, `7005`). The wide stage used 8,145,235,445 training positions in place of 7,337,591,923, and the later
   stages 5,397,953,154 in place of 4,590,309,632.
 - The first layer's piece weights have a decoupled weight decay of 0.01 in the wide stage (`--ft-decay 0.01`).
-  That option is not in `main`'s trainer yet: net49 was trained with `nnue/fast_streaming/train.py` of commit `e12f92a8`, branch
-  `claude/net49-trainer-1225`.
+  Net49 was trained with `nnue/fast_streaming/train.py` of commit `e12f92a8`, branch `claude/net49-trainer-1225`. `main`'s trainer
+  has taken the option over since; on a test shard the two agree within the card's rounding.
 
 **Recipe.** Net47's otherwise: seed 45, 24 epochs at 0.0014, then 3 on game results only at 0.0002, then one at 0.00001. The file is the raw
 export of the last epoch (`.e01`). About 6.2 hours on an RTX 5080.

@@ -62,9 +62,9 @@ def pair(h, t, aux, teacher):
     return nets, opts, [[p.detach().clone() for p in net.parameters()] for net in nets]
 
 
-for h, t, aux, teacher in ((64, 64, False, False), (64, 32, True, True), (768, 256, True, False)):
+for h, t, aux, teacher, decay in ((64, 64, False, False, 0.0), (64, 32, True, True, 0.1), (768, 256, True, False, 0.0)):
     (net, mine), (opt, my_opt), (ema, my_ema) = pair(h, t, aux, teacher)
-    trainer = T.ThreatTrainer(mine, my_opt, my_ema, 0.9, (1.0, 0.7, 0.3))
+    trainer = T.ThreatTrainer(mine, my_opt, my_ema, 0.9, (1.0, 0.7, 0.3), decay)
     heads = [(x, w) for x, w in ((net.out, 1.0), (net.aux, 0.7), (net.teach, 0.3)) if x is not None]
     targets = [torch.rand(n, device=dev) for _ in heads]
     trainer.backward(*trainer.forward(board, ids, bucket, targets))
@@ -111,6 +111,9 @@ for h, t, aux, teacher in ((64, 64, False, False), (64, 32, True, True), (768, 2
         trainer.threat_grad.copy_(grads["full_threats"])
         parts = [x for x in ("out", "aux", "teach") if getattr(net, x) is not None]
         trainer.small_grad.copy_(torch.cat([grads[f"{x}.weight"].view(-1) for x in parts] + [grads[f"{x}.bias"] for x in parts] + [grads["ft_bias"]]))
+        with torch.no_grad():  # AdamW's decay, on the piece weights only
+            net.base_ft.mul_(1 - 0.5 * decay)
+            net.bucket_ft.mul_(1 - 0.5 * decay)
         opt.step()
         net.clip()
         torch._foreach_lerp_(ema, [p.detach() for p in net.parameters()], 0.1)
@@ -125,7 +128,7 @@ for h, t, aux, teacher in ((64, 64, False, False), (64, 32, True, True), (768, 2
     assert not any(float(g.abs().max()) for g in (trainer.grad, trainer.threat_grad, trainer.small_grad))
     assert torch.equal(trainer.half, (mine.bucket_ft + mine.base_ft).detach().view(trainer.half.shape).half())
     assert torch.equal(trainer.threat_half, mine.full_threats.detach().half())
-    print(f"  8 steps of Adam, clip and EMA equal torch's (largest relative gap {gap:.1e})")
+    print(f"  8 steps of Adam (decay {decay}), clip and EMA equal torch's (largest relative gap {gap:.1e})")
     del net, mine, trainer
 
 if len(sys.argv) > 2:
