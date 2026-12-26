@@ -108,6 +108,7 @@ PARAM(RfpDepth, 6, 2, 10) // the deepest node reverse futility pruning ends
 PARAM(RfpWorse, 30, -200, 400) // less margin when the opponent's last move lowered its eval
 PARAM(NmpDepth, 4, 1, 8) // the least depth that tries a null move
 PARAM(NmpBase, 3, 1, 6)
+PARAM(NmpCut, 1, 0, 1) // 1: a null move only where a cutoff is expected; 0: at every null-window node
 PARAM(NmpDepthDiv, 3, 2, 8)
 PARAM(NmpEvalDiv, 200, 50, 600)
 PARAM(NmpEvalMax, 3, 0, 6)
@@ -151,6 +152,8 @@ PARAM(DeeperMargin, 65, 0, 200) // a re-search goes a ply deeper if the reduced 
 PARAM(ShallowMul, 2, 0, 12) // and a ply shallower if by less than this a ply
 PARAM(HindDown, 2, 1, 6) // a node entered with this reduction or more loses a ply if the move into it cost HindMargin
 PARAM(HindMargin, 180, 1, 800) // raw eval units, by the static evals before and after it
+PARAM(QsCount, 2, 0, 8) // captures quiescence searches before it goes on with recaptures and promotions only; 0: all
+PARAM(Optimism, 60, 0, 200) // the root side's evaluations rise by up to this, the other side's fall, when the last iteration's score was good for it
 PARAM(AspDelta, 22, 8, 60)
 PARAM(AspSq, 26000, 5000, 200000) // the first window also grows by score squared over this
 PARAM(AspReduce, 3, 0, 5) // plies a run of fail highs may take off the next tries
@@ -663,6 +666,8 @@ struct Searcher {
 
     // The network's eval plus what correction history has learned for these pawns.
     // raw is the evaluation before correction: the table's, or NO_EVAL to have it computed here.
+    int optimism[2] = {}; // what each side's evaluations gain in this iteration (Optimism)
+
     int corrected_eval(int& raw) {
         Color us = pos.side_to_move();
         // The five entries lie anywhere in 320 KB of tables and are seldom in the first-level
@@ -679,6 +684,8 @@ struct Searcher {
         int nonPawn = *nonPawnWhite + *nonPawnBlack;
         int pieces = *minor * CorrMinor + *major * CorrMajor;
         int correction = (*pawn + nonPawn * CorrNonPawn / 64 + pieces / 64) / 16;
+        if (Optimism)
+            correction += optimism[us] * popcount(pos.pieces()) / 32;
         return std::clamp(raw + correction, -VALUE_MATE_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
     }
 
@@ -872,9 +879,13 @@ struct Searcher {
         int scores[256 + ScorePad];
         score_moves(list, scores, ttMove, -1);
 
+        const Square lastTo = ply > 0 && moveStack[ply - 1] != MOVE_NONE ? to_sq(moveStack[ply - 1]) : SQ_NONE;
         Move bestMove = MOVE_NONE;
+        int searched = 0;
         for (int i = 0; i < list.size; ++i) {
             Move m = pick_move(list, scores, i);
+            if (QsCount && searched >= QsCount && move_type(m) != PROMOTION && to_sq(m) != lastTo)
+                continue;
             if (!see_ge(m, 0)) // losing captures cannot raise the stand-pat score
                 continue;
             pos.lateThreats = lateThreats; // before each move: the child sets its own
@@ -882,6 +893,8 @@ struct Searcher {
                 pos.undo_move(m);
                 continue;
             }
+            ++searched;
+            moveStack[ply] = m;
             int score = -qsearch(-beta, -alpha, ply + 1);
             pos.undo_move(m);
             if (stopped)
@@ -1044,7 +1057,7 @@ struct Searcher {
         Color us = pos.side_to_move();
         bool hasPieces = pos.pieces(us) & ~pos.pieces(PAWN) & ~pos.pieces(KING);
         if (!pvNode && !inCheck && !root && !excludedMove && depth >= NmpDepth && hasPieces && moveStack[ply - 1] != MOVE_NONE
-            && eval >= beta) {
+            && eval >= beta && (!NmpCut || cutNode)) {
             int R = NmpBase + depth / NmpDepthDiv + std::min((eval - beta) / NmpEvalDiv, NmpEvalMax);
             moveStack[ply] = MOVE_NONE;
             pos.do_null_move();
@@ -1329,6 +1342,11 @@ struct Searcher {
     // around the last score and widen whichever side fails until the score
     // lands inside it.
     int search_root(int depth, int prevScore) {
+        if (Optimism) {
+            const int o = Optimism * prevScore / (std::abs(prevScore) + 91);
+            optimism[pos.side_to_move()] = o;
+            optimism[~pos.side_to_move()] = -o;
+        }
         int delta = AspDelta + prevScore * prevScore / AspSq;
         int alpha = -VALUE_INF, beta = VALUE_INF;
         int failHighs = 0;
