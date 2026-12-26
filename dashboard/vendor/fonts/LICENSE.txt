@@ -1,0 +1,8 @@
+Inter, copyright Rasmus Andersson. SIL Open Font License 1.1.
+https://github.com/rsms/inter/blob/master/LICENSE.txt
+
+JetBrains Mono, copyright The JetBrains Mono Project Authors.
+SIL Open Font License 1.1.
+https://github.com/JetBrains/JetBrainsMono/blob/master/OFL.txt
+
+The woff2 files are the latin subsets published by Fontsource.

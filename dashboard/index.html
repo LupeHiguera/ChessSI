@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChessSI — self-play</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2312140f'/%3E%3Ctext x='8' y='12.5' text-anchor='middle' font-size='12' fill='%23ece7d6' font-family='Georgia,serif'%3EN%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <p class="kicker"><span class="mark" aria-hidden="true">♞</span> ChessSI</p>
+  <h1>Self-play desk</h1>
+  <p id="stats" class="stats"></p>
+  <nav class="views" aria-label="Views">
+    <a href="#/sprt" data-view="sprt">SPRT</a>
+    <a href="#/elo" data-view="elo">Strength</a>
+    <a href="#/games" data-view="games">Games</a>
+  </nav>
+</header>
+<main id="app"></main>
+<footer>
+  <p class="about">Lupe’s chess engine, and the record of what each test actually did.</p>
+  <p id="foot"></p>
+</footer>
+<script src="vendor/chart.umd.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
