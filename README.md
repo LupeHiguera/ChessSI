@@ -19,25 +19,20 @@ Updated 2026-12-23.
 
 ### Happening now (2026-12-25)
 
-Seven changes reached `main` since the last rating, each tested against the version before it at 10+0.1:
+The newest rating is **3710 ± 23** on the CCRL Blitz scale, for the version with net50. Two days earlier it was 3676.
 
-| Change | Elo |
+Since that rating run began:
+
+| Change | Result |
 | --- | --- |
-| Package of five changes to the hash table and the search | +9.1 ± 6.6 |
-| 38 search terms from a screen on the graphics cards | +10.4 ± 7.1 |
-| Draws at the end of a search count as draws | +3.6 ± 4.0 (had to show no harm) |
-| Quiet moves in the order of their fitted chance to refute | +11.6 ± 7.6 |
-| Clock terms from the same screen | +4.1 ± 3.8 |
-| net49: more games and weight decay | +11.4 ± 7.7 |
-| net50: a better link from value to expected points in the last training stages | +6.5 ± 5.1 |
-
-These numbers do not simply add up, and self-play gains shrink against other engines.
+| Threat updates that nothing reads are skipped | 2.8% faster, same moves |
+| Three search settings (package G) | +6.7 ± 5.2 Elo at 10+0.1 |
 
 ### Next
 
-- A new rating run against the same seven engines.
+- net51: net50's recipe with about 11% more training games.
+- The next screen of search terms on the graphics cards, with ten new ones.
 - A match of everything accepted at 60+0.6.
-- The next screen of search terms on the graphics cards.
 
 ## Rating history
 
@@ -58,6 +53,7 @@ All on the CCRL Blitz scale.
 | 2026-12-18 | `177930b1`: net44, ProbCut, null-move depth/3, node-based time management, eval-difference history, a faster threat stream and search, under CCRL-style conditions | **3634 ± 21** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-15, 17, 18) |
 | 2026-12-19 | Material scale and net45 trained mostly on game results, under CCRL-style conditions | **3654 ± 21** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-15, 17, 18) |
 | 2026-12-23 | `46e86512`: net47 (full threat inputs), under CCRL-style conditions | **3676 ± 21** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-14, 17, 18) |
+| 2026-12-25 | net50 in `9f234c6b`: package A, 38 search terms, the fitted quiet order, the new clock, under CCRL-style conditions | **3710 ± 23** | 1,260 against the same seven-engine pool, PC1 P- and E-cores (0-13, 17), 12 games at once |
 
 Runs marked "CCRL-style" copy CCRL Blitz's conditions as far as one PC can: 2'+1" scaled to this machine
 (about 80.7 s + 0.67 s), Hash 128, and opponents with known CCRL ratings above and below ChessSI. Earlier
