@@ -43,12 +43,13 @@ constexpr int MaxKingBuckets = 32;
 constexpr int MaxOutBuckets = 16;
 constexpr int Scale = 400;
 constexpr int QA = 255, QB = 64;
+constexpr int Parts = 16, Units = 16, Facts = 12; // of a network with a hidden layer on its part sums
 
 // A network as the search uses it: this header, then each table of Network at the next multiple of 64 bytes. The tables
 // are read where they lie. So the network compiled into the program is never copied, and all running processes read the
 // same memory: with twelve games at once the last-level cache then holds its rows once and not twelve times.
 struct Header {
-    char magic[4];         // "CSNR"
+    char magic[4];         // "CSNR", or "CSNQ" with a hidden layer on the part sums
     int32_t hidden;        // H
     int32_t kingBuckets;
     int32_t outBuckets;
@@ -61,6 +62,10 @@ static_assert(sizeof(Header) == 64);
 // Each side sees the board with its own king on files a-d (mirrored if need be) and picks its rows by that king's
 // bucket. Its H units are the bias plus a row for each piece, and threats add to units [0, T/2) and [H/2, H/2 + T/2).
 // The output is the sum of clamp(unit i) * clamp(unit i + H/2) * weight over both sides, with weights by piece count.
+//
+// A CSNQ network adds a small hidden layer. The output's own sum falls into 16 parts: for each side, by (i >> 1) & 7. A
+// hidden unit is clamp(offset + an offset for each fact about the material + the sum of part * weight), and the output
+// gains the sum of unit * weight, again with weights by piece count.
 struct Network {
     const char* data = nullptr; // the header, and size bytes from it
     size_t size = 0;
@@ -71,6 +76,10 @@ struct Network {
     const int16_t* bias = nullptr;      // [H], in steps of 4 / QA
     const int16_t* outWeights = nullptr; // [outBuckets][H], in steps of 1 / QB
     const int32_t* outBias = nullptr;   // [outBuckets], in steps of 1 / (QA * QB)
+    // With a hidden layer only. A part or a unit is 1 at QA * QA * QB / 4096, about 1016, and weights are in steps of 1 / 1024.
+    const int16_t* partWeights = nullptr;   // [Parts / 2][Units][2]: the weights of parts 2 * i and 2 * i + 1 lie together
+    const int32_t* unitOffsets = nullptr;   // [1 + Facts][Units]: the offset, then material_facts()'s
+    const int16_t* unitWeights = nullptr;   // [outBuckets][Units]
 };
 
 Network net;
@@ -89,7 +98,8 @@ bool view(const char* data, size_t size, Network& n) {
     if (size < sizeof h)
         return false;
     std::memcpy(&h, data, sizeof h);
-    if (std::memcmp(h.magic, "CSNR", 4) != 0 || !sound(h))
+    const bool parts = std::memcmp(h.magic, "CSNQ", 4) == 0;
+    if ((!parts && std::memcmp(h.magic, "CSNR", 4) != 0) || !sound(h))
         return false;
     size_t at = sizeof h;
     auto table = [&]<typename T>(const T*& p, size_t count) {
@@ -101,6 +111,16 @@ bool view(const char* data, size_t size, Network& n) {
     table(n.bias, h.hidden);
     table(n.outWeights, size_t(h.outBuckets) * h.hidden);
     table(n.outBias, h.outBuckets);
+    if (parts) {
+        table(n.partWeights, Parts * Units);
+        table(n.unitOffsets, (1 + Facts) * Units);
+        table(n.unitWeights, size_t(h.outBuckets) * Units);
+        // 512 pairs a side keep a part below 2^30. A unit's sum stays below 16 * 2^15 * 2^11 + 4 * 2^22 < 2^31.
+        if (at != size || h.hidden > 1024
+            || !std::all_of(n.partWeights, n.partWeights + Parts * Units, [](int w) { return w >= -2048 && w <= 2048; })
+            || !std::all_of(n.unitOffsets, n.unitOffsets + (1 + Facts) * Units, [](int w) { return w >= -(1 << 22) && w <= 1 << 22; }))
+            return false;
+    }
     if (at != size || !std::all_of(n.outWeights, n.outWeights + size_t(h.outBuckets) * h.hidden, [](int w) { return w >= -128 && w <= 128; }))
         return false;
     n.data = data;
@@ -591,21 +611,27 @@ void ThreatIndex::init() {
         std::abort();
 }
 
-// Turns a network file as nnue/train.py writes it (magic "CSNF") into a ready one: the board's rows and bias go from 16
-// bits in steps of 1 / QA to steps of 4 / QA, the threats' rows into ThreatIndex's order. Empty if it is no such file.
+// Turns a network file as nnue/fast_streaming/train.py writes it (magic "CSNF", or "CSNP" with a hidden layer on the part
+// sums) into a ready one: the board's rows and bias go from 16 bits in steps of 1 / QA to steps of 4 / QA, the threats' rows
+// into ThreatIndex's order, the parts' weights from [Units][Parts] into Network's order. Empty if it is no such file.
 NNUE::Vector<char> prepare(const char* data, size_t size) {
     Header h = {};
     constexpr size_t FileHeader = offsetof(Header, unused);
-    if (size < FileHeader || std::memcmp(data, "CSNF", 4) != 0)
+    if (size < FileHeader)
+        return {};
+    const bool parts = std::memcmp(data, "CSNP", 4) == 0;
+    if (!parts && std::memcmp(data, "CSNF", 4) != 0)
         return {};
     std::memcpy(&h, data, FileHeader);
     if (!sound(h))
         return {};
-    std::memcpy(h.magic, "CSNR", 4);
+    std::memcpy(h.magic, parts ? "CSNQ" : "CSNR", 4);
 
     const size_t rows = size_t(h.kingBuckets) * Inputs * h.hidden, threats = size_t(ThreatInputs) * h.threatWidth;
     const size_t out = size_t(h.outBuckets) * h.hidden, width = h.threatWidth;
-    if (size != FileHeader + 2 * rows + 2 * h.hidden + threats + 2 * out + 4 * h.outBuckets)
+    constexpr size_t PartBytes = 2 * Parts * Units, OffsetBytes = 4 * (1 + Facts) * Units;
+    const size_t unitBytes = 2 * size_t(h.outBuckets) * Units;
+    if (size != FileHeader + 2 * rows + 2 * h.hidden + threats + 2 * out + 4 * h.outBuckets + (parts ? PartBytes + OffsetBytes + unitBytes : 0))
         return {};
     NNUE::Vector<char> ready;
     ready.reserve(size);
@@ -643,6 +669,16 @@ NNUE::Vector<char> prepare(const char* data, size_t size) {
     std::memcpy(table(2 * out), from, 2 * out);
     from += 2 * out;
     std::memcpy(table(4 * h.outBuckets), from, 4 * h.outBuckets);
+    if (parts) {
+        from += 4 * h.outBuckets;
+        to = table(PartBytes);
+        for (int u = 0; u < Units; ++u)
+            for (int i = 0; i < Parts; ++i)
+                std::memcpy(to + 2 * (i / 2 * 2 * Units + 2 * u + i % 2), from + 2 * (u * Parts + i), 2);
+        from += PartBytes;
+        std::memcpy(table(OffsetBytes), from, OffsetBytes);
+        std::memcpy(table(unitBytes), from + OffsetBytes, unitBytes);
+    }
     return ready;
 }
 
@@ -697,13 +733,14 @@ inline Vec times4(Vec a) { return _mm256_slli_epi16(a, 2); }
 inline Vec add16(Vec a, Vec b) { return _mm256_add_epi16(a, b); }
 inline Vec add32(Vec a, Vec b) { return _mm256_add_epi32(a, b); }
 inline Vec clamped(Vec a) { return _mm256_min_epi16(_mm256_max_epi16(a, _mm256_setzero_si256()), _mm256_set1_epi16(QA)); }
-inline Vec add_products(Vec sum, Vec x0, Vec w, Vec x1) {
+inline Vec add_pairs(Vec sum, Vec a, Vec b) {
 #if defined(__AVXVNNI__)
-    return _mm256_dpwssd_avx_epi32(sum, _mm256_mullo_epi16(x0, w), x1);
+    return _mm256_dpwssd_avx_epi32(sum, a, b);
 #else
-    return add32(sum, _mm256_madd_epi16(_mm256_mullo_epi16(x0, w), x1));
+    return add32(sum, _mm256_madd_epi16(a, b));
 #endif
 }
+inline Vec add_products(Vec sum, Vec x0, Vec w, Vec x1) { return add_pairs(sum, _mm256_mullo_epi16(x0, w), x1); }
 inline __m128i fold(Vec a) { return _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1)); }
 #elif defined(__SSE2__)
 using Vec = __m128i;
@@ -716,12 +753,10 @@ inline Vec add_products(Vec sum, Vec x0, Vec w, Vec x1) { return add32(sum, _mm_
 inline __m128i fold(Vec a) { return a; }
 #endif
 
-// The sum over i < pairs, a multiple of 64. x0 and x1 are board units in steps of 4; t0 and t1 are the threats' part of
-// the same units, or null where threats feed none.
-template <bool Threats>
-int64_t sum_pairs(const int16_t* x0, const int16_t* x1, const int16_t* t0, const int16_t* t1, const int16_t* w, int pairs) {
-    int64_t total = 0;
 #if defined(__SSE2__)
+// The sums over i < pairs, a multiple of 64, by lanes: pair i goes to lane (i >> 1) & 7 (& 3 with SSE).
+template <bool Threats>
+inline Vec pair_sums(const int16_t* x0, const int16_t* x1, const int16_t* t0, const int16_t* t1, const int16_t* w, int pairs) {
     constexpr int Lanes = sizeof(Vec) / 2;
     auto units = [](const int16_t* x, const int16_t* t, int i) {
         const Vec board = times4(load(x + i));
@@ -730,12 +765,22 @@ int64_t sum_pairs(const int16_t* x0, const int16_t* x1, const int16_t* t0, const
         else
             return clamped(board);
     };
-    for (int block = 0; block < pairs; block += 128) {
-        Vec sums[4] = {};
-        for (int i = block; i < std::min(pairs, block + 128); i += 4 * Lanes)
-            for (int j = 0, k = i; j < 4; ++j, k += Lanes)
-                sums[j] = add_products(sums[j], units(x0, t0, k), load(w + k), units(x1, t1, k));
-        __m128i s = fold(add32(add32(sums[0], sums[1]), add32(sums[2], sums[3])));
+    Vec sums[4] = {};
+    for (int i = 0; i < pairs; i += 4 * Lanes)
+        for (int j = 0, k = i; j < 4; ++j, k += Lanes)
+            sums[j] = add_products(sums[j], units(x0, t0, k), load(w + k), units(x1, t1, k));
+    return add32(add32(sums[0], sums[1]), add32(sums[2], sums[3]));
+}
+#endif
+
+// The sum over i < pairs, a multiple of 64. x0 and x1 are board units in steps of 4; t0 and t1 are the threats' part of
+// the same units, or null where threats feed none.
+template <bool Threats>
+int64_t sum_pairs(const int16_t* x0, const int16_t* x1, const int16_t* t0, const int16_t* t1, const int16_t* w, int pairs) {
+    int64_t total = 0;
+#if defined(__SSE2__)
+    for (int b = 0; b < pairs; b += 128) {
+        __m128i s = fold(pair_sums<Threats>(x0 + b, x1 + b, Threats ? t0 + b : nullptr, Threats ? t1 + b : nullptr, w + b, std::min(pairs - b, 128)));
         s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
         s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
         total += _mm_cvtsi128_si32(s);
@@ -747,6 +792,84 @@ int64_t sum_pairs(const int16_t* x0, const int16_t* x1, const int16_t* t0, const
     }
 #endif
     return total;
+}
+
+// The rows of unitOffsets for the material, the same for both sides: pawns apart, 3 at most; then the pieces: equal, one
+// minor for another, worth within 2 (N B 3, R 5, Q 9), more; then queens on, and opposite bishops with no others.
+struct MaterialFacts {
+    int pawns, pieces, others;
+};
+MaterialFacts material_facts(const Position& pos) {
+    auto apart = [&](Bitboard b) { return popcount(b & pos.pieces(WHITE)) - popcount(b & pos.pieces(BLACK)); };
+    constexpr Bitboard Dark = 0xAA55AA55AA55AA55;
+    const Bitboard bishops = pos.pieces(BISHOP), queens = pos.pieces(QUEEN);
+    const int knight = apart(pos.pieces(KNIGHT)), bishop = apart(bishops), rook = apart(pos.pieces(ROOK)), queen = apart(queens);
+    const int worth = 3 * (knight + bishop) + 5 * rook + 9 * queen;
+    const int pieces = !(knight | bishop | rook | queen) ? 0 : !((knight + bishop) | rook | queen) ? 1 : std::abs(worth) <= 2 ? 2 : 3;
+    const bool opposite = bishop == 0 && (bishops & Dark) && (bishops & ~Dark) && popcount(bishops) == 2;
+    return {1 + std::min(std::abs(apart(pos.pieces(PAWN))), 3), 5 + pieces, 9 + (queens != 0) + 2 * opposite};
+}
+
+// The output of a network with a hidden layer on the part sums, in steps of 1 / (QA * QB) and without the bias. The
+// trainer's offsets make up for what the shifts by 12 and by 10 drop.
+int64_t output_with_units(const Position& pos, const int16_t* acc, const int16_t* w, int bucket) {
+    const int h = net.hidden, half = h / 2, fed = net.threatWidth / 2;
+    const MaterialFacts facts = material_facts(pos);
+    const int32_t* offsets[4] = {net.unitOffsets, net.unitOffsets + facts.pawns * Units, net.unitOffsets + facts.pieces * Units, net.unitOffsets + facts.others * Units};
+    const int16_t* out = net.unitWeights + bucket * Units;
+    const Color us = pos.side_to_move();
+#if defined(__AVX2__)
+    auto load32 = [](const int32_t* p) { return _mm256_loadu_si256(reinterpret_cast<const Vec*>(p)); };
+    Vec part[2];
+    for (Color c : {us, ~us}) {
+        const int16_t* x = acc + c * h;
+        const int16_t* t = acc + 2 * h + c * net.threatWidth;
+        part[c != us] = add32(pair_sums<true>(x, x + half, t, t + fed, w, fed), pair_sums<false>(x + fed, x + half + fed, nullptr, nullptr, w + fed, half - fed));
+        w += half;
+    }
+    const Vec both = add32(part[0], part[1]);
+    const Vec wide = _mm256_add_epi64(_mm256_cvtepi32_epi64(_mm256_castsi256_si128(both)), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(both, 1)));
+    const __m128i two = _mm_add_epi64(_mm256_castsi256_si128(wide), _mm256_extracti128_si256(wide, 1));
+    const int64_t linear = _mm_cvtsi128_si64(_mm_add_epi64(two, _mm_unpackhi_epi64(two, two)));
+
+    // Packing works within 128-bit halves, so the quarters come out as 0 2 1 3 and are put back.
+    auto pack = [](Vec a, Vec b) { return _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0xD8); };
+    const Vec inputs = pack(_mm256_srai_epi32(part[0], 12), _mm256_srai_epi32(part[1], 12));
+    Vec units[2];
+    for (int r = 0; r < 2; ++r) {
+        Vec sum = add32(add32(load32(offsets[0] + 8 * r), load32(offsets[1] + 8 * r)), add32(load32(offsets[2] + 8 * r), load32(offsets[3] + 8 * r)));
+        for (int i = 0; i < Parts / 2; ++i)
+            sum = add_pairs(sum, _mm256_permutevar8x32_epi32(inputs, _mm256_set1_epi32(i)), load(net.partWeights + (2 * i + r) * 16));
+        units[r] = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(sum, 10), _mm256_setzero_si256()), _mm256_set1_epi32(QA * QA * QB / 4096));
+    }
+    __m128i s = fold(_mm256_madd_epi16(pack(units[0], units[1]), load(out)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    const int64_t added = _mm_cvtsi128_si32(s);
+#else
+    int32_t part[Parts] = {};
+    for (Color c : {us, ~us}) {
+        const int16_t* x = acc + c * h;
+        const int16_t* t = acc + 2 * h + c * net.threatWidth;
+        for (int i = 0; i < half; ++i) {
+            const int a = std::clamp(4 * x[i] + (i < fed ? t[i] : 0), 0, QA), b = std::clamp(4 * x[i + half] + (i < fed ? t[i + fed] : 0), 0, QA);
+            part[8 * (c != us) + (i >> 1 & 7)] += a * w[i] * b;
+        }
+        w += half;
+    }
+    int64_t linear = 0, added = 0;
+    for (int i = 0; i < Parts; ++i) {
+        linear += part[i];
+        part[i] = std::clamp(part[i] >> 12, -32768, 32767);
+    }
+    for (int u = 0; u < Units; ++u) {
+        int32_t sum = offsets[0][u] + offsets[1][u] + offsets[2][u] + offsets[3][u];
+        for (int i = 0; i < Parts; ++i)
+            sum += part[i] * net.partWeights[i / 2 * 2 * Units + 2 * u + i % 2];
+        added += std::clamp(sum >> 10, 0, QA * QA * QB / 4096) * out[u];
+    }
+#endif
+    return linear / QA + (added * 257 >> 14); // a unit times a weight of 1 is 1016 * 1024, and 257 / 2^14 makes QA * QB of it
 }
 
 } // namespace
@@ -826,6 +949,8 @@ int NNUE::evaluate(const Position& pos) {
     }
     const int bucket = std::min((popcount(pos.pieces()) - 2) / 4, net.outBuckets - 1);
     const int16_t* w = net.outWeights + size_t(bucket) * h; // the side to move has the first half
+    if (net.partWeights)
+        return int((output_with_units(pos, acc, w, bucket) + net.outBias[bucket]) * Scale / (QA * QB));
     int64_t sum = 0;
     for (Color c : {pos.side_to_move(), ~pos.side_to_move()}) {
         const int16_t* x = acc + c * h;

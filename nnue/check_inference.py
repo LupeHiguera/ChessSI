@@ -20,7 +20,8 @@ from train import QA, QB, SCALE, features
 
 def load(path):
     with open(path, "rb") as f:
-        assert f.read(4) == b"CSNF", "not a network with full threat inputs from nnue/fast_streaming/train.py"
+        magic = f.read(4)
+        assert magic in (b"CSNF", b"CSNP"), "not a network with full threat inputs from nnue/fast_streaming/train.py"
         h, king_buckets, out_buckets, width = struct.unpack("<4i", f.read(16))
 
         def table(dtype, *shape):
@@ -28,6 +29,8 @@ def load(path):
 
         net = {"buckets": list(f.read(32)), "board": table("<i2", king_buckets * 768, h), "bias": table("<i2", h),
                "threats": table("i1", 60144, width), "out": table("<i2", out_buckets, h), "out_bias": table("<i4", out_buckets)}
+        if magic == b"CSNP":  # --output-form parts16
+            net["units"] = [table(*x).astype(np.int64) for x in (("<i2", 16, 16), ("<i4", 16), ("<i4", 12, 16), ("<i2", out_buckets, 16))]
     # The engine keeps the board's part in steps of 4. np.rint takes halves to the even neighbour, and so does the engine.
     net["board"] = np.clip(np.rint(net["board"] / 4), -127, 127).astype(np.int64)
     net["bias"] = np.rint(net["bias"] / 4).astype(np.int64)
@@ -83,6 +86,20 @@ def full_threats_py(board_fen):
     return out
 
 
+def material_facts(board_fen):
+    """The rows of a parts16 network's offsets that a position adds."""
+    import chess
+    board = chess.Board(None)
+    board.set_board_fen(board_fen)
+    pieces = [[board.pieces(t, c) for t in range(1, 6)] for c in (True, False)]
+    p, n, b, r, q = (len(x) - len(y) for x, y in zip(*pieces))
+    worth = abs(3 * n + 3 * b + 5 * r + 9 * q)
+    state = 0 if (n, b, r, q) == (0, 0, 0, 0) else 1 if (n + b, r, q) == (0, 0, 0) else 2 if worth <= 2 else 3
+    bishops = [side[2] for side in pieces]
+    opposite = all(len(x) == 1 for x in bishops) and len((bishops[0] | bishops[1]) & chess.BB_DARK_SQUARES) == 1
+    return min(abs(p), 3), 4 + state, 8 + any(side[4] for side in pieces) + 2 * opposite
+
+
 def reference(net, fen):
     board, side = fen.split()[:2]
     views = list(zip(features(board, True, net["buckets"]), full_threats_py(board)))
@@ -98,8 +115,15 @@ def reference(net, fen):
         units = np.clip(units, 0, QA)
         products.append(units[:half] * units[half:])
     bucket = min((len(pieces) - 2) // 4, len(net["out_bias"]) - 1)
-    total = int((np.concatenate(products) * net["out"][bucket]).sum())
-    return tdiv((tdiv(total, QA) + int(net["out_bias"][bucket])) * SCALE, QA * QB)
+    shares = np.concatenate(products) * net["out"][bucket]
+    total = tdiv(int(shares.sum()), QA) + int(net["out_bias"][bucket])
+    if "units" in net:
+        weights, offsets, by_fact, out = net["units"]
+        lane = np.arange(half) // 2 % 8
+        parts = np.array([shares[side * half:][:half][lane == k].sum() for side in (0, 1) for k in range(8)])
+        sums = offsets + by_fact[list(material_facts(board))].sum(0) + weights @ np.clip(parts >> 12, -32768, 32767)
+        total += int(np.clip(sums >> 10, 0, 1016) @ out[bucket]) * 257 >> 14
+    return tdiv(total * SCALE, QA * QB)
 
 
 def engine_evals(engine, net_path, fens):

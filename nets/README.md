@@ -5,6 +5,11 @@ games and searches (see the rules in `AGENTS.md`). The default is the Makefile's
 formats CSNF and CSNR (the two files of net47, net49 and net50), also with `setoption name EvalFile value <path>`. An older file needs an engine
 of its time: check out the commit that added it.
 
+CSNP and CSNQ are the same two files for a network trained with `--output-form parts16`. After the output biases they hold a small hidden
+layer that reads the output's own part sums: weights int16[16 units][16 parts] in steps of 1/1024 (at most 2), offsets int32[16] and
+int32[12 material facts][16] in steps of 1/1040400 (at most 4), and output weights int16[output buckets][16] in steps of 1/1024. The engine
+refuses numbers outside these limits.
+
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
 
