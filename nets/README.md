@@ -13,6 +13,30 @@ refuses numbers outside these limits.
 The earlier networks listed below net41 used this architecture: (768 → H) × 2 perspectives → SCReLU → 1, quantised with QA = 255, QB = 64, eval
 scale 400 (format in `nnue/train.py`).
 
+## net52-csnq-k12-h1024-t256.nnue
+
+Net50 with a small hidden layer in the output. This is the form the search reads (CSNQ), made with `./chesssi savenet` from
+`net52-csnp-k12-h1024-t256.nnue`, the trainer's export (CSNP). The GPU kernel does not read these two formats yet: self-play and
+screens on the graphics cards stay with net50 or net49.
+SHA-256 `cee8854eb0a77092812b6276cccc32e0a8caf2d35b00a2b855671decb323d86b` (CSNQ) and `272d8b9a7433ba3e480d301b55796e69f0a02a9805af90fce5062a2477ab14a1` (CSNP).
+
+**Change against net50.** The main output adds up 1,024 products, 512 for each side. The vector code already holds that sum in 16 parts, eight
+for each side. The 16 parts and 12 facts about the material feed 16 hidden units, whose output is added to the linear one. The design
+is our own; hidden layers behind the first one are known from other engines, and prior art for this form was not searched. Before the
+training the products of the start network are put in a new order (`nnue/orders/net49.npy`), so that a part holds products that want the
+same correction. The order changes no value.
+
+**Recipe.** Net50's: from net49's wide stage, the same 19 shard folders, seed, steps, rates and win curve, with `--output-form parts16`, and
+in the first of the two stages `--pair-order nnue/orders/net49.npy`. The trainer is the one of commit `929ae29e`. The file is the raw
+export of the last epoch (`.e01`). About 70 minutes on an RTX 5080 that also played games for part of the time. Validation loss 0.05462, net50 0.05478.
+
+**Speed.** The layer costs 0.62 ± 0.36%. The engine that reads it is as fast with net52 as `main` was with net50 (-0.02 ± 0.36%).
+
+**Result.** +8.45 ± 6.11 against net50 in `main` `f007ba85`, 2,920 games at 10+0.1, SPRT [0, 10] nElo passed (LLR 2.99), no game lost on time.
+
+**Not taken: net51.** Net50's recipe with 849 million more positions of our self-play lost to net50, -7.50 ± 8.04 in 1,808 games. Its
+validation loss was no better beyond the noise of a seed (0.05474).
+
 ## net50-csnr-k12-h1024-t256.nnue
 
 Net49 with its last two training stages run again. This is the form the search reads (CSNR), made with `./chesssi savenet` from
