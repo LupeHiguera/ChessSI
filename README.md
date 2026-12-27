@@ -7,32 +7,33 @@ AI model can actually do in research. The engine learns only from its own games.
 
 ## Where things stand
 
-Updated 2026-12-23.
+Updated 2026-12-27.
 
 | | |
 | --- | --- |
-| **Rating** | **3676 ± 21** on the CCRL Blitz scale, measured 2026-12-23. This is our own estimate, not an official CCRL rating |
-| **Last step** | Against the same opponents and openings as on 2026-12-19 (3654), it lost 74 games of 1,260 where it had lost 106 |
-| **Default network** | net50, which also sees which pieces attack which ("threat inputs") |
+| **Rating** | **3710 ± 23** on the CCRL Blitz scale, measured 2026-12-25 with net50. This is our own estimate, not an official CCRL rating |
+| **Default network** | net52: net50 with a small extra layer in its output |
 | **Goal** | Beat Stockfish. The top of the CCRL Blitz list was about 3790 to 3804 in late November |
 | **Who does what** | Claude leads, builds and tests. Astra (GPT-6) researches new ideas. The owner approves merges |
 
-### Happening now (2026-12-25)
+### Happening now
 
-The newest rating is **3710 ± 23** on the CCRL Blitz scale, for the version with net50. Two days earlier it was 3676.
-
-Since that rating run began:
+Since the engine of that rating:
 
 | Change | Result |
 | --- | --- |
 | Threat updates that nothing reads are skipped | 2.8% faster, same moves |
 | Three search settings (package G) | +6.7 ± 5.2 Elo at 10+0.1 |
+| net52 | +8.5 ± 6.1 Elo at 10+0.1 |
+
+What did not work: net51, the same recipe with more games, lost to net50 (-7.5 ± 8.0).
+
+A weak spot under study: with sixteen times the nodes for each move, ChessSI loses more of its lead than Halogen does against the same opponent.
 
 ### Next
 
-- net51: net50's recipe with about 11% more training games.
-- The next screen of search terms on the graphics cards, with ten new ones.
-- A match of everything accepted at 60+0.6.
+- The screen of 157 search terms on both graphics cards, then one match of the best ones.
+- Finding out whether the loss in long searches comes from our search.
 
 ## Rating history
 

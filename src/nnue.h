@@ -15,7 +15,8 @@
 class Position;
 
 // NNUE evaluation, trained by nnue/train.py: the board and the threats between its pieces feed H units for each side,
-// and products of pairs of units feed the output (src/nnue.cpp describes the layers and the file).
+// and products of pairs of units feed the output, in some networks also through a small hidden layer (src/nnue.cpp describes
+// the layers and the file).
 // Without a network (none compiled in, none loaded with the EvalFile option) evaluate() uses PeSTO.
 //
 // An accumulator holds the first layer: the board's part from White's side in [0, H) and from Black's in [H, 2H), then
