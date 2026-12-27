@@ -26,6 +26,7 @@ Loss: mean squared error between sigmoid(output) and a blend of sigmoid(score / 
 result, both from the side to move: target = lambda * score + (1 - lambda) * result. With
 --output-curve, the main head's sigmoid(output) becomes a curve that is flat around a draw, fitted for each
 output bucket (tables in nnue/curves; only for a stage on game results alone). With
+--output-form parts16, the main head gets a small hidden layer beside it, which reads the head's own part sums. With
 --aux-weight, a second head (training only, not exported) also learns the win probability
 --future-plies later in the game. With --policy-weight, a third training-only head learns the
 from and to squares of the move played (cross-entropy), where the next recorded position shows it.
@@ -501,7 +502,7 @@ def screlu_kernels():
 
 
 @functools.cache
-def fast_nnue_module():
+def fast_nnue_module(parts=False):
     """Optimized CUDA kernels for CSNK/CSNO training:
       - decode_views_kernel: 1-kernel bitboard decode + horizontal mirror + king bucket + output bucket
         (replaces ~25 PyTorch kernels including torch.sort and cumsum).
@@ -1051,6 +1052,9 @@ def fast_nnue_module():
         const uint2* __restrict__ weight4, const uint2* __restrict__ tweight4, const float4* __restrict__ bias4, const float4* __restrict__ head4,
         uint2* __restrict__ pre_out, float* __restrict__ part,
         int N, int H4, int T4, int heads
+        #if PARTS
+        , float* __restrict__ lanes
+        #endif
     ) {
         __shared__ int s_feat[32], s_thr[MAXT];
         const int tid = threadIdx.x, halfH4 = H4 >> 1, halfT4 = T4 >> 1, h4 = blockIdx.y * 128 + tid, k = key[blockIdx.x];
@@ -1059,6 +1063,9 @@ def fast_nnue_module():
         for (int i = tid; i < MAXT; i += 128) s_thr[i] = tfeats[row * MAXT + i];
         __syncthreads();
         float sum[MAXHEADS] = {0.0f, 0.0f, 0.0f};
+        #if PARTS
+        float lane_xy = 0.0f, lane_zw = 0.0f;
+        #endif
         if (h4 < halfH4) {
             float4 a0 = bias4[h4], a1 = bias4[h4 + halfH4];
             #define ADD(table, half) { const uint2* wrow = table; const float4 w0 = unpack4_f16(wrow[h4]), w1 = unpack4_f16(wrow[h4 + half]); \
@@ -1071,6 +1078,9 @@ def fast_nnue_module():
             const float x = clamp01(a0.x) * clamp01(a1.x), y = clamp01(a0.y) * clamp01(a1.y);
             const float z = clamp01(a0.z) * clamp01(a1.z), w = clamp01(a0.w) * clamp01(a1.w);
             const float4* o = head4 + (size_t)(k & 7) * H4 + (k & 8 ? halfH4 : 0) + h4;
+            #if PARTS
+            lane_xy = x * o->x + y * o->y; lane_zw = z * o->z + w * o->w;
+            #endif
             #pragma unroll
             for (int q = 0; q < MAXHEADS; ++q, o += OUTB * H4)
                 if (q < heads) { const float4 c = *o; sum[q] = x * c.x + y * c.y + z * c.z + w * c.w; }
@@ -1081,7 +1091,87 @@ def fast_nnue_module():
             for (int d = 16; d; d >>= 1) sum[q] += __shfl_down_sync(0xffffffffu, sum[q], d);
             if (tid % 32 == 0) atomicAdd(part + (size_t)q * N + row, sum[q]);
         }
+        #if PARTS
+        for (int d = 16; d >= 4; d >>= 1) { lane_xy += __shfl_down_sync(0xffffffffu, lane_xy, d); lane_zw += __shfl_down_sync(0xffffffffu, lane_zw, d); }
+        if (tid % 32 < 4) { atomicAdd(lanes + row * 8 + 2 * (tid & 3), lane_xy); atomicAdd(lanes + row * 8 + 2 * (tid & 3) + 1, lane_zw); }
+        #endif
     }
+
+    #if PARTS
+    // --output-form parts16. `lanes` holds each view's share of the main output in 8 parts: pair i belongs to lane (i >> 1) & 7.
+    // The 16 parts of a position and its material feed 16 hidden units, whose output is added to the linear one.
+    struct Form { float r[16][16], b[16], d[12][16], v[OUTB][16]; }; // ThreatTrainer.form
+    __device__ __forceinline__ void hidden_units(
+        const Form* f, const float* lanes, const float* size, int facts, int i, int n, float* x, float* t
+    ) {
+        for (int j = 0; j < 16; ++j) x[j] = lanes[(size_t)(j < 8 ? i : i + n) * 8 + (j & 7)] / size[j];
+        for (int m = 0; m < 16; ++m) {
+            t[m] = f->b[m] + f->d[facts & 3][m] + f->d[4 + (facts >> 2 & 3)][m] + f->d[8 + (facts >> 4)][m];
+            for (int j = 0; j < 16; ++j) t[m] += f->r[m][j] * x[j];
+        }
+    }
+
+    // Adds the hidden layer's output to `part`. `facts` gets three facts of 2 bits about the material, the same for both sides:
+    // pawns apart (3 = 3 or more); pieces equal, one minor for another, worth within 2, more; queens on + 2 * opposite bishops.
+    __global__ void parts_out(
+        const float* __restrict__ lanes, const int* __restrict__ feats, const long long* __restrict__ bucket,
+        const Form* __restrict__ f, const float* __restrict__ size, int* __restrict__ facts, float* __restrict__ part, int n
+    ) {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n) return;
+        int d[6] = {0, 0, 0, 0, 0, 0}, bishops[2] = {0, 0}, dark = 0, queens = 0;
+        for (int k = 0; k < 32; ++k) {
+            const int id = feats[(size_t)i * 32 + k];
+            if (id < 0) break;
+            const int type = id / 64 % 6, theirs = id / 384 % 2;
+            d[type] += theirs ? -1 : 1;
+            if (type == 2) { ++bishops[theirs]; dark ^= (id >> 3 ^ id) & 1; }
+            if (type == 4) queens = 1;
+        }
+        const int minors = d[1] + d[2], worth = 3 * minors + 5 * d[3] + 9 * d[4];
+        const int pieces = !(d[1] | d[2] | d[3] | d[4]) ? 0 : !(minors | d[3] | d[4]) ? 1 : abs(worth) <= 2 ? 2 : 3;
+        const int opposite = bishops[0] == 1 && bishops[1] == 1 && dark;
+        facts[i] = min(abs(d[0]), 3) | pieces << 2 | (queens + 2 * opposite) << 4;
+        float x[16], t[16], y = 0.0f;
+        hidden_units(f, lanes, size, facts[i], i, n, x, t);
+        for (int m = 0; m < 16; ++m) y += clamp01(t[m]) * f->v[bucket[i]][m];
+        part[i] += y;
+    }
+
+    // The gradient of parts_out from the loss's, `dy`: of the hidden layer's numbers, and of each part of the main output in `lane_dy`.
+    __global__ void parts_grad(
+        const float* __restrict__ lanes, const long long* __restrict__ bucket, const Form* __restrict__ f, const float* __restrict__ size,
+        const int* __restrict__ facts, const float* __restrict__ dy, float* __restrict__ lane_dy, Form* __restrict__ grad, int n
+    ) {
+        __shared__ float x[128][16], dt[128][16], dv[128][16];
+        __shared__ int fact[128], set[128];
+        const int tid = threadIdx.x, first = blockIdx.x * 128, i = first + tid, rows = min(128, n - first);
+        if (i < n) {
+            float t[16];
+            fact[tid] = facts[i]; set[tid] = (int)bucket[i];
+            hidden_units(f, lanes, size, facts[i], i, n, x[tid], t);
+            for (int m = 0; m < 16; ++m) {
+                dv[tid][m] = dy[i] * clamp01(t[m]);
+                dt[tid][m] = t[m] > 0.0f && t[m] < 1.0f ? dy[i] * f->v[bucket[i]][m] : 0.0f;
+            }
+            for (int j = 0; j < 16; ++j) {
+                float s = 0.0f;
+                for (int m = 0; m < 16; ++m) s += dt[tid][m] * f->r[m][j];
+                lane_dy[(size_t)(j < 8 ? i : i + n) * 8 + (j & 7)] = s / size[j];
+            }
+        }
+        __syncthreads();
+        for (int e = tid; e < 37 * 16; e += 128) { // number e of Form: row k of its 16 + 1 + 12 + OUTB rows
+            const int k = e >> 4, m = e & 15;
+            float s = 0.0f;
+            for (int p = 0; p < rows; ++p)
+                if (k < 16) s += dt[p][k] * x[p][m];
+                else if (k == 16 || (k < 29 && (fact[p] >> (k - 17) / 4 * 2 & 3) == (k - 17) % 4)) s += dt[p][m];
+                else if (k >= 29 && set[p] == k - 29) s += dv[p][m];
+            atomicAdd((float*)grad + e, s);
+        }
+    }
+    #endif
 
     // For each block of GR rows of `order`: the distinct weight rows they use, and which of them use each one (bit r = the
     // r-th row of the block). A weight row that finds no free slot in the hash table is listed again, which costs a little time.
@@ -1125,6 +1215,9 @@ def fast_nnue_module():
         float* __restrict__ grad_tweight, const int* __restrict__ rows_t, const unsigned long long* __restrict__ mask_t, const int* __restrict__ count_t,
         float* __restrict__ grad_bias, float* __restrict__ grad_head,
         int N, int H, int T, int heads
+        #if PARTS
+        , const float* __restrict__ lane_dy
+        #endif
     ) {
         __shared__ float4 g_lo[GR * GL], g_hi[GR * GL];
         __shared__ unsigned long long live_rows[GL];
@@ -1142,10 +1235,13 @@ def fast_nnue_module():
             for (int r = from; r < to && used; ++r) {
                 const size_t row = order[row0 + r];
                 const float4 a = unpack4_f16(pre_out[row * H4 + h4]), b = unpack4_f16(pre_out[row * H4 + h4 + halfH4]);
-                const float d = dy[(size_t)q * (N / 2) + row % (N / 2)];
+                float d = dy[(size_t)q * (N / 2) + row % (N / 2)], e = d; // of pairs x and y, and of z and w: a lane each
+                #if PARTS
+                if (q == 0) { d += lane_dy[row * 8 + 2 * (h4 & 3)]; e += lane_dy[row * 8 + 2 * (h4 & 3) + 1]; }
+                #endif
                 if (r > from && ((key[row0 + r] ^ key[row0 + r - 1]) & 15)) { HEAD_GRAD(key[row0 + r - 1], t); t = zero; }
                 t.x += d * clamp01(a.x) * clamp01(b.x); t.y += d * clamp01(a.y) * clamp01(b.y);
-                t.z += d * clamp01(a.z) * clamp01(b.z); t.w += d * clamp01(a.w) * clamp01(b.w);
+                t.z += e * clamp01(a.z) * clamp01(b.z); t.w += e * clamp01(a.w) * clamp01(b.w);
             }
             __syncthreads();
             g_lo[worker * GL + lane] = t;
@@ -1169,9 +1265,12 @@ def fast_nnue_module():
             const size_t row = order[row0 + r];
             float4 ga = zero;
             for (int q = 0; q < heads; ++q) {
-                const float d = dy[(size_t)q * (N / 2) + row % (N / 2)];
+                float d = dy[(size_t)q * (N / 2) + row % (N / 2)], e = d;
+                #if PARTS
+                if (q == 0) { d += lane_dy[row * 8 + 2 * (h4 & 3)]; e += lane_dy[row * 8 + 2 * (h4 & 3) + 1]; }
+                #endif
                 const float4 c = head4[(size_t)(q * OUTB + (key[row0 + r] & 7)) * H4 + (key[row0 + r] & 8 ? halfH4 : 0) + h4];
-                ga.x += d * c.x; ga.y += d * c.y; ga.z += d * c.z; ga.w += d * c.w;
+                ga.x += d * c.x; ga.y += d * c.y; ga.z += e * c.z; ga.w += e * c.w;
             }
             const float4 a = unpack4_f16(pre_out[row * H4 + h4]), b = unpack4_f16(pre_out[row * H4 + h4 + halfH4]);
             float4 lo, hi;
@@ -1313,7 +1412,7 @@ def fast_nnue_module():
 
     }
     """
-    mod = cupy.RawModule(code=f"#define GR {BWD_ROWS}\n#define GL {BWD_LANES}\n#define SLOTS 2048\n#define OUTB {OUT_BUCKETS}\n#define MAXHEADS 3\n#define MAXK {max(KING_BUCKET_MAPS)}\n#define MAXT {MAX_THREATS}\n" + code)
+    mod = cupy.RawModule(code=f"#define GR {BWD_ROWS}\n#define GL {BWD_LANES}\n#define SLOTS 2048\n#define OUTB {OUT_BUCKETS}\n#define MAXHEADS 3\n#define MAXK {max(KING_BUCKET_MAPS)}\n#define MAXT {MAX_THREATS}\n#define PARTS {int(parts)}\n" + code)
     return mod
 
 
@@ -1334,11 +1433,12 @@ def fast_nnue_kernels():
 
 
 @functools.cache
-def threat_kernels():
-    """Kernels of a --threat-inputs network, by name, from the same module as fast_nnue_kernels()."""
+def threat_kernels(parts=False):
+    """Kernels of a --threat-inputs network, by name, from the same module as fast_nnue_kernels(); with `parts` from one compiled
+    for --output-form parts16."""
     names = ("decode_full_threats", "row_keys", "threat_net_fwd", "head_losses", "group_rows", "threat_net_bwd",
-             "update_factorized", "update_table")
-    return {n: fast_nnue_module().get_function(n) for n in names}
+             "update_factorized", "update_table") + (("parts_out", "parts_grad") if parts else ())
+    return {n: fast_nnue_module(parts).get_function(n) for n in names}
 
 
 def ptr(t):
@@ -1403,6 +1503,10 @@ def curve_tensor(rows, dev):
     return torch.tensor([[SCALE / s, o / s] for s, o in rows], dtype=torch.float32, device=dev)
 
 
+FORM_LR = 5.0   # the learning rate of the numbers of --output-form, which start from nothing, over the others'
+FORM_CLIP = 3.9  # their limit; the engine takes 4.0
+
+
 class ThreatTrainer:
     """Trains a --threat-inputs network by launching its kernels directly: through autograd and torch's optimizer, Python
     took longer to issue a step than a 5080 takes to run it.
@@ -1412,7 +1516,8 @@ class ThreatTrainer:
     bias). Gradients live here, zero between steps. So do the half-precision weights the forward pass reads: they are
     current only while nothing else writes the parameters, so call refresh() after anything that does.
 
-    `ft_decay` is AdamW's decoupled decay, on the piece weights only (base_ft and bucket_ft)."""
+    `ft_decay` is AdamW's decoupled decay, on the piece weights only (base_ft and bucket_ft). The numbers of --output-form are a
+    second flat array, `form`, laid out as the kernels' struct Form."""
 
     def __init__(self, net, opt, ema_params, decay, head_weights, ft_decay=0.0):
         self.net, self.opt, self.ema_weight, self.dev = net, opt, 1.0 - decay, net.ft_bias.device
@@ -1424,32 +1529,38 @@ class ThreatTrainer:
         where = {p: i for i, p in enumerate(net.parameters())}
         tables = [net.base_ft, net.bucket_ft, net.full_threats]
         small = [x.weight for x in heads] + [x.bias for x in heads] + [net.ft_bias]
-        assert set(where) == set(tables + small)
+        form = [net.extra_r, net.extra_b, net.extra_d, net.extra_v] if net.output_form else []
+        arrays = [small, form] if form else [small]
+        assert set(where) == set(tables + small + form)
         opt.step()  # does nothing without gradients, but the learning-rate schedule warns if it never happens
         started = [int(opt.state[p]["step"].item()) if opt.state[p] else 0 for p in where]
         assert len(set(started)) == 1
         self.steps = started[0]
         self.counts = torch.full((len(where),), float(self.steps), device=self.dev)
-        moments = [[opt.state[p][k] if opt.state[p] else torch.zeros_like(p) for p in tables + small] for k in ("exp_avg", "exp_avg_sq")]
-        ema = [ema_params[where[p]] for p in tables + small] if ema_params is not None else None
+        moments = [[opt.state[p][k] if opt.state[p] else torch.zeros_like(p) for p in tables + small + form] for k in ("exp_avg", "exp_avg_sq")]
+        ema = [ema_params[where[p]] for p in tables + small + form] if ema_params is not None else None
 
         def flat(tensors):
             whole = torch.cat([x.detach().reshape(-1) for x in tensors])
             return whole, [v.view_as(x) for v, x in zip(whole.split([x.numel() for x in tensors]), tensors)]
-        self.small, views = flat(small)
-        for p, v in zip(small, views):
-            p.data = v
-        columns = []  # exp_avg, exp_avg_sq and EMA, each as [base_ft, bucket_ft, full_threats, small]
+        wholes = []
+        for tensors in arrays:
+            whole, views = flat(tensors)
+            wholes.append(whole)
+            for p, v in zip(tensors, views):
+                p.data = v
+        self.small, self.form = wholes[0], wholes[1] if form else None
+        columns = []  # exp_avg, exp_avg_sq and EMA, each as [base_ft, bucket_ft, full_threats, small] and form
         for i, column in enumerate(moments + ([ema] if ema else [])):
-            whole, views = flat(column[3:])
-            columns.append(column[:3] + [whole])
-            for p, v in zip(tables + small, column[:3] + views):
+            flats = [flat(x) for x in (column[3:3 + len(small)], column[3 + len(small):]) if x]
+            columns.append(column[:3] + [whole for whole, _ in flats])
+            for p, v in zip(tables + small + form, column[:3] + [v for _, views in flats for v in views]):
                 if i == 2:
                     ema_params[where[p]] = v
                 else:
                     opt.state[p].update({("exp_avg", "exp_avg_sq")[i]: v, "step": self.counts[where[p]]})
         self.state = [[ptr(w), *map(ptr, rest), *([] if ema else [np.uint64(0)])]
-                      for w, *rest in zip([p.detach() for p in tables] + [self.small], *columns)]
+                      for w, *rest in zip([p.detach() for p in tables] + wholes, *columns)]
         self.keep = columns
         self.grad = torch.zeros((net.king_buckets * PAD, self.h), device=self.dev)
         self.threat_grad, self.small_grad = torch.zeros_like(net.full_threats), torch.zeros_like(self.small)
@@ -1457,7 +1568,13 @@ class ThreatTrainer:
         self.loss_sums = torch.zeros(3, dtype=torch.float64, device=self.dev)  # of each head, over the positions seen
         self.rows = 0
         self.curve = None  # curve_tensor() of --output-curve
+        if form:
+            self.form_grad, self.sized = torch.zeros_like(self.form), bool(net.part_size.any())
         self.refresh()
+
+    @property
+    def run(self):
+        return threat_kernels() if self.form is None else threat_kernels(True)
 
     def refresh(self):
         with torch.no_grad():
@@ -1479,19 +1596,33 @@ class ThreatTrainer:
         self.key, self.pre = new(n, torch.uint8), new((n, self.h), torch.float16)
         self.part, self.dy = new(heads * n, torch.float32), new(heads * (n // 2), torch.float32)
         self.pieces, self.threats = lists(32), lists(MAX_THREATS)
+        if self.form is not None:
+            self.lanes, self.lane_dy, self.facts = new((n, 8), torch.float32), new((n, 8), torch.float32), new(n // 2, torch.int32)
+
+    def _form_output(self, ids, bucket, n):
+        """Adds the hidden layer of --output-form to the main head's sums."""
+        net = self.net
+        if net.training and not self.sized:  # the parts are read in units of their usual size in the first batch
+            net.part_size.copy_(self.lanes[:n].view(2, n // 2, 8).square().mean(1).sqrt().clamp_min(1e-3).view(16))
+            self.sized = True
+        self.run["parts_out"](((n // 2 + 255) // 256,), (256,), (
+            ptr(self.lanes), ptr(ids), ptr(bucket), ptr(self.form), ptr(net.part_size), ptr(self.facts), ptr(self.part), n // 2))
 
     def forward(self, ids, threat_ids, bucket, targets):
         """Adds the batch's losses to loss_sums and leaves what backward() needs. `targets` are the heads' in their order."""
-        n, h, t, heads, run = ids.shape[0], self.h, self.t, len(self.head_weights), threat_kernels()
+        n, h, t, heads, run = ids.shape[0], self.h, self.t, len(self.head_weights), self.run
         if n > self.rows:
             self._make_room(n)
         weights, biases = ptr(self.small), np.uint64(self.small.data_ptr() + 4 * heads * OUT_BUCKETS * h)
         ft_bias = np.uint64(int(biases) + 4 * heads * OUT_BUCKETS)
         run["row_keys"](((n + 255) // 256,), (256,), (ptr(ids), ptr(bucket), ptr(self.key), n))
         key, order = torch.sort(self.key[:n])
+        lanes = () if self.form is None else (ptr(self.lanes.zero_()),)
         run["threat_net_fwd"]((n, (h // 8 + 127) // 128), (128,), (
             ptr(order), ptr(ids), ptr(threat_ids), ptr(key), ptr(self.half), ptr(self.threat_half), ft_bias, weights,
-            ptr(self.pre), ptr(self.part), n, h // 4, t // 4, heads))
+            ptr(self.pre), ptr(self.part), n, h // 4, t // 4, heads, *lanes))
+        if lanes:
+            self._form_output(ids, bucket, n)
         slots = range(3)
         grad_bias = np.uint64(self.small_grad.data_ptr() + 4 * heads * OUT_BUCKETS * h)
         loss, extra = (run["head_losses"], ()) if self.curve is None else (curve_kernel(), (ptr(self.curve),))
@@ -1499,29 +1630,33 @@ class ThreatTrainer:
             ptr(self.part), biases, ptr(bucket), *(ptr(targets[q]) if q < heads else np.uint64(0) for q in slots),
             *(np.float32(self.head_weights[q] if q < heads else 0) for q in slots),
             ptr(self.dy), grad_bias, ptr(self.loss_sums), n // 2, heads, *extra))
-        return ids, threat_ids, key, order
+        return ids, threat_ids, key, order, bucket
 
-    def backward(self, ids, threat_ids, key, order):
+    def backward(self, ids, threat_ids, key, order, bucket):
         """Adds the gradients to grad, threat_grad and small_grad."""
-        n, h, t, heads, run = ids.shape[0], self.h, self.t, len(self.head_weights), threat_kernels()
+        n, h, t, heads, run = ids.shape[0], self.h, self.t, len(self.head_weights), self.run
         blocks = (n + BWD_ROWS - 1) // BWD_ROWS
         for feats, lists in ((ids, self.pieces), (threat_ids, self.threats)):
             run["group_rows"]((blocks,), (256,), (ptr(order), ptr(feats), *map(ptr, lists), n, feats.shape[1]))
         ft_bias = np.uint64(self.small_grad.data_ptr() + 4 * heads * OUT_BUCKETS * (h + 1))
+        lane_dy = () if self.form is None else (ptr(self.lane_dy),)
+        if lane_dy:
+            run["parts_grad"](((n // 2 + 127) // 128,), (128,), (
+                ptr(self.lanes), ptr(bucket), ptr(self.form), ptr(self.net.part_size), ptr(self.facts), ptr(self.dy), *lane_dy, ptr(self.form_grad), n // 2))
         run["threat_net_bwd"]((blocks, (h // 8 + BWD_LANES - 1) // BWD_LANES), (256,), (
             ptr(order), ptr(key), ptr(self.pre), ptr(self.small), ptr(self.dy), ptr(self.grad), *map(ptr, self.pieces),
-            ptr(self.threat_grad), *map(ptr, self.threats), ft_bias, ptr(self.small_grad), n, h, t, heads))
+            ptr(self.threat_grad), *map(ptr, self.threats), ft_bias, ptr(self.small_grad), n, h, t, heads, *lane_dy))
 
     def update(self):
         """Adam, clip and EMA, and the gradients back to zero, in one pass over each table."""
         self.steps += 1
         self.counts += 1
-        group, run, net = self.opt.param_groups[0], threat_kernels(), self.net
+        group, run, net = self.opt.param_groups[0], self.run, self.net
         beta1, beta2 = group["betas"]
         scalars = [np.float32(x) for x in (group["lr"] / (1 - beta1 ** self.steps), beta1, beta2,
                                            math.sqrt(1 - beta2 ** self.steps), group["eps"])]
         ema = np.float32(self.ema_weight)
-        base, residual, threats, small = self.state
+        base, residual, threats, small, *form = self.state
         n4 = net.base_ft.numel() // 4
         run["update_factorized"](((n4 + 255) // 256,), (256,), (
             *base, *residual, ptr(self.grad), ptr(self.half), net.king_buckets, n4, np.float32(1 - group["lr"] * self.ft_decay),
@@ -1532,6 +1667,11 @@ class ThreatTrainer:
         n4 = self.small.numel() // 4
         run["update_table"](((n4 + 255) // 256,), (256,), (
             *small, ptr(self.small_grad), np.uint64(0), n4, net.out.weight.numel() // 4, *scalars, np.float32(1.98), ema))
+        if form:
+            n4 = self.form.numel() // 4
+            run["update_table"](((n4 + 255) // 256,), (256,), (
+                *form[0], ptr(self.form_grad), np.uint64(0), n4, n4, scalars[0] * np.float32(FORM_LR), *scalars[1:], np.float32(FORM_CLIP), ema))
+            net.clip_form()
 
 
 def threat_tables():
@@ -1765,7 +1905,7 @@ class SCReLU(torch.autograd.Function):
 class Net(torch.nn.Module):
     def __init__(self, hidden, aux=False, policy=False, teacher=False, dense=True,
                  king_buckets=0, pairwise=False, out_buckets=1, mlp=False, threat_hidden=0, threat_vocab=3072,
-                 threat_inputs=0):
+                 threat_inputs=0, output_form=None):
         super().__init__()
         self.dense = dense
         self.king_buckets = king_buckets
@@ -1832,6 +1972,21 @@ class Net(torch.nn.Module):
         # the first layer's initialisation, so a run with a teacher starts from the same weights
         # as one without.
         self.teach = torch.nn.Linear(out_dim, out_buckets if threat_inputs > 0 else 1) if teacher else None
+        # parts16: a small hidden layer beside the main output, on the output's own part sums and the material (see parts_out in
+        # fast_nnue_module). It starts as nothing, and only the ThreatTrainer computes it.
+        self.output_form = output_form
+        if output_form:
+            assert threat_inputs > 0, "--output-form requires --threat-inputs"
+            self.extra_r = torch.nn.Parameter(torch.empty(16, 16).uniform_(-0.25, 0.25))
+            self.extra_b = torch.nn.Parameter(torch.empty(16).uniform_(0.1, 0.9))
+            self.extra_d = torch.nn.Parameter(torch.zeros(12, 16))
+            self.extra_v = torch.nn.Parameter(torch.zeros(out_buckets, 16))
+            self.register_buffer("part_size", torch.zeros(16))
+
+    def clip_form(self):
+        """Keeps extra_r / part_size within the engine's +-2."""
+        with torch.no_grad():
+            self.extra_r.copy_(torch.clamp(self.extra_r, -2 * self.part_size, 2 * self.part_size))
 
     def _heads(self, hidden, ob=None):
         if self.mlp:
@@ -1932,6 +2087,21 @@ class Net(torch.nn.Module):
             if self.full_threats is not None:
                 self.full_threats.clamp_(-THREAT_CLIP, THREAT_CLIP)
             (self.l1_w if self.mlp else self.out.weight).clamp_(-1.98, 1.98)
+            if self.output_form:
+                self.clip_form()
+
+
+def form_numbers(net):
+    """The numbers of --output-form as src/nnue.cpp reads them, each with its type: weights [16, 16] in steps of 2^-10, offsets [16],
+    offsets by material [12, 16], output weights [out_buckets, 16] in steps of 2^-10. The engine's hidden layer reads a part sum >> 12
+    and clamps its own sums >> 10. Both round down, so the offsets carry half a step for each."""
+    unit = QA * QA * QB / 4096
+    weights = torch.round(net.extra_r.double() / net.part_size * 1024)
+    offsets = torch.round(net.extra_b.double() * unit * 1024 + weights.sum(1) / 2 + 512)
+    material, out = torch.round(net.extra_d.double() * unit * 1024), torch.round(net.extra_v.double() * 1024)
+    if weights.abs().max() > 2048 or max(offsets.abs().max(), material.abs().max()) > 1 << 22 or out.abs().max() > 32767:
+        raise ValueError("--output-form: a number is outside the engine's limits")
+    return (weights, "<i2"), (offsets, "<i4"), (material, "<i4"), (out, "<i2")
 
 
 def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, out_buckets=1, mlp=False, threat_hidden=0, threat_vocab=3072):
@@ -1984,7 +2154,7 @@ def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, o
         out_b = torch.round(net.out.bias * (QA * QB)).to(torch.int32).cpu().numpy()  # [out_buckets]
         with open(path, "wb") as f:
             threats = net.full_threats
-            f.write(b"CSNO" if threats is None else b"CSNF")
+            f.write(b"CSNO" if threats is None else b"CSNP" if net.output_form else b"CSNF")
             f.write(struct.pack("<iii", hidden, king_buckets, out_buckets))
             if threats is not None:
                 f.write(struct.pack("<i", threats.shape[1]))
@@ -1995,6 +2165,9 @@ def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, o
                 f.write(torch.round(threats * QA).to(torch.int8).cpu().numpy().tobytes())
             f.write(out_w.astype("<i2").tobytes())
             f.write(out_b.astype("<i4").tobytes())
+            if net.output_form:
+                for numbers, kind in form_numbers(net):
+                    f.write(numbers.detach().cpu().numpy().astype(kind).tobytes())
         return
     out_w = torch.round(net.out.weight[0] * QB).to(torch.int16).cpu().numpy()
     out_b = int(round(net.out.bias.item() * QA * QB))
@@ -2010,6 +2183,21 @@ def export(net, path, mirror, king_buckets=0, bucket_map=None, pairwise=False, o
         f.write(ft_b.astype("<i2").tobytes())
         f.write(out_w.astype("<i2").tobytes())
         f.write(struct.pack("<i", out_b))
+
+
+def order_pairs(state, order):
+    """Moves the unit pairs of a --threat-inputs network's state: the old pair order[i] goes to place i. No value changes, but
+    places decide which pairs share a part sum of --output-form. The pairs that the threats feed must stay the first ones."""
+    half, fed = state["ft_bias"].shape[0] // 2, state["full_threats"].shape[1] // 2
+    order = torch.as_tensor(order, dtype=torch.long, device=state["ft_bias"].device)
+    if not torch.equal(order.sort().values, torch.arange(half, device=order.device)) or (order[:fed] >= fed).any():
+        raise SystemExit("--pair-order: not an order of all pairs that keeps the threat-fed ones first")
+    units, columns = torch.cat([order, order + half]), torch.cat([order[:fed], order[:fed] + fed])
+    for name, value in state.items():
+        if name == "full_threats":
+            state[name] = value[:, columns]
+        elif value.shape[-1] == 2 * half:
+            state[name] = value[..., units]
 
 
 SHARD_COLS = {"occ": np.uint64, "pcs": np.uint8, "white": np.int8, "scores": np.float32, "results": np.float32,
@@ -2058,6 +2246,11 @@ def start_conflict(saved, args):
         return f"--output-curve {curve}, not {args.output_curve}"
     if args.resume and decay != args.ft_decay:
         return f"--ft-decay {decay}, not {args.ft_decay}"
+    form = saved.get("output_form")
+    if form != args.output_form and (args.resume or form):
+        return f"--output-form {form}, not {args.output_form}"
+    if form and args.pair_order and not args.resume:
+        return f"--output-form {form}, so its pairs must stay where they are: no --pair-order"
     return None
 
 
@@ -2110,7 +2303,7 @@ def train_streaming(args):
     need_t = (args.teacher_col_weight > 0 or args.teacher_blend > 0)
     net = Net(args.hidden, aux=args.aux_weight > 0, teacher=args.teacher_col_weight > 0, dense=args.ft == "dense",
               king_buckets=args.king_buckets, pairwise=args.pairwise, out_buckets=args.out_buckets, mlp=args.mlp, threat_hidden=args.threat_hidden, threat_vocab=args.threat_vocab,
-              threat_inputs=args.threat_inputs).to(dev)
+              threat_inputs=args.threat_inputs, output_form=args.output_form).to(dev)
     opt = torch.optim.Adam(net.parameters(), lr=args.lr, fused=(args.king_buckets > 0))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     first_epoch = 1
@@ -2145,6 +2338,9 @@ def train_streaming(args):
         del state
     elif args.init_pt:
         state = torch.load(args.init_pt, map_location=dev)
+        if args.pair_order:
+            order_pairs(state["net"], np.load(args.pair_order))
+            print(f"  init-pt: unit pairs put in the order of {args.pair_order}", flush=True)
         missing, unexpected = net.load_state_dict(state["net"], strict=False)
         if missing:
             print(f"  init-pt: freshly initialized new head params: {missing}", flush=True)
@@ -2389,6 +2585,10 @@ def main():
     ap.add_argument("--output-curve", metavar="FILE",
                     help="with --threat-inputs and --lambda 0: JSON with \"curve\", a pair S, o for each output bucket. The main head's points become "
                          "the mean of sigmoid((v - o) / S) and sigmoid((v + o) / S) of its value v = 400 x output (tables in nnue/curves)")
+    ap.add_argument("--output-form", choices=("parts16",),
+                    help="with --threat-inputs: 16 hidden units beside the main output, fed by 16 part sums of it and the material (exports CSNP)")
+    ap.add_argument("--pair-order", metavar="FILE",
+                    help="with --output-form and --init-pt: a .npy with the old unit pair for each new place, which decides what pairs share a part sum")
     ap.add_argument("--out-buckets", type=int, default=1, choices=(1, 4, 8),
                     help="material output buckets (with --pairwise, exports CSNO)")
     ap.add_argument("--init-pt", default=None,
@@ -2415,6 +2615,10 @@ def main():
     streams_threats = bool(args.shards) and args.threat_inputs > 0
     if args.ft_decay and not streams_threats:
         ap.error("--ft-decay needs --shards and --threat-inputs")
+    if args.output_form and not streams_threats:
+        ap.error("--output-form needs --shards and --threat-inputs")
+    if args.pair_order and not (args.output_form and args.init_pt):
+        ap.error("--pair-order needs --output-form and --init-pt")
     if args.output_curve is not None:
         if not streams_threats or args.lam != 0 or args.teacher_blend > 0:  # scores and the teacher give points by sigmoid(value / 400)
             ap.error("--output-curve needs --shards, --threat-inputs and --lambda 0, and takes no --teacher-blend")
