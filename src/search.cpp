@@ -166,20 +166,23 @@ PARAM(TtKeep, 5, 0, 16) // plies deeper at which a table entry survives a new re
 PARAM(DrawLeaf, 1, 0, 1) // 1: a repetition or the fiftieth move at the horizon scores 0, not the eval
 PARAM(FiftyCut, 90, 0, 100) // no table cutoffs from this many half-moves without progress on; 0: always allowed
 // The clock without moves to go. Shares and factors are in 1/1024.
-PARAM(TmMoves, 21, 8, 80) // a move's plan is this part of the clock ...
-PARAM(TmInc, 968, 0, 1536) // ... and this share of the increment
+PARAM(TmMoves, 19, 8, 80) // a move's plan is this part of the clock ...
+PARAM(TmInc, 1068, 0, 1536) // ... and this share of the increment
 PARAM(TmHard, 4096, 1024, 10240) // the hard limit over the plan
 PARAM(TmPhase, -200, -1024, 1024) // the plan changes by this with 32 pieces and by the opposite with none; negative: a shorter plan with many pieces
-PARAM(TmPly, -200, -1024, 1024) // and by this at ply 0 and the opposite from ply 160 on; negative: a shorter plan early in the game
-PARAM(TmLead, 512, -1024, 1024) // a longer plan with more time left than the opponent, by this when it has none
+PARAM(TmPly, -100, -1024, 1024) // and by this at ply 0 and the opposite from ply 160 on; negative: a shorter plan early in the game
+PARAM(TmLead, 768, -1024, 1024) // a longer plan with more time left than the opponent, by this when it has none
 // The factors on any plan: by how many iterations the best move has held, and by the share s of the nodes it took.
-PARAM(TmStab0, 3072, 512, 5120)
-PARAM(TmStab1, 1309, 512, 2560)
+PARAM(TmStab0, 2816, 512, 5120)
+PARAM(TmStab1, 1269, 512, 2560)
 PARAM(TmStab2, 922, 256, 2048)
-PARAM(TmStab3, 759, 256, 2048)
-PARAM(TmStab4, 672, 256, 2048)
-PARAM(TmShareAt, 1347, 1025, 3072) // (TmShareAt - s) * TmShareMul
-PARAM(TmShareMul, 1664, 0, 4096)
+PARAM(TmStab3, 789, 256, 2048)
+PARAM(TmStab4, 720, 256, 2048)
+PARAM(TmRise, 121, 20, 1000) // a score this much above the last iteration's halves the time, one 100 below doubles it, ...
+PARAM(TmSwing, 824, 0, 2048) // ... within this many 1024ths of a doubling
+PARAM(TmFall, 256, 0, 2048) // 1024ths of a doubling for each 100 that the score lies below that of this side's last move, up to 200 either way
+PARAM(TmShareAt, 1522, 1025, 3072) // (TmShareAt - s) * TmShareMul
+PARAM(TmShareMul, 1549, 0, 4096)
 constexpr int ProbCutMargin = 280; // raw eval units above beta
 PARAM(ProbCutDepth, 6, 5, 12) // the least depth with ProbCut
 PARAM(ProbCutSee, 42, 0, 100) // SEE hundredths asked per raw unit between the static eval and the ProbCut bound
@@ -1434,6 +1437,8 @@ struct Searcher {
     }
 };
 
+int lastScore[2] = {VALUE_INF, VALUE_INF}; // each side's score at its last move of this game, VALUE_INF before the first
+
 } // namespace
 
 #ifdef TUNE
@@ -1465,6 +1470,7 @@ int Search::unscaled(int score, int pieces) {
 
 void Search::clear() {
     TT.clear();
+    lastScore[WHITE] = lastScore[BLACK] = VALUE_INF;
     std::fill(&mainContHist[0][0], &mainContHist[0][0] + ContHistStride * ContHistStride, 0);
     std::fill(&mainCorrHist[0][0], &mainCorrHist[0][0] + 2 * CorrHistSize, 0);
     std::fill(&mainNonPawnCorrHist[0][0][0], &mainNonPawnCorrHist[0][0][0] + 4 * CorrHistSize, 0);
@@ -1543,11 +1549,17 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
             stability = result.best == prevBest ? std::min(stability + 1, 4) : 0;
             prevBest = result.best;
             double scale = StabilityScale[stability] / 1024.0;
-            if (depth > 1) // a 100 cp drop doubles the time, a 100 cp rise halves it
-                scale *= std::exp2(std::clamp(prevScore - score, -100, 100) / 100.0);
+            double octaves = 0;
+            if (depth > 1) {
+                const int drop = prevScore - score;
+                octaves = std::clamp(drop / double(drop > 0 ? 100 : TmRise), -TmSwing / 1024.0, TmSwing / 1024.0);
+            }
+            if (const int last = lastScore[pos.side_to_move()]; last != VALUE_INF)
+                octaves += std::clamp(last - score, -200, 200) / 100.0 * TmFall / 1024.0;
+            scale *= std::exp2(octaves);
             // Node-based (after Alexandria and Ethereal): the share of this search's nodes spent under
             // the best move. A clear choice takes most of them and stops sooner, a close one takes
-            // longer. 1.0 at a share of 0.7, so the average time stays about the same.
+            // longer. 1.0 at a share of 0.82.
             if (depth > 7 && s.nodes && result.best != MOVE_NONE)
                 scale *= std::max(0.0, TmShareAt / 1024.0 - double(s.rootNodes[from_sq(result.best)][to_sq(result.best)]) / double(s.nodes)) * TmShareMul / 1024.0;
             s.softLimit = std::max<int64_t>(1, std::min(s.hardLimit, int64_t(double(s.baseSoft) * scale)));
@@ -1567,6 +1579,7 @@ SearchResult Search::think(Position& pos, const SearchLimits& limits, bool verbo
 
     if (result.best == MOVE_NONE)
         result.best = s.first_legal_move();
+    lastScore[pos.side_to_move()] = result.score;
     result.nodes = s.nodes;
     for (const auto& h : helpers)
         result.nodes += h->nodes;
