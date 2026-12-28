@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" role="img" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<title>ChessSI rose from 3420 to 3710 between 2026-11-01 and 2026-12-25</title>
+<rect width="760" height="380" rx="6" fill="#ffffff"/>
+<text x="16.0" y="28.0" font-size="17" font-weight="600" fill="#191919" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">ChessSI's measured strength</text>
+<text x="16.0" y="49.0" font-size="13" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">Our estimate on the CCRL Blitz scale. Vertical bars show the margin of error.</text>
+<line x1="56" x2="694" y1="340.0" y2="340.0" stroke="#e7e7e7"/>
+<text x="46.0" y="344.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3300</text>
+<line x1="56" x2="694" y1="288.8" y2="288.8" stroke="#e7e7e7"/>
+<text x="46.0" y="292.8" font-size="12" font-weight="400" fill="#666666" text-anchor="end" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3400</text>
+<line x1="56" x2="694" y1="237.6" y2="237.6" stroke="#e7e7e7"/>
+<text x="46.0" y="241.6" font-size="12" font-weight="400" fill="#666666" text-anchor="end" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3500</text>
+<line x1="56" x2="694" y1="186.4" y2="186.4" stroke="#e7e7e7"/>
+<text x="46.0" y="190.4" font-size="12" font-weight="400" fill="#666666" text-anchor="end" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3600</text>
+<line x1="56" x2="694" y1="135.2" y2="135.2" stroke="#e7e7e7"/>
+<text x="46.0" y="139.2" font-size="12" font-weight="400" fill="#666666" text-anchor="end" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3700</text>
+<line x1="56" x2="694" y1="84.0" y2="84.0" stroke="#e7e7e7"/>
+<text x="46.0" y="88.0" font-size="12" font-weight="400" fill="#666666" text-anchor="end" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3800</text>
+<line x1="56" x2="694" y1="89.1" y2="89.1" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="60.0" y="107.1" font-size="12" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">First place on the CCRL Blitz list, about 3790 (November 2026)</text>
+<text x="56.0" y="366.0" font-size="12" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">November</text>
+<text x="410.4" y="366.0" font-size="12" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">December</text>
+<line x1="56.0" x2="56.0" y1="267.8" y2="289.3" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="79.6" x2="79.6" y1="236.1" y2="257.6" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="351.4" x2="351.4" y1="201.8" y2="222.2" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="481.3" x2="481.3" y1="185.4" y2="205.9" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="611.3" x2="611.3" y1="158.2" y2="179.7" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="623.1" x2="623.1" y1="148.0" y2="169.5" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="670.4" x2="670.4" y1="136.7" y2="158.2" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="694.0" x2="694.0" y1="118.3" y2="141.9" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<polyline points="56.0,278.6 79.6,246.8 351.4,212.0 481.3,195.6 611.3,169.0 623.1,158.8 670.4,147.5 694.0,130.1" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="56.0" cy="278.6" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-11-01: 3420 ± 21</title></circle>
+<circle cx="79.6" cy="246.8" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-11-03: 3482 ± 21</title></circle>
+<circle cx="351.4" cy="212.0" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-11-26: 3550 ± 20</title></circle>
+<circle cx="481.3" cy="195.6" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-07: 3582 ± 20</title></circle>
+<circle cx="611.3" cy="169.0" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-18: 3634 ± 21</title></circle>
+<circle cx="623.1" cy="158.8" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-19: 3654 ± 21</title></circle>
+<circle cx="670.4" cy="147.5" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-23: 3676 ± 21</title></circle>
+<circle cx="694.0" cy="130.1" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-25: 3710 ± 23</title></circle>
+<text x="66.0" y="294.6" font-size="14" font-weight="600" fill="#191919" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3420</text>
+<text x="704.0" y="135.1" font-size="14" font-weight="600" fill="#191919" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3710</text>
+</svg>
