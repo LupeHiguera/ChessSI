@@ -25,14 +25,18 @@ Since the engine of that rating:
 | Threat updates that nothing reads are skipped | 2.8% faster, same moves |
 | Three search settings (package G) | +6.7 ± 5.2 Elo at 10+0.1 |
 | net52 | +8.5 ± 6.1 Elo at 10+0.1 |
+| Ten clock settings | +9.1 ± 6.5 Elo at 10+0.1 |
 
-What did not work: net51, the same recipe with more games, lost to net50 (-7.5 ± 8.0).
+What did not work: net51, the same recipe with more games, lost to net50 (-7.5 ± 8.0). Three networks with other training targets (net53 to net55) missed their marks
+before any match. A package of 47 settings from the big screen lost (-18.1 ± 11.6), because its clock and
+its search settings clash.
 
 A weak spot under study: with sixteen times the nodes for each move, ChessSI loses more of its lead than Halogen does against the same opponent.
 
 ### Next
 
-- The screen of 157 search terms on both graphics cards, then one match of the best ones.
+- The new clock in longer games (750 pairs at 60+0.6).
+- One more match for the screen's 37 search settings, in a faster build.
 - Finding out whether the loss in long searches comes from our search.
 
 ## Rating history
