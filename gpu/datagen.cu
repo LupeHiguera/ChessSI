@@ -38,6 +38,9 @@ typedef unsigned char u8;
 #define TT_BITS 16     // 65,536 entries of 16 bytes: 1 MB per game, like gpu/ref.cpp (GPU_TT_BITS sets it)
 #endif
 #define ACC_SLOTS (MAX_PLY + 2)
+#ifndef EVC_BITS
+#define EVC_BITS 15 // log2 of the evaluation cache's entries: 256 KB a game; 0: no cache
+#endif
 #define MAX_SAMPLES 400
 #define MAX_PLIES 400
 #define WIN_SCORE 2500
@@ -149,6 +152,12 @@ struct Tables {
     // cleared when halving leaves the block all zero. Every non-zero entry's block is marked, so the
     // halving before each search can skip the rest: halving zero is a no-op, so the values are the same.
     unsigned chMask[CH_WORDS];
+#if EVC_BITS
+    // Raw network outputs by position key: the key's low 48 bits and the int16 output. A 5,000-node search comes back to
+    // most of its positions (deeper iterations, the next ply's search, quiescence has no table): 59% of the evaluations
+    // of 40 games hit with 2^13 entries. The output depends on the pieces and the side to move only, so a hit is exact.
+    u64 evc[1 << EVC_BITS];
+#endif
     u8 gen; // zero-initialized by the host; Search::clear keeps the generation
 };
 
@@ -157,6 +166,9 @@ struct Game {
     u64 byType[6], byColor[2];
     u8 board[64];
     int stm, fullmove, nstates, accTop;
+#ifdef LAZY_ACC
+    u64 accDelta[ACC_SLOTS]; // the update a slot still waits for (pack_delta), 0 when its accumulator is computed
+#endif
     StateInfo states[MAX_STATES];
     // Search (struct Searcher in src/search.cpp); only pv[0][0] and pvLength[0] > 0 are ever read
     u64 nodes, nodeLimit;
@@ -717,7 +729,7 @@ __device__ __forceinline__ int nth_bit(u64 b, int n) { // the n-th set bit, 64 i
     }
     return s;
 }
-__device__ __noinline__ int full_threat_pairwise(const Game* g, const Net& net, const short* a, const short* owBase, int part) {
+__device__ __noinline__ int full_threat_pairwise(const Game* g, const Net net, const short* a, const short* owBase, int part) {
     static_assert(FULL_THREATS == 256 && H % 512 == 0, "each lane sums four units of each half");
     const signed char* rows = (const signed char*)(net.outw + OUT_BUCKETS * H);
     const u16* edge = (const u16*)(rows + (size_t)THREAT_INPUTS * FULL_THREATS);
@@ -878,6 +890,25 @@ __device__ int evaluate(const Game* g, const Net& net, const short* acc) {
     constexpr int halfTotal = halfH;
 #endif
     const short* owBase = net.outw + (size_t)ob * (2 * halfTotal);
+#if defined(FULL_THREATS) && FULL_THREATS == 256 && H == 1024 && !defined(THREAT_HIDDEN) && !defined(SCALAR_EVAL)
+    // The first 128 pairs are evaluated with threats below. Split the remaining 384 evenly.
+    for (int half = 0; half < 2; ++half) {
+        const int persp = half == 0 ? g->stm : g->stm ^ 1;
+        const short* first = a + persp * H;
+        const short* second = first + halfH;
+        const short* weights = owBase + half * halfTotal;
+        const int i = 128 + 8 * lane_id();
+        const uint4 p = load8(first + i), q = load8(second + i), w = load8(weights + i);
+        part = pairwise2(p.x, q.x, w.x, part);
+        part = pairwise2(p.y, q.y, w.y, part);
+        part = pairwise2(p.z, q.z, w.z, part);
+        part = pairwise2(p.w, q.w, w.w, part);
+        const int k = 384 + 4 * lane_id();
+        const uint2 u = *(const uint2*)(first + k), v = *(const uint2*)(second + k), t = *(const uint2*)(weights + k);
+        part = pairwise2(u.x, v.x, t.x, part);
+        part = pairwise2(u.y, v.y, t.y, part);
+    }
+#else
     for (int half = 0; half < 2; ++half) {
         int persp = half == 0 ? g->stm : g->stm ^ 1;
         for (int c = 0; c < halfUnits; c += 8) {
@@ -904,6 +935,7 @@ __device__ int evaluate(const Game* g, const Net& net, const short* acc) {
 #endif
         }
     }
+#endif
 #ifdef THREAT_HIDDEN
     part = threat_pairwise(g, net, owBase, part);
 #endif
@@ -942,6 +974,48 @@ __device__ int evaluate(const Game* g, const Net& net, const short* acc) {
 // Board edits. do_move and undo_move read the position with every lane, and after a __syncwarp() one lane toggles
 // the moved pieces in place (xor_piece: a type word and a color word each), so no lane can see a half-done update
 // (the lanes of a warp are not guaranteed to run in lockstep) and the next __syncwarp() publishes it.
+#ifdef LAZY_ACC
+#define ACC_PENDING (1ULL << 63)
+#define ACC_REFRESH (1ULL << 52) // the king changed its half or bucket: bit 53 names the side whose view is rebuilt
+__device__ __forceinline__ u64 pack_delta(const Delta& d) {
+    u64 w = ACC_PENDING | (u64)(d.n - 2);
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        if (k < d.n) w |= (u64)d.piece[k] << (2 + 4 * k) | (u64)d.sq[k] << (18 + 6 * k);
+    return w | (u64)(d.flipW != 0) << 42 | (u64)(d.flipB != 0) << 43 | (u64)d.kbW << 44 | (u64)d.kbB << 48;
+}
+__device__ __forceinline__ Delta unpack_delta(u64 w) {
+    Delta d;
+    d.n = 2 + (int)(w & 3);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        d.piece[k] = (int)(w >> (2 + 4 * k) & 15);
+        d.sq[k] = (int)(w >> (18 + 6 * k) & 63);
+    }
+    d.flipW = w >> 42 & 1 ? 7 : 0;
+    d.flipB = w >> 43 & 1 ? 7 : 0;
+    d.kbW = (int)(w >> 44 & 15);
+    d.kbB = (int)(w >> 48 & 15);
+    return d;
+}
+// Computes the current slot and those below it that still wait. Only the top slot can ask for a rebuilt view (do_move
+// completes such a slot before it leaves the position), so the board always belongs to the slot being rebuilt.
+__device__ __noinline__ void acc_complete(Game* g, const Net net, short* acc) {
+    __syncwarp();
+    const int top = g->accTop;
+    int from = top;
+    while (g->accDelta[from]) --from; // slot 0 never waits
+    if (from == top) return;
+    for (int i = from + 1; i <= top; ++i) {
+        const u64 w = g->accDelta[i];
+        apply_delta(net, acc_slot(acc, i - 1), acc_slot(acc, i), unpack_delta(w));
+        if (w & ACC_REFRESH) refresh_half(g, net, acc_slot(acc, i), (int)(w >> 53 & 1));
+    }
+    __syncwarp();
+    for (int i = from + 1; i <= top; ++i) g->accDelta[i] = 0;
+    __syncwarp();
+}
+#endif
 __device__ __forceinline__ void xor_piece(Game* g, int p, u64 mask) {
     g->byType[type_of(p)] ^= mask;
     g->byColor[color_of(p)] ^= mask;
@@ -1012,8 +1086,11 @@ __device__ __forceinline__ void prefetch_child(const Game* g, Tables* tb, int pi
 
 // Position::do_move: plays a pseudo-legal move and returns whether it was legal. With tb and a prefetch kind,
 // it also prefetches what the child will look up first (prefetch_child).
-__device__ bool do_move(Game* g, u16 m, const Net& net, short* acc, Tables* tb, int prefetch = PF_NONE,
+__device__ bool do_move(Game* g, u16 m, const Net net, short* acc, Tables* tb, int prefetch = PF_NONE,
                         bool known = false) { // known: legal() said yes
+#ifdef LAZY_ACC
+    if (g->accDelta[g->accTop] & ACC_REFRESH) acc_complete(g, net, acc); // while the board is still that slot's
+#endif
     __syncwarp();
     int n = g->nstates, top = g->accTop, us = g->stm, them = us ^ 1, fm = g->fullmove;
     StateInfo st = g->states[n - 1];
@@ -1140,8 +1217,16 @@ __device__ bool do_move(Game* g, u16 m, const Net& net, short* acc, Tables* tb, 
         d.flipB = flip_of(g, 1);
         d.kbW = kb_of(g, 0);
         d.kbB = kb_of(g, 1);
-        apply_delta(net, acc_slot(acc, top), acc_slot(acc, top + 1), d);
+#ifdef LAZY_ACC
+        u64 w = pack_delta(d);
 #ifdef MIRROR
+        if (type_of(pc) == KING && (((from ^ to) & 4) || kb_sq(us, from) != kb_sq(us, to))) w |= ACC_REFRESH | (u64)us << 53;
+#endif
+        g->accDelta[top + 1] = w;
+#else
+        apply_delta(net, acc_slot(acc, top), acc_slot(acc, top + 1), d);
+#endif
+#if defined(MIRROR) && !defined(LAZY_ACC)
         if (type_of(pc) == KING && (((from ^ to) & 4) || kb_sq(us, from) != kb_sq(us, to)))
             refresh_half(g, net, acc_slot(acc, top + 1), us);
 #endif
@@ -1310,7 +1395,10 @@ __device__ int generate(Game* g, u16* list, bool noisy) {
     }
     for (u64 b = PUSH(pawns & seventh) & empty; b; b &= b - 1) { int to = lsb(b); add_promotions(list, n, to - up, to, noisy); }
 #undef PUSH
-    for (u64 b = pawns; b; b &= b - 1) {
+    // Keep the original pawn order. En passant below still needs every pawn.
+    const u64 aligned = us == 0 ? enemies >> 8 : enemies << 8;
+    const u64 capturers = pawns & (((aligned & NOT_A) >> 1) | ((aligned & NOT_H) << 1));
+    for (u64 b = capturers; b; b &= b - 1) {
         int from = lsb(b);
         for (u64 c = pawn_att(from, us) & enemies; c; c &= c - 1) {
             int to = lsb(c);
@@ -1424,6 +1512,9 @@ __device__ void clear_tables(Tables* tb) {
     int4* ch = reinterpret_cast<int4*>(&tb->conthist[0][0]);
     for (int i = lane_id(); i < CH_BLOCKS; i += 32) ch[i] = make_int4(0, 0, 0, 0);
     for (int i = lane_id(); i < CH_WORDS; i += 32) tb->chMask[i] = 0;
+#if EVC_BITS
+    for (int i = lane_id(); i < (1 << EVC_BITS); i += 32) tb->evc[i] = 0;
+#endif
     __syncwarp();
 }
 
@@ -1538,13 +1629,33 @@ __device__ __forceinline__ int piece_index(const Game* g, int a, int b) {
           ^ fold(g->byType[KING], 0x165667B19E3779F9ULL) ^ fold(g->byColor[0] & keyed, 0xD6E8FEB86659FD93ULL);
     return int(fold(h, 0xBF58476D1CE4E5B9ULL) >> 50);
 }
-__device__ int corrected_eval(const Game* g, const Net& net, const short* acc, const Tables* tb) {
+// evaluate() for the current position, from the game's evaluation cache when it is there.
+__device__ __noinline__ int raw_eval(Game* g, const Net net, short* acc, Tables* tb) {
+#if EVC_BITS
+    __syncwarp();
+    const u64 key = g->states[g->nstates - 1].key;
+    u64* slot = &tb->evc[key >> (64 - EVC_BITS)];
+    const u64 have = *slot;
+    if ((have ^ key << 16) >> 16 == 0) return (short)(have & 0xFFFF);
+#endif
+#ifdef LAZY_ACC
+    acc_complete(g, net, acc);
+#endif
+    const int e = evaluate(g, net, acc);
+#if EVC_BITS
+    __syncwarp();
+    if (e == (short)e && lane_id() == 0) *slot = key << 16 | (u64)(u16)e;
+    __syncwarp();
+#endif
+    return e;
+}
+__device__ int corrected_eval(Game* g, const Net& net, short* acc, Tables* tb) {
     int us = g->stm;
     int nonPawn = tb->npcorr[us][0][nonpawn_index(g, 0)] + tb->npcorr[us][1][nonpawn_index(g, 1)];
     // CPU CorrMinor and CorrMajor are both 32 in sixty-fourths.
     int pieces = tb->piececorr[us][0][piece_index(g, KNIGHT, BISHOP)]
                + tb->piececorr[us][1][piece_index(g, ROOK, QUEEN)];
-    int e = evaluate(g, net, acc) * MAT_SCALE[__popcll(occupied(g))] / 1024 + (tb->corr[us][pawn_index(g)] + nonPawn / 2 + pieces / 2) / 16;
+    int e = raw_eval(g, net, acc, tb) * MAT_SCALE[__popcll(occupied(g))] / 1024 + (tb->corr[us][pawn_index(g)] + nonPawn / 2 + pieces / 2) / 16;
     return min(max(e, -VALUE_MATE_IN_MAX_PLY + 1), VALUE_MATE_IN_MAX_PLY - 1);
 }
 // Moves the entries toward the search result, more for deeper searches; the gravity term keeps them within
@@ -1766,7 +1877,7 @@ __device__ bool search_run(Game* g, const Net& net, const Params& p, short* acc,
             if (!f.root) {
                 PB(9) bool draw = is_draw(g, f.ply); PE(9)
                 if (draw) RETURN(0)
-                if (f.ply >= MAX_PLY - 1) RETURN(evaluate(g, net, acc))
+                if (f.ply >= MAX_PLY - 1) RETURN(raw_eval(g, net, acc, tb))
             }
             f.key = g->states[g->nstates - 1].key;
             // A singular search (one move excluded) neither reads nor writes this node's TT entry.
@@ -2253,34 +2364,25 @@ extern "C" __global__ void datagen_setup(Game* games, int n, const short* ftw, c
     __syncwarp();
 }
 
-// Plays one ply of every unfinished game.
-extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, const short* ftb, const short* outw, const int* outb,
-                                         const Params* params, short* accs, Tables* tables, unsigned long long nodes,
-                                         unsigned long long budget) {
-    Net net = {ftw, ftb, outw, outb};
-    int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (w >= n) return;
-    Game* g = games + w;
-    if (g->done) return;
+// One ply of an unfinished game: true when the game goes on.
+__device__ __forceinline__ bool datagen_ply(Game* g, const Net net, const Params& p, short* acc, Tables* tb, u64 nodes, u64 budget) {
     PB(10)
-    short* acc = accs + (size_t)w * ACC_SLOTS * 2 * H;
-    Tables* tb = tables + w;
     if (g->thinkState == T_IDLE) { // a new ply
-        if (g->ply >= MAX_PLIES) { g->result = 0.5f; g->done = 1; return; }
+        if (g->ply >= MAX_PLIES) { g->result = 0.5f; g->done = 1; return false; }
         if (first_legal_move(g, net, acc, 0, tb) == MOVE_NONE) {
             g->result = in_check(g) ? (g->stm == 0 ? 0.0f : 1.0f) : 0.5f;
             g->done = 1;
-            return;
+            return false;
         }
-        if (is_draw(g, 0)) { g->result = 0.5f; g->done = 1; return; }
+        if (is_draw(g, 0)) { g->result = 0.5f; g->done = 1; return false; }
         int ev = evaluate(g, net, acc);
         __syncwarp();
         g->rootEval = g->stm == 0 ? ev : -ev;
         think_start(g, tb, nodes);
     }
-    if (!think_run(g, net, *params, acc, tb, budget)) {
+    if (!think_run(g, net, p, acc, tb, budget)) {
         PE(10)
-        return;
+        return false;
     }
     int whiteEval = g->rootEval, score = g->thinkScore;
     u16 best = g->thinkBest;
@@ -2308,10 +2410,13 @@ extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, co
     else ws = 0;
     __syncwarp();
     g->winStreak = ws;
-    if (ws >= WIN_PLIES) { g->result = 1.0f; g->done = 1; return; }
-    if (ws <= -WIN_PLIES) { g->result = 0.0f; g->done = 1; return; }
-    if (insufficient(g)) { g->result = 0.5f; g->ply = pl0 + 1; g->done = 1; return; } // after the search, so that the data keep one such position a game
+    if (ws >= WIN_PLIES) { g->result = 1.0f; g->done = 1; return false; }
+    if (ws <= -WIN_PLIES) { g->result = 0.0f; g->done = 1; return false; }
+    if (insufficient(g)) { g->result = 0.5f; g->ply = pl0 + 1; g->done = 1; return false; } // after the search, so that the data keep one such position a game
     do_move(g, best, net, acc, tb);
+#ifdef LAZY_ACC
+    acc_complete(g, net, acc);
+#endif
     // Keep only the new position's accumulator, in slot 0 (the values are the same at any depth).
     short* top = acc_slot(acc, g->accTop);
     int base = LANE_BASE;
@@ -2323,6 +2428,21 @@ extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, co
     g->ply = pl + 1;
     __syncwarp();
     PE(10)
+    return true;
+}
+
+// Plays one ply of every unfinished game.
+extern "C" __global__ void datagen_step(Game* games, int n, const short* ftw, const short* ftb, const short* outw, const int* outb,
+                                         const Params* params, short* accs, Tables* tables, unsigned long long nodes,
+                                         unsigned long long budget) {
+    Net net = {ftw, ftb, outw, outb};
+    int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (w >= n) return;
+    Game* g = games + w;
+    if (g->done) return;
+    short* acc = accs + (size_t)w * ACC_SLOTS * 2 * H;
+    Tables* tb = tables + w;
+    datagen_ply(g, net, *params, acc, tb, nodes, budget);
 }
 
 // Rescoring (gpu/datagen.py rescore, as gpu/ref.cpp's score mode): one search per position from a cold

@@ -119,6 +119,25 @@ It saved 0.85% of the time, not worth the extra invariant. With 4, 8 and 12 warp
 second, the SMs are limited by the instructions they issue, not by memory latency: what helps is fewer
 instructions per node, above all fewer serial loops that every lane runs together.
 
+### Generation 35, 2026-12-28
+
+Net49 (1,024 units, 256 threat units, 12 king buckets), 5,000 nodes a move: 1.254 times the games a second on the RTX
+5080 (95% interval 1.251 to 1.256, paired runs), about 1.33 times on the RTX 5060 Ti (one run). The two cards together
+write about 137 games a second. Every game is byte for byte the same as before, and so is every result of `match.py`.
+
+- **Evaluation cache** (`EVC_BITS`, 15): each game keeps the raw network outputs by position key, 256 KB. A 5,000-node
+  search comes back to most of its positions; with 2^13 entries 59% of the evaluations were already there. The
+  output depends on the pieces and the side to move only, so a hit is exact. `clear_tables` empties it for a new game.
+- **Late accumulators** (`LAZY_ACC`): `do_move` notes the network update in 8 bytes, and `acc_complete` computes it when
+  an evaluation misses the cache. A king move that rebuilds a view is completed before the next move, while the
+  board still belongs to it.
+- **One game a block** (`GPU_BLOCK`, 32 threads): a warp starts its next game at once, not when four games are done.
+- **Threat evaluation** splits the pairs without threats evenly over the lanes, and pawn captures look only at pawns
+  that can capture (both by Astra / GPT-6).
+
+`GPU_GEN="-DEVC_BITS=0" GPU_BLOCK=128` turns the first three off, to compare the games. Tried and dropped: two or four
+plies a launch, and `do_move` outside the kernel's main function (both slower).
+
 Short runs read lower than long ones, since all their games start together. A GPU node still costs
 far more instructions than a CPU node: before the last row's changes, `-DPROFILE` timers put `do_move`
 at about 40% of the time (the NNUE update 22%, the board 14%), `undo_move` at 12% and search control
