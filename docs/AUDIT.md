@@ -477,7 +477,9 @@ work, and a better picture of where we lose games.
 
 | Date | Agents | What they did | What came of it |
 | --- | --- | --- | --- |
-| 23 Dec | A few | Wrote and checked a list of 1,000 ideas | 402 known, 345 variations on known ideas, 253 that might be new. 918 of them had never been tested by us |
+| 23 Dec | Several | Wrote and checked a list of 1,000 ideas | 402 known, 345 variations on known ideas, 253 that might be new. 918 of them had never been tested by us |
+| 23 Dec | Two runs of up to 100 | Read about 40 other chess programs and our own records | Both were stopped early because they used too much. Five agents finished the work and chose rules for the next big test |
+| 23 Dec | 25 | Looked for faults and speedups | A list of faults, among them practice positions with a wrong score scale |
 | 23 to 24 Dec | 100 | Wrote and checked patches | Parts of package A (+9.1 ± 6.6) and a speedup of about 5.7% |
 | 24 Dec | 40 | Read other programs and research papers | 31 claims checked, 12 held up. No big step |
 | 24 Dec | 100 | Looked for a design of our own | 28 ideas, 25 dropped at once. None clearly good |
@@ -519,11 +521,11 @@ Some of it will fail.
 | A bigger package of 37 search rules, tested twice more | +10.7 against an older version, then −4.9 ± 6.9 against the current one |
 | Teach a network only from the average of four of our own networks | Looked good in quick searches, nothing left in deeper ones |
 | Train two half networks and put them side by side | Each half was much too weak |
-| Many short practice games instead of fewer long ones | Learned less |
+| Five times as many practice games with a fifth of the thinking | Hardly better for the same computer time |
 | Put unused older games back in | Gain too small |
 | More rounds of the first training stage | No better |
 | Average several trainings of the same network | Just missed its mark |
-| Teach from our own serious games only | Lost 26 Elo in fixed-size searches |
+| One more round of training on our own timed games | Lost 26 Elo in fixed-size searches |
 | Teach from how games end that start inside a search | Lost 11 Elo in fixed-size searches |
 | Mix in the values of earlier positions of the same line | Worse where it matters most |
 | Different networks for different kinds of positions | A real gain, but only about 4 Elo |
@@ -588,8 +590,8 @@ We also use fastchess to run the matches, and the UHO opening book by Stefan Poh
 rating: Stash, Stockfish 10, Viridithas, Koivisto, Stormphrax and Halogen.
 
 **Practice data.** The networks learn from ChessSI's own games and its own scores. We don't use other programs'
-networks, scores or data sets. There was one experiment: games of ChessSI against Stash, about 1.6 million positions, keeping
-only ChessSI's side and its own scores. The log has no result for it, and no network on our list says it used them.
+networks, scores or data sets. There was one experiment: 42,000 games of ChessSI against Stash, keeping only ChessSI's
+side and its own scores. The log has no result for it, and no network on our list says it used those games.
 
 ## Mistakes we made
 
