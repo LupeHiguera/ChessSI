@@ -93,7 +93,8 @@ late move reductions and singular extensions. The `Threads` option runs Lazy SMP
 
 ## Want to know more?
 
-- [Every idea we tried](docs/IDEAS.md)
+- [Every idea we tried, in plain words](docs/AUDIT.md)
+- [The full test log, for developers](docs/IDEAS.md)
 - [Every rating we measured](docs/RATINGS.md)
 - [Every neural network we trained](nets/README.md)
 - [The rules the AI works by](AGENTS.md)
