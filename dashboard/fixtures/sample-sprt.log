@@ -1,0 +1,57 @@
+# FIXTURE — synthetic fastchess log, not a ChessSI result.
+# The numbers below were written for the dashboard so an LLR and Elo
+# trajectory can be drawn when engines/*.log is absent. Do not cite them.
+
+Started game 400 of 8000 (sample-candidate vs sample-base)
+--------------------------------------------------
+Results of sample-candidate vs sample-base (10+0.1, 1t, 16MB, UHO_Lichess_4852_v1.epd):
+Elo: 10.43 +/- 17.38, nElo: 18.68 +/- 31.12
+LOS: 72.60 %, DrawRatio: 44.00 %, PairsRatio: 1.08
+Games: 400, Wins: 118, Losses: 106, Draws: 176, Points: 206.0 (51.50 %)
+LLR: 0.35 (11.9%) (-2.94, 2.94) [0.00, 5.00]
+--------------------------------------------------
+
+Started game 1000 of 8000 (sample-candidate vs sample-base)
+--------------------------------------------------
+Results of sample-candidate vs sample-base (10+0.1, 1t, 16MB, UHO_Lichess_4852_v1.epd):
+Elo: 10.43 +/- 10.99, nElo: 18.68 +/- 19.68
+LOS: 82.80 %, DrawRatio: 45.00 %, PairsRatio: 1.09
+Games: 1000, Wins: 290, Losses: 260, Draws: 450, Points: 515.0 (51.50 %)
+LLR: 0.71 (24.1%) (-2.94, 2.94) [0.00, 5.00]
+--------------------------------------------------
+
+Started game 1800 of 8000 (sample-candidate vs sample-base)
+--------------------------------------------------
+Results of sample-candidate vs sample-base (10+0.1, 1t, 16MB, UHO_Lichess_4852_v1.epd):
+Elo: 11.59 +/- 8.19, nElo: 20.76 +/- 14.67
+LOS: 92.20 %, DrawRatio: 44.44 %, PairsRatio: 1.11
+Games: 1800, Wins: 530, Losses: 470, Draws: 800, Points: 930.0 (51.67 %)
+LLR: 1.12 (38.1%) (-2.94, 2.94) [0.00, 5.00]
+--------------------------------------------------
+
+Started game 2800 of 8000 (sample-candidate vs sample-base)
+--------------------------------------------------
+Results of sample-candidate vs sample-base (10+0.1, 1t, 16MB, UHO_Lichess_4852_v1.epd):
+Elo: 12.41 +/- 6.57, nElo: 22.23 +/- 11.77
+LOS: 97.10 %, DrawRatio: 43.57 %, PairsRatio: 1.13
+Games: 2800, Wins: 840, Losses: 740, Draws: 1220, Points: 1450.0 (51.79 %)
+LLR: 1.58 (53.7%) (-2.94, 2.94) [0.00, 5.00]
+--------------------------------------------------
+
+Started game 4000 of 8000 (sample-candidate vs sample-base)
+--------------------------------------------------
+Results of sample-candidate vs sample-base (10+0.1, 1t, 16MB, UHO_Lichess_4852_v1.epd):
+Elo: 13.90 +/- 5.50, nElo: 24.89 +/- 9.85
+LOS: 99.40 %, DrawRatio: 43.00 %, PairsRatio: 1.15
+Games: 4000, Wins: 1220, Losses: 1060, Draws: 1720, Points: 2080.0 (52.00 %)
+LLR: 2.05 (69.7%) (-2.94, 2.94) [0.00, 5.00]
+--------------------------------------------------
+
+Started game 5200 of 8000 (sample-candidate vs sample-base)
+--------------------------------------------------
+Results of sample-candidate vs sample-base (10+0.1, 1t, 16MB, UHO_Lichess_4852_v1.epd):
+Elo: 14.71 +/- 4.82, nElo: 26.34 +/- 8.63
+LOS: 99.90 %, DrawRatio: 42.69 %, PairsRatio: 1.16
+Games: 5200, Wins: 1600, Losses: 1380, Draws: 2220, Points: 2710.0 (52.12 %)
+LLR: 2.46 (83.7%) (-2.94, 2.94) [0.00, 5.00]
+--------------------------------------------------
