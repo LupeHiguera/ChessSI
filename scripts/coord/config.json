@@ -1,0 +1,52 @@
+{
+  "cores": 20,
+  "gpus": {
+    "0": "RTX 5080",
+    "1": "RTX 5060 Ti"
+  },
+  "max_busy": 16,
+  "evidence": [
+    "10+0.1, 16 busy WSL cores, 835 games, 0 flags",
+    "10+0.1, 19 busy WSL cores, 1045 games, 6 flags",
+    "10+0.1, 20 busy WSL cores, 3115 games, 52 flags",
+    "Longer gauntlet clocks do not validate a larger short-clock budget."
+  ],
+  "holders": {
+    "cores": {
+      "claude": "0-13",
+      "astra": "14-19"
+    },
+    "gpus": {
+      "0": "shared",
+      "1": "shared"
+    }
+  },
+  "modes": {
+    "normal": [],
+    "peak": [
+      "match",
+      "gauntlet",
+      "train",
+      "datagen",
+      "build",
+      "probe",
+      "analysis"
+    ],
+    "gaming-hold": [
+      "match",
+      "gauntlet",
+      "train",
+      "datagen",
+      "build",
+      "probe",
+      "analysis"
+    ]
+  },
+  "gaming_gpu": 1,
+  "hook_timeout": 20,
+  "feeder_share": {
+    "core": 19,
+    "gpu": 1,
+    "analysis_max": 0.15
+  }
+}
