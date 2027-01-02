@@ -43,6 +43,10 @@ MAX_SAMPLES, MAX_PLIES, MAX_PLY, START_BYTES = 400, 400, 128, 72
 # correction history (64 KB) sits beside it (Tables in datagen.cu).
 TT_BITS = int(os.environ.get("GPU_TT_BITS", 16))
 PIECES = "PNBRQKpnbrqk"
+# How the generation and scoring kernels are launched and built; no choice here changes a game. BLOCK: threads a block, 32
+# (one game: its warp starts the next game as soon as it is done) or 128 (four games that wait for the slowest).
+BLOCK = int(os.environ.get("GPU_BLOCK", 32))
+GEN_DEFINES = os.environ.get("GPU_GEN", "-DEVC_BITS=15 -DLAZY_ACC")
 SAMPLE = np.dtype([("board", "u1", 64), ("stm", "u1"), ("castling", "u1"), ("ep", "u1"), ("pad", "u1"),
                    ("rule50", "<i2"), ("fullmove", "<i2"), ("score", "<i2"), ("eval", "<i2"), ("pad2", "<i4")])
 assert SAMPLE.itemsize == 80
@@ -296,7 +300,7 @@ def move_uci(m):
     return out
 
 
-def resident_warps(kernel, block=128):
+def resident_warps(kernel, block=BLOCK):
     """How many warps of `kernel`, launched in blocks of `block` threads, the GPU runs at once.
 
     A launch plays one search per game, one game per warp. With R warps resident, a capacity that is not a
@@ -343,7 +347,7 @@ def build_module(h, mirror=False, kb=1, pairwise=False, ob=1, bmap=None, mlp=Non
         options += ("-DMLP_HEAD",)
     elif pairwise:
         options += ("-DPAIRWISE",)
-    options += tuple(os.environ.get("GPU_DEFINES", "").split())
+    options += tuple(GEN_DEFINES.split()) + tuple(os.environ.get("GPU_DEFINES", "").split())
     maxrreg = int(os.environ.get("GPU_MAXRREG") or 128)
     if maxrreg:
         options += (f"--maxrregcount={maxrreg}",)
@@ -417,7 +421,7 @@ class GpuDatagen:
         done = cp.zeros(n, cp.int32)
         steps, t0 = 0, time.perf_counter()
         while True:
-            self.k["datagen_step"](warps, (128,), (self.games, np.int32(n)) + net + (self.params, self.accs, self.tables, np.uint64(nodes),
+            self.k["datagen_step"](((n * 32 + BLOCK - 1) // BLOCK,), (BLOCK,), (self.games, np.int32(n)) + net + (self.params, self.accs, self.tables, np.uint64(nodes),
                                                                                     self.budget))
             steps += 1
             self.k["datagen_done"](threads, (128,), (self.games, np.int32(n), done))
@@ -486,7 +490,7 @@ class GpuDatagen:
         t0 = last = time.perf_counter()
         with open(out_path, "a") as out:
             while active.any():
-                self.k["datagen_step"](((cap + 3) // 4,), (128,), (self.games, np.int32(cap)) + net
+                self.k["datagen_step"](((cap * 32 + BLOCK - 1) // BLOCK,), (BLOCK,), (self.games, np.int32(cap)) + net
                                        + (self.params, self.accs, self.tables, np.uint64(nodes), self.budget))
                 if collected is not None:  # format and write on the CPU while the step runs
                     write(out, *collected)
@@ -536,7 +540,7 @@ def rescore(dg, in_path, out_path, nodes, report_lines=1_000_000):
             dg.k["datagen_init"](((n + 127) // 128,), (128,), (dg.games, np.int32(n), start))
             dg.k["datagen_setup"](((n + 3) // 4,), (128,), (dg.games, np.int32(n)) + net + (dg.accs, dg.tables))
             while True:
-                dg.k["score_step"](((n + 3) // 4,), (128,), (dg.games, np.int32(n)) + net
+                dg.k["score_step"](((n * 32 + BLOCK - 1) // BLOCK,), (BLOCK,), (dg.games, np.int32(n)) + net
                                    + (dg.params, dg.accs, dg.tables, np.uint64(nodes), dg.budget, scores))
                 dg.k["datagen_done"](((n + 127) // 128,), (128,), (dg.games, np.int32(n), done))
                 wait()
