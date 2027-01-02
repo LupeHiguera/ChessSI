@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 380" role="img" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
-<title>ChessSI rose from 3420 to 3710 between 2026-11-01 and 2026-12-25</title>
+<title>ChessSI rose from 3420 to 3752 between 2026-11-01 and 2027-01-01</title>
 <rect width="760" height="380" rx="6" fill="#ffffff"/>
 <text x="16.0" y="28.0" font-size="17" font-weight="600" fill="#191919" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">ChessSI's measured strength</text>
 <text x="16.0" y="49.0" font-size="13" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">Our estimate on the CCRL Blitz scale. Vertical bars show the margin of error.</text>
@@ -18,24 +18,31 @@
 <line x1="56" x2="694" y1="89.1" y2="89.1" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
 <text x="60.0" y="107.1" font-size="12" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">First place on the CCRL Blitz list, about 3790 (November 2026)</text>
 <text x="56.0" y="366.0" font-size="12" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">November</text>
-<text x="410.4" y="366.0" font-size="12" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">December</text>
+<text x="369.8" y="366.0" font-size="12" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">December</text>
+<text x="694.0" y="366.0" font-size="12" font-weight="400" fill="#666666" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">January</text>
 <line x1="56.0" x2="56.0" y1="267.8" y2="289.3" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
-<line x1="79.6" x2="79.6" y1="236.1" y2="257.6" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
-<line x1="351.4" x2="351.4" y1="201.8" y2="222.2" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
-<line x1="481.3" x2="481.3" y1="185.4" y2="205.9" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
-<line x1="611.3" x2="611.3" y1="158.2" y2="179.7" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
-<line x1="623.1" x2="623.1" y1="148.0" y2="169.5" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
-<line x1="670.4" x2="670.4" y1="136.7" y2="158.2" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
-<line x1="694.0" x2="694.0" y1="118.3" y2="141.9" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
-<polyline points="56.0,278.6 79.6,246.8 351.4,212.0 481.3,195.6 611.3,169.0 623.1,158.8 670.4,147.5 694.0,130.1" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="76.9" x2="76.9" y1="236.1" y2="257.6" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="317.5" x2="317.5" y1="201.8" y2="222.2" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="432.5" x2="432.5" y1="185.4" y2="205.9" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="547.6" x2="547.6" y1="158.2" y2="179.7" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="558.0" x2="558.0" y1="148.0" y2="169.5" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="599.9" x2="599.9" y1="136.7" y2="158.2" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="620.8" x2="620.8" y1="118.3" y2="141.9" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="673.1" x2="673.1" y1="96.8" y2="120.4" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="683.5" x2="683.5" y1="92.7" y2="116.3" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<line x1="694.0" x2="694.0" y1="96.8" y2="120.4" stroke="#257de0" stroke-width="1.5" opacity="0.45"/>
+<polyline points="56.0,278.6 76.9,246.8 317.5,212.0 432.5,195.6 547.6,169.0 558.0,158.8 599.9,147.5 620.8,130.1 673.1,108.6 683.5,104.5 694.0,108.6" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
 <circle cx="56.0" cy="278.6" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-11-01: 3420 ± 21</title></circle>
-<circle cx="79.6" cy="246.8" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-11-03: 3482 ± 21</title></circle>
-<circle cx="351.4" cy="212.0" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-11-26: 3550 ± 20</title></circle>
-<circle cx="481.3" cy="195.6" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-07: 3582 ± 20</title></circle>
-<circle cx="611.3" cy="169.0" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-18: 3634 ± 21</title></circle>
-<circle cx="623.1" cy="158.8" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-19: 3654 ± 21</title></circle>
-<circle cx="670.4" cy="147.5" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-23: 3676 ± 21</title></circle>
-<circle cx="694.0" cy="130.1" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-25: 3710 ± 23</title></circle>
+<circle cx="76.9" cy="246.8" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-11-03: 3482 ± 21</title></circle>
+<circle cx="317.5" cy="212.0" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-11-26: 3550 ± 20</title></circle>
+<circle cx="432.5" cy="195.6" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-07: 3582 ± 20</title></circle>
+<circle cx="547.6" cy="169.0" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-18: 3634 ± 21</title></circle>
+<circle cx="558.0" cy="158.8" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-19: 3654 ± 21</title></circle>
+<circle cx="599.9" cy="147.5" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-23: 3676 ± 21</title></circle>
+<circle cx="620.8" cy="130.1" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-25: 3710 ± 23</title></circle>
+<circle cx="673.1" cy="108.6" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-30: 3752 ± 23</title></circle>
+<circle cx="683.5" cy="104.5" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2026-12-31: 3760 ± 23</title></circle>
+<circle cx="694.0" cy="108.6" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>2027-01-01: 3752 ± 23</title></circle>
 <text x="66.0" y="294.6" font-size="14" font-weight="600" fill="#191919" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3420</text>
-<text x="704.0" y="135.1" font-size="14" font-weight="600" fill="#191919" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3710</text>
+<text x="704.0" y="113.6" font-size="14" font-weight="600" fill="#191919" text-anchor="start" paint-order="stroke" stroke="#ffffff" stroke-width="5" stroke-linejoin="round">3752</text>
 </svg>

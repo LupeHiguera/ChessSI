@@ -41,7 +41,7 @@ def draw(points, c):
         out.append(text(LEFT - 10, y(r) + 4, f"{r}", 12, anchor="end"))
     out.append(f'<line x1="{LEFT}" x2="{W - RIGHT}" y1="{y(TOP):.1f}" y2="{y(TOP):.1f}" stroke="{c["soft"]}" stroke-width="1.5" stroke-dasharray="6 4"/>')
     out.append(text(LEFT + 4, y(TOP) + 18, TOP_LABEL, 12))
-    for month in (date(2026, 11, 1), date(2026, 12, 1)):
+    for month in (date(2026, 11, 1), date(2026, 12, 1), date(2027, 1, 1)):
         out.append(text(x(month), H - 14, f"{month:%B}", 12))
     for d, r, e in points:
         out.append(f'<line x1="{x(d):.1f}" x2="{x(d):.1f}" y1="{y(r + e):.1f}" y2="{y(r - e):.1f}" stroke="{c["line"]}" stroke-width="1.5" opacity="0.45"/>')
